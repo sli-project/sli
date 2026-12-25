@@ -297,3 +297,166 @@ export function buildDisablePlanInput(agent: AgentItem, removeGroups: string[]):
     remove_groups: removeGroups,
   };
 }
+
+export const DC_GROUP_EVENT_IDS: Record<string, readonly number[]> = {
+  logons: [4624, 4625, 4634, 4647, 4648, 4672, 4768, 4769, 4770, 4771, 4776],
+  accounts: [4720, 4722, 4723, 4724, 4725, 4726, 4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4738, 4740, 4741, 4742, 4743, 4754, 4755, 4756, 4757, 4758, 4764, 4765, 4766, 4767, 4781, 4794],
+  directory_changes: [4662, 5136, 5137, 5141],
+  adws_connections: [5156],
+  group_policy: [1058, 5136, 5137, 5141, 6144, 6145],
+  policy_changes: [104, 1102, 1104, 1108, 4608, 4612, 4616, 4621, 4704, 4705, 4706, 4707, 4713, 4716, 4719, 4739, 4865, 4866, 4867, 4906, 4907, 4912, 5827, 5828, 5829, 5830, 5831],
+  scheduled_tasks: [100, 101, 102, 106, 107, 108, 110, 118, 119, 129, 140, 142, 200, 201, 301, 310, 311, 314, 317, 318, 319, 324, 325, 329, 332, 706, 709, 4698, 4699, 4700, 4701, 4702],
+  processes: [4104, 4688, 4689, 4697, 7036, 7040, 7045],
+  powershell: [4100, 4103, 4104, 40961, 40962, 53504],
+  ntlm_dc: [4022, 4023, 4030, 4031, 4032, 4033, 8001, 8002, 8003, 8004],
+  dpapi_activity: [4692, 4693],
+  dpapi_backup_key_sacl: [4662],
+  replication: [1988, 2042, 2087, 2088, 2095, 4930],
+  dfsr: [2213, 4012, 4602, 4604],
+  dns: [4016, 5504],
+  dns_records: [513, 514, 515, 516, 517, 518, 519, 520],
+  ldap_audit: [2889, 3039, 3074, 3075],
+  share_changes: [5142, 5143, 5144],
+  smb_server_audit: [3000, 3021, 3024, 3025, 3026, 3027],
+  kerberos_certificates: [39, 40, 41],
+  authentication_policies: [105, 106, 305, 306],
+  certificate_templates_sacl: [5136, 5137, 5141],
+  device_installation: [6423, 6424],
+  boot_configuration: [4826],
+  code_integrity: [5038],
+  dc_laps: [10031, 10043, 10044],
+  firewall_policy: [4954, 4957, 4958, 5027, 5028],
+  firewall_operational: [2004, 2005, 2006, 2008, 2009, 2010, 2032, 2033, 2084, 2097],
+  firewall_blocks: [5157],
+};
+
+const DC_GROUP_COLLECTION_CHANNELS: Record<string, readonly string[]> = {
+  logons: ["Security"],
+  accounts: ["Security"],
+  share_changes: ["Security"],
+  directory_changes: ["Security"],
+  adws_connections: ["Security"],
+  group_policy: ["Security", "System"],
+  policy_changes: ["Security", "System"],
+  scheduled_tasks: ["Security", "Microsoft-Windows-TaskScheduler/Operational"],
+  processes: ["Security", "System", "Microsoft-Windows-PowerShell/Operational"],
+  powershell: ["Microsoft-Windows-PowerShell/Operational"],
+  ntlm_dc: ["Microsoft-Windows-NTLM/Operational"],
+  dpapi_activity: ["Security"],
+  dpapi_backup_key_sacl: ["Security"],
+  replication: ["Security", "Directory Service"],
+  dfsr: ["DFS Replication"],
+  dns: ["DNS Server"],
+  dns_records: ["Microsoft-Windows-DNSServer/Audit"],
+  ldap_audit: ["Directory Service"],
+  smb_server_audit: [smbAuditChannel],
+  kerberos_certificates: ["System"],
+  authentication_policies: [authenticationPolicyChannel],
+  certificate_templates_sacl: ["Security"],
+  device_installation: ["Security"],
+  boot_configuration: ["Security"],
+  code_integrity: ["Security"],
+  dc_laps: ["Microsoft-Windows-LAPS/Operational"],
+  firewall_policy: ["Security"],
+  firewall_operational: [dcFirewallChannel],
+  firewall_blocks: ["Security"],
+};
+
+const AUTH_SMB_GROUPS = new Set(["authentication_policies", "smb_server_audit"]);
+const EXPLICIT_EVENT_IDS = new Set([
+  5156, 316, 808,
+  2889, 3039, 3074, 3075,
+  39, 40, 41,
+  4692, 4693,
+  4826, 5038, 6423, 6424,
+  4954, 4957, 4958, 5027, 5028, 5157,
+  2004, 2005, 2006, 2008, 2009, 2010, 2032, 2033, 2084, 2097,
+]);
+const OPTIONAL_DC_CHANNELS = new Set([
+  "Microsoft-Windows-LAPS/Operational",
+  "Microsoft-Windows-DNSServer/Audit",
+  "Microsoft-Windows-NTLM/Operational",
+  authenticationPolicyChannel,
+  smbAuditChannel,
+  dcFirewallChannel,
+  "Microsoft-Windows-PrintService/Admin",
+]);
+const LEGACY_CHANNELS = ["Security", "System", "Directory Service"] as const;
+const DEFAULT_CHANNELS = [
+  ...LEGACY_CHANNELS,
+  "Microsoft-Windows-PowerShell/Operational",
+  "Microsoft-Windows-TaskScheduler/Operational",
+  "DNS Server",
+] as const;
+const DFS_CHANNELS = [...DEFAULT_CHANNELS, "DFS Replication"] as const;
+const SUPPORTED_CHANNELS = [
+  ...DFS_CHANNELS,
+  "Microsoft-Windows-LAPS/Operational",
+  "Microsoft-Windows-DNSServer/Audit",
+] as const;
+const EXTENSION_CHANNELS = [
+  "Microsoft-Windows-NTLM/Operational",
+  authenticationPolicyChannel,
+  smbAuditChannel,
+  dcFirewallChannel,
+  "Microsoft-Windows-PrintService/Admin",
+] as const;
+
+function activeDcCollectionChannels(config: Record<string, unknown>): Set<string> {
+  const configured = config.channels && typeof config.channels === "object" && !Array.isArray(config.channels)
+    ? config.channels as Record<string, unknown>
+    : undefined;
+  let shape: readonly string[];
+  if (!configured) {
+    shape = DEFAULT_CHANNELS;
+  } else {
+    const extra = EXTENSION_CHANNELS.filter(name => Object.hasOwn(configured, name));
+    const core = Object.hasOwn(configured, "Microsoft-Windows-LAPS/Operational")
+      || Object.hasOwn(configured, "Microsoft-Windows-DNSServer/Audit")
+      ? SUPPORTED_CHANNELS
+      : Object.hasOwn(configured, "DFS Replication")
+        ? DFS_CHANNELS
+        : Object.keys(configured).length - extra.length === LEGACY_CHANNELS.length
+          && LEGACY_CHANNELS.every(name => Object.hasOwn(configured, name))
+          ? LEGACY_CHANNELS
+          : DEFAULT_CHANNELS;
+    shape = [...core, ...extra];
+  }
+  const active = new Set<string>();
+  for (const name of shape) {
+    const enabled = configured && Object.hasOwn(configured, name)
+      ? configured[name] === true
+      : !OPTIONAL_DC_CHANNELS.has(name);
+    if (enabled) active.add(name);
+  }
+  return active;
+}
+
+export function isDcGroupPresentInCollection(agent: AgentItem, group: string) {
+  const dcModule = agent.assigned_modules.find(item =>
+    typeof item === "string" ? item === "sli.windows.ad-dc" : item.module_id === "sli.windows.ad-dc" && item.enabled);
+  if (!dcModule) return false;
+  const config = typeof dcModule === "string" ? {} : (dcModule.config ?? {});
+  const channels = activeDcCollectionChannels(config);
+  const neededChannels = DC_GROUP_COLLECTION_CHANNELS[group] ?? [];
+  if (!neededChannels.length || !neededChannels.every(channel => channels.has(channel))) return false;
+  if (AUTH_SMB_GROUPS.has(group)) return true;
+  const neededIds = DC_GROUP_EVENT_IDS[group] ?? [];
+  if (Array.isArray(config.allow_event_ids)) {
+    const allowed = new Set(config.allow_event_ids.filter((id): id is number => typeof id === "number"));
+    return neededIds.every(id => allowed.has(id));
+  }
+  return neededIds.every(id => !EXPLICIT_EVENT_IDS.has(id));
+}
+
+export function isDcGroupRemovable(agent: AgentItem, group: string) {
+  if (agent.collection_policy?.dc_audit_groups?.includes(group)) return true;
+  return isDcGroupPresentInCollection(agent, group);
+}
+
+export function supportsDcGroupRemoval(agent: AgentItem) {
+  const report = agent.windows_audit && "windows_audit_v2" in agent.windows_audit ? agent.windows_audit : undefined;
+  return agent.rights_probe?.dc_audit_client_v1 === true
+    && agent.rights_probe?.windows_audit_group_off_v1 === true
+    && report?.windows_audit_v2 === true;
+}

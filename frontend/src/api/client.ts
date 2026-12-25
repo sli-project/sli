@@ -140,7 +140,6 @@ export type AgentItem = {
   firewall_audit_restore_incompatible?: boolean;
   workstation_firewall_collection_suspended?: boolean;
   dc_auth_smb_manage_v1?: boolean;
-  supports_group_removal?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
   policy_audit?: AgentPolicyAuditEntry[];
@@ -148,7 +147,7 @@ export type AgentItem = {
   assigned_modules: Array<string | { module_id: string; enabled: boolean; config: Record<string, unknown>; error_code?: "agent_module_unsupported" }>;
   certificates: Array<{ serial: string; not_after: string; revoked_at: string | null }>;
   rights_probe: { pending?: { request_id: string; requested_at: string }; last_result?: { status: "allowed" | "denied" | "unavailable"; policy_revision: number; reported_at: string };
-    workstation_audit_client_v1?: boolean; dc_audit_client_v1?: boolean; dc_audit_group_off_v1?: boolean };
+    workstation_audit_client_v1?: boolean; dc_audit_client_v1?: boolean; windows_audit_group_off_v1?: boolean };
 };
 
 export type RadiusPluginSource = {

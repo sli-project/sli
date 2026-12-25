@@ -9673,6 +9673,7 @@ export const en: Record<MessageKey, string> = {
   "agents.auditTable.enabling": "Enabling…",
   "agents.auditTable.disabling": "Disabling…",
   "agents.auditTable.enableFailed": "Could not enable",
+  "agents.auditTable.disableFailed": "Could not disable",
   "agents.auditTable.retry": "Retry",
   "agents.auditTable.val.present": "present",
   "agents.auditTable.val.none": "none",

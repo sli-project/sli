@@ -605,6 +605,7 @@ function AgentsContent() {
             || selected.workstation_firewall_collection_suspended))
           && (access?.platform_owner || access?.capabilities.includes("access.manage"))
           ? <FirewallAuditPlanControls sessionKey={sessionKey} agent={selected} busy={action.isPending} timeZone={timeZone}
+            onlyWhenActionNeeded={auditRole === "domain_controller"}
             onSaved={async () => {
               void client.invalidateQueries({ queryKey: ["setup-status"] });
               await client.invalidateQueries({ queryKey: ["admin-agents"] });

@@ -8,8 +8,9 @@ import { formatDateTime } from "../../shared/date-time";
 import { authenticationPolicyChannel, dcFirewallChannel, smbAuditChannel } from "./agent-actions";
 import {
   auditPlanLabel, buildDisablePlanInput, buildEnablePlanInput, confirmationMessages,
-  defaultDcAuditGroups, dpapiBackupKeyFailure, initialAuditGroups, isStalePlanError,
-  optionalGroupIssue, planErrorMessageKey, templateFailure,
+  DC_GROUP_EVENT_IDS, defaultDcAuditGroups, dpapiBackupKeyFailure, initialAuditGroups,
+  isDcGroupRemovable, isStalePlanError, optionalGroupIssue, planErrorMessageKey,
+  supportsDcGroupRemoval, templateFailure,
 } from "./agent-audit-plan";
 import "./agent-audit-plan.css";
 
@@ -48,37 +49,7 @@ export const DC_AUDIT_ROWS: readonly DcAuditRowSpec[] = [
   { key: "firewall", titleKey: "agents.auditTable.row.firewall.title", detectKey: "agents.auditTable.row.firewall.detect", groups: ["firewall_policy", "firewall_operational"], optionalGroup: "firewall_blocks", optionalSwitch: "firewall_blocks" },
 ];
 
-const GROUP_EVENT_IDS: Record<string, readonly number[]> = {
-  logons: [4624, 4625, 4634, 4647, 4648, 4672, 4768, 4769, 4770, 4771, 4776],
-  accounts: [4720, 4722, 4723, 4724, 4725, 4726, 4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4738, 4740, 4741, 4742, 4743, 4754, 4755, 4756, 4757, 4758, 4764, 4765, 4766, 4767, 4781, 4794],
-  directory_changes: [4662, 5136, 5137, 5141],
-  adws_connections: [5156],
-  group_policy: [1058, 5136, 5137, 5141, 6144, 6145],
-  policy_changes: [104, 1102, 1104, 1108, 4608, 4612, 4616, 4621, 4704, 4705, 4706, 4707, 4713, 4716, 4719, 4739, 4865, 4866, 4867, 4906, 4907, 4912, 5827, 5828, 5829, 5830, 5831],
-  scheduled_tasks: [100, 101, 102, 106, 107, 108, 110, 118, 119, 129, 140, 142, 200, 201, 301, 310, 311, 314, 317, 318, 319, 324, 325, 329, 332, 706, 709, 4698, 4699, 4700, 4701, 4702],
-  processes: [4104, 4688, 4689, 4697, 7036, 7040, 7045],
-  powershell: [4100, 4103, 4104, 40961, 40962, 53504],
-  ntlm_dc: [4022, 4023, 4030, 4031, 4032, 4033, 8001, 8002, 8003, 8004],
-  dpapi_activity: [4692, 4693],
-  dpapi_backup_key_sacl: [4662],
-  replication: [1988, 2042, 2087, 2088, 2095, 4930],
-  dfsr: [2213, 4012, 4602, 4604],
-  dns: [4016, 5504],
-  dns_records: [513, 514, 515, 516, 517, 518, 519, 520],
-  ldap_audit: [2889, 3039, 3074, 3075],
-  share_changes: [5142, 5143, 5144],
-  smb_server_audit: [3000, 3021, 3024, 3025, 3026, 3027],
-  kerberos_certificates: [39, 40, 41],
-  authentication_policies: [105, 106, 305, 306],
-  certificate_templates_sacl: [5136, 5137, 5141],
-  device_installation: [6423, 6424],
-  boot_configuration: [4826],
-  code_integrity: [5038],
-  dc_laps: [10031, 10043, 10044],
-  firewall_policy: [4954, 4957, 4958, 5027, 5028],
-  firewall_operational: [2004, 2005, 2006, 2008, 2009, 2010, 2032, 2033, 2084, 2097],
-  firewall_blocks: [5157],
-};
+const GROUP_EVENT_IDS = DC_GROUP_EVENT_IDS;
 
 const GROUP_SETTINGS: Record<string, readonly CatalogSetting[]> = {
   logons: [
@@ -223,6 +194,7 @@ type ComputedRow = {
   detect: string;
   offeredGroups: string[];
   enableableGroups: string[];
+  removableGroups: string[];
   optionalOffered: boolean;
   settings: SettingDetail[];
   eventIds: number[];
@@ -236,6 +208,17 @@ type ComputedRow = {
   blockReason?: string;
   failureReason?: string;
   canRetry: boolean;
+};
+
+type RetryTarget =
+  | { kind: "row"; rowKey: string; next: boolean }
+  | { kind: "enableAll" }
+  | { kind: "optional"; id: OptionalSwitchId; rowKey: string; next: boolean; limitValue?: string };
+
+type RowError = {
+  action: "enabling" | "disabling";
+  message: string;
+  retry?: RetryTarget;
 };
 
 type PendingState = {
@@ -317,8 +300,11 @@ function ownerLabel(
 
 function isObservationCurrent(agent: AgentItem) {
   const report = agent.windows_audit;
-  if (!report || !("policy_revision" in report)) return false;
-  if (report.dc_audit_support === "v1") return agent.audit_plan_ready === true;
+  if (!report) return false;
+  if ("dc_audit_support" in report && report.dc_audit_support === "v1") {
+    return agent.audit_plan_ready === true;
+  }
+  if (!("policy_revision" in report)) return false;
   return report.policy_revision === agent.policy_revision && agent.audit_plan_ready !== false;
 }
 
@@ -437,6 +423,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
   onSaved: () => Promise<void>; busy?: boolean;
 }) {
   const report = agent.windows_audit && "policy_revision" in agent.windows_audit ? agent.windows_audit as AgentWindowsAudit : undefined;
+  const hasReport = Boolean(report);
   const current = isObservationCurrent(agent);
   const dcSettings = new Map(report?.dc_settings?.map(item => [item.name, item]));
   const reqMap = new Map(report?.families?.domain_controller?.required?.map(item => [item.subcategory, item]));
@@ -457,8 +444,8 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
   });
 
   const [pendingRows, setPendingRows] = useState<Record<string, PendingState>>({});
-  const [rowErrors, setRowErrors] = useState<Record<string, { message: string; retry: () => void }>>({});
-  const [globalError, setGlobalError] = useState<{ message: string; retry?: () => void }>();
+  const [rowErrors, setRowErrors] = useState<Record<string, RowError>>({});
+  const [globalError, setGlobalError] = useState<{ message: string; retry?: RetryTarget }>();
   const [rolePending, setRolePending] = useState(false);
   const [previewTasks, setPreviewTasks] = useState<{ revision: number; tasks: DcAuditTaskObservation[] }>();
   const [removalSupportByRevision, setRemovalSupportByRevision] = useState<{ revision: number; supported: boolean }>();
@@ -468,11 +455,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
 
   const previewSupportsRemoval = removalSupportByRevision?.revision === agent.policy_revision
     ? removalSupportByRevision.supported : undefined;
-  const supportsGroupRemoval = previewSupportsRemoval !== undefined ? previewSupportsRemoval
-    : agent.supports_group_removal === false ? false
-    : report?.windows_audit_v2 === false ? false
-    : agent.rights_probe.dc_audit_group_off_v1 === false ? false
-    : true;
+  const supportsGroupRemoval = supportsDcGroupRemoval(agent) && previewSupportsRemoval !== false;
 
   const taskMap = new Map<string, DcAuditTaskObservation>();
   for (const task of agent.audit_plan_tasks ?? []) taskMap.set(task.group, task);
@@ -483,6 +466,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
   const managedGroups = new Set(agent.collection_policy?.manage_windows_audit ? (agent.collection_policy.dc_audit_groups ?? []) : []);
   const managedChannels = new Set(agent.collection_policy?.manage_windows_audit ? (agent.collection_policy.dc_audit_managed_event_channels ?? []) : []);
   const globalDisabled = agent.status !== "active" || !canManage || busy || rolePending || enableAllPending;
+  const controlsDisabled = globalDisabled || !current;
 
   const isPendingActive = (state?: PendingState) => {
     if (!state) return false;
@@ -497,7 +481,8 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     if (!offeredGroups.length && !(spec.optionalGroup && optionalOffered)) return [];
 
     const enableableGroups = offeredGroups.filter(group => !optionalGroupIssue(agent, group, dcSettings, current));
-    const blockKeys = offeredGroups.map(group => optionalGroupIssue(agent, group, dcSettings, current)).filter((item): item is MessageKey => Boolean(item));
+    const removableGroups = offeredGroups.filter(group => isDcGroupRemovable(agent, group));
+    const blockKeys = offeredGroups.map(group => optionalGroupIssue(agent, group, dcSettings, hasReport)).filter((item): item is MessageKey => Boolean(item));
     const blockReason = !enableableGroups.length && blockKeys.length ? t(blockKeys[0]) : undefined;
 
     const settingMap = new Map<string, SettingDetail>();
@@ -508,26 +493,27 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
         for (const check of task.checks) {
           if (check.name === "ntlm_generation" && settingMap.size > 0) continue;
           if (!settingMap.has(check.name)) {
+            const effectiveCheck = current || check.state !== "unknown" || check.confirmed != null ? check : undefined;
             const detail = buildSettingDetail(
-              check.name, undefined, undefined, current, reqMap, dcSettings, check, report?.dc_ldap_audit,
+              check.name, undefined, undefined, hasReport, reqMap, dcSettings, effectiveCheck, report?.dc_ldap_audit,
               sliManaged || managedChannels.has(check.name), check.name === "smb_spn_audit" || check.name === "ldap_cbt_events",
             );
             settingMap.set(check.name, detail);
           }
         }
         if (group === "ldap_audit" && report?.dc_ldap_audit && !settingMap.has("ldap_signing")) {
-          settingMap.set("ldap_signing", buildSettingDetail("ldap_signing", "ldap_signing", undefined, current, reqMap, dcSettings, undefined, report.dc_ldap_audit, false, true));
+          settingMap.set("ldap_signing", buildSettingDetail("ldap_signing", "ldap_signing", undefined, hasReport, reqMap, dcSettings, undefined, report.dc_ldap_audit, false, true));
         }
       } else {
         const catalog = GROUP_SETTINGS[group] ?? [];
         for (const item of catalog) {
           if (settingMap.has(item.name)) continue;
           const detail = buildSettingDetail(
-            item.name, item.kind, item.mask, current, reqMap, dcSettings, undefined, report?.dc_ldap_audit,
+            item.name, item.kind, item.mask, hasReport, reqMap, dcSettings, undefined, report?.dc_ldap_audit,
             sliManaged || managedChannels.has(item.name), Boolean(item.readOnly && item.kind !== "ldap_level"),
           );
           if (group === "kerberos_certificates" || group === "boot_configuration") {
-            if (current && detail.inForce === true && !managedGroups.has(group) && collectionExplicitlyExcludesGroup(agent, group)) {
+            if (hasReport && detail.inForce === true && !managedGroups.has(group) && collectionExplicitlyExcludesGroup(agent, group)) {
               detail.inForce = false;
               detail.currentText = t("agents.auditTable.val.disabled");
             }
@@ -537,24 +523,24 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
         if (group === "directory_changes") {
           for (const extra of ["replication_rights_sacl", "domain_root_sacl"]) {
             if ((dcSettings.has(extra) || reqMap.has(extra)) && !settingMap.has(extra)) {
-              settingMap.set(extra, buildSettingDetail(extra, "sacl", undefined, current, reqMap, dcSettings, undefined, undefined, sliManaged));
+              settingMap.set(extra, buildSettingDetail(extra, "sacl", undefined, hasReport, reqMap, dcSettings, undefined, undefined, sliManaged));
             }
           }
         }
         if (group === "group_policy" && dcSettings.has("gpo_children_sacl") && !settingMap.has("gpo_children_sacl")) {
-          settingMap.set("gpo_children_sacl", buildSettingDetail("gpo_children_sacl", "sacl", undefined, current, reqMap, dcSettings, undefined, undefined, sliManaged));
+          settingMap.set("gpo_children_sacl", buildSettingDetail("gpo_children_sacl", "sacl", undefined, hasReport, reqMap, dcSettings, undefined, undefined, sliManaged));
         }
         if (group === "ntlm_dc") {
           for (const extra of ["ntlm_domain_audit", "ntlm_incoming_audit"]) {
             if (dcSettings.has(extra) && !settingMap.has(extra)) {
-              settingMap.set(extra, buildSettingDetail(extra, "setting", undefined, current, reqMap, dcSettings, undefined, undefined, sliManaged));
+              settingMap.set(extra, buildSettingDetail(extra, "setting", undefined, hasReport, reqMap, dcSettings, undefined, undefined, sliManaged));
             }
           }
         }
         if (group === "smb_server_audit") {
           for (const extra of ["smb1_access_audit", "smb_signing_audit", "smb_spn_audit"]) {
             if (dcSettings.has(extra) && !settingMap.has(extra)) {
-              settingMap.set(extra, buildSettingDetail(extra, "setting", undefined, current, reqMap, dcSettings, undefined, undefined, sliManaged, extra === "smb_spn_audit"));
+              settingMap.set(extra, buildSettingDetail(extra, "setting", undefined, hasReport, reqMap, dcSettings, undefined, undefined, sliManaged, extra === "smb_spn_audit"));
             }
           }
         }
@@ -581,7 +567,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       statusText = t(pending.action === "enabling" ? "agents.auditTable.enabling" : "agents.auditTable.disabling");
       statusTone = "pending";
     } else if (rowError) {
-      statusText = t("agents.auditTable.enableFailed");
+      statusText = t(rowError.action === "disabling" ? "agents.auditTable.disableFailed" : "agents.auditTable.enableFailed");
       statusTone = "danger";
     } else if (total > 0) {
       let base: string | null = null;
@@ -608,8 +594,8 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     }
 
     const canTurnOn = offeredGroups.length > 0 && enableableGroups.length > 0 && !isGpoControlled;
-    const canTurnOff = offeredGroups.length > 0 && supportsGroupRemoval && !isGpoControlled;
-    const switchDisabled = globalDisabled || Boolean(pending) || isGpoControlled
+    const canTurnOff = removableGroups.length > 0 && supportsGroupRemoval && !isGpoControlled;
+    const switchDisabled = controlsDisabled || Boolean(pending) || isGpoControlled
       || (isEnabled ? !canTurnOff : !canTurnOn);
 
     const eventIds = offeredGroups.flatMap(group => GROUP_EVENT_IDS[group] ?? []);
@@ -619,6 +605,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       detect: t(spec.detectKey),
       offeredGroups,
       enableableGroups,
+      removableGroups,
       optionalOffered,
       settings,
       eventIds,
@@ -631,14 +618,14 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       switchDisabled,
       blockReason,
       failureReason: rowError?.message ?? settingFailure,
-      canRetry: Boolean(rowError),
+      canRetry: Boolean(rowError?.retry),
     }];
   });
 
   const enabledRowCount = rows.filter(row => row.isEnabled).length;
   const totalRowCount = rows.length;
   const enableAllGroups = rows.flatMap(row => !row.isEnabled && !row.isGpoControlled ? row.enableableGroups : []);
-  const allComplete = totalRowCount > 0 && enabledRowCount === totalRowCount;
+  const allComplete = hasReport && totalRowCount > 0 && enabledRowCount === totalRowCount;
   const checkedAt = report?.checked_at ?? report?.reported_at;
 
   async function confirmRole() {
@@ -664,7 +651,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     rowKeys: string[],
     action: "enabling" | "disabling",
     input: ReturnType<typeof buildEnablePlanInput>,
-    retry: () => void,
+    retry: RetryTarget,
     isEnableAll = false,
   ) {
     if (isEnableAll) setEnableAllPending(true);
@@ -688,11 +675,18 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
         setPreviewTasks({ revision: agent.policy_revision, tasks: plan.tasks });
       }
       if (action === "disabling" && plan.supports_group_removal === false) {
+        const message = t("agents.auditPlan.upgrade");
         setPendingRows(prev => {
           const next = { ...prev };
           for (const key of rowKeys) delete next[key];
           return next;
         });
+        setRowErrors(prev => {
+          const next = { ...prev };
+          for (const key of rowKeys) next[key] = { action, message };
+          return next;
+        });
+        if (rowKeys.length === 1) setExpandedRow(rowKeys[0]);
         return;
       }
       if (!plan.can_apply) {
@@ -711,7 +705,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
         } else {
           setRowErrors(prev => {
             const next = { ...prev };
-            for (const key of rowKeys) next[key] = { message, retry };
+            for (const key of rowKeys) next[key] = { action, message, retry };
             return next;
           });
           if (rowKeys.length === 1) setExpandedRow(rowKeys[0]);
@@ -738,7 +732,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       } else {
         setRowErrors(prev => {
           const next = { ...prev };
-          for (const key of rowKeys) next[key] = { message, retry };
+          for (const key of rowKeys) next[key] = { action, message, retry };
           return next;
         });
         if (rowKeys.length === 1) setExpandedRow(rowKeys[0]);
@@ -755,38 +749,52 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       const targetGroups = row.enableableGroups;
       if (!targetGroups.length) return;
       const input = buildEnablePlanInput(agent, targetGroups, options, dcSettings, current);
-      void executePlan([row.spec.key], "enabling", input, () => toggleRow(row, true));
+      void executePlan([row.spec.key], "enabling", input, { kind: "row", rowKey: row.spec.key, next: true });
     } else {
-      const removeGroups = row.offeredGroups;
+      const removeGroups = row.removableGroups;
       if (!removeGroups.length) return;
       const input = buildDisablePlanInput(agent, removeGroups);
-      void executePlan([row.spec.key], "disabling", input, () => toggleRow(row, false));
+      void executePlan([row.spec.key], "disabling", input, { kind: "row", rowKey: row.spec.key, next: false });
     }
   }
 
   function enableAll() {
-    if (globalDisabled || !enableAllGroups.length) return;
+    if (controlsDisabled || !enableAllGroups.length) return;
     const targetRowKeys = rows.filter(row => !row.isEnabled && !row.isGpoControlled && row.enableableGroups.length > 0).map(row => row.spec.key);
     const input = buildEnablePlanInput(agent, enableAllGroups, options, dcSettings, current);
-    void executePlan(targetRowKeys, "enabling", input, enableAll, true);
+    void executePlan(targetRowKeys, "enabling", input, { kind: "enableAll" }, true);
+  }
+
+  function runRetry(target: RetryTarget) {
+    if (target.kind === "enableAll") {
+      enableAll();
+      return;
+    }
+    if (target.kind === "optional") {
+      runOptionalChange(target.id, target.rowKey, target.next, target.limitValue);
+      return;
+    }
+    const latestRow = rows.find(item => item.spec.key === target.rowKey);
+    if (latestRow) toggleRow(latestRow, target.next);
   }
 
   function optionalState(id: OptionalSwitchId): { checked: boolean; disabled: boolean; title: string; warning: string } {
     if (id === "process_command_line") {
-      const checked = current && (report?.command_line_enabled === true || dcSettings.get("process_command_line")?.enabled === true);
-      const gpo = current && dcSettings.get("process_command_line")?.state === "managed_by_gpo";
+      const checked = hasReport && (report?.command_line_enabled === true || dcSettings.get("process_command_line")?.enabled === true);
+      const gpo = hasReport && dcSettings.get("process_command_line")?.state === "managed_by_gpo";
       return {
         checked,
-        disabled: globalDisabled || gpo || isPendingActive(pendingRows.processes),
+        disabled: controlsDisabled || gpo || isPendingActive(pendingRows.processes),
         title: t("agents.auditTable.optional.commandLine.title"),
         warning: t("agents.auditTable.optional.commandLine.warning"),
       };
     }
     if (id === "adws_connections") {
       const task = taskMap.get("adws_connections");
-      const checked = current && (task?.state === "ok" || Boolean(agent.collection_policy?.audit_adws_connections && reqMap.get("filtering_platform_connection")?.actual_success === true));
+      const checked = hasReport && (task?.state === "ok" || Boolean(agent.collection_policy?.audit_adws_connections && reqMap.get("filtering_platform_connection")?.actual_success === true));
       const issue = optionalGroupIssue(agent, "adws_connections", dcSettings, current);
-      const disabled = globalDisabled || isPendingActive(pendingRows.directory_changes) || (checked ? !supportsGroupRemoval : Boolean(issue));
+      const canDisable = supportsGroupRemoval && isDcGroupRemovable(agent, "adws_connections");
+      const disabled = controlsDisabled || isPendingActive(pendingRows.directory_changes) || (checked ? !canDisable : Boolean(issue));
       return {
         checked,
         disabled,
@@ -795,9 +803,10 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       };
     }
     const task = taskMap.get("firewall_blocks");
-    const checked = current && (task?.state === "ok" || reqMap.get("filtering_platform_connection")?.actual_failure === true && !collectionExplicitlyExcludesGroup(agent, "firewall_blocks"));
+    const checked = hasReport && (task?.state === "ok" || reqMap.get("filtering_platform_connection")?.actual_failure === true && !collectionExplicitlyExcludesGroup(agent, "firewall_blocks"));
     const issue = optionalGroupIssue(agent, "firewall_blocks", dcSettings, current);
-    const disabled = globalDisabled || isPendingActive(pendingRows.firewall) || (checked ? !supportsGroupRemoval : Boolean(issue));
+    const canDisable = supportsGroupRemoval && isDcGroupRemovable(agent, "firewall_blocks");
+    const disabled = controlsDisabled || isPendingActive(pendingRows.firewall) || (checked ? !canDisable : Boolean(issue));
     return {
       checked,
       disabled,
@@ -807,9 +816,11 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
   }
 
   function runOptionalChange(id: OptionalSwitchId, rowKey: string, next: boolean, limitValue?: string) {
+    if (controlsDisabled) return;
+    const retry: RetryTarget = { kind: "optional", id, rowKey, next, limitValue };
     if (id === "process_command_line") {
       const input = buildEnablePlanInput(agent, ["processes"], options, dcSettings, current, { audit_process_command_line: next });
-      void executePlan([rowKey], next ? "enabling" : "disabling", input, () => runOptionalChange(id, rowKey, next, limitValue));
+      void executePlan([rowKey], next ? "enabling" : "disabling", input, retry);
       return;
     }
     if (id === "adws_connections") {
@@ -818,19 +829,19 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
         const parsed = limitValue?.trim() ? Number(limitValue) : undefined;
         if (parsed !== undefined && Number.isInteger(parsed) && parsed > 0) windows.adws_burst_threshold = parsed;
         const input = buildEnablePlanInput(agent, ["adws_connections"], options, dcSettings, current, windows);
-        void executePlan([rowKey], "enabling", input, () => runOptionalChange(id, rowKey, true, limitValue));
+        void executePlan([rowKey], "enabling", input, retry);
       } else {
         const input = buildDisablePlanInput(agent, ["adws_connections"]);
-        void executePlan([rowKey], "disabling", input, () => runOptionalChange(id, rowKey, false));
+        void executePlan([rowKey], "disabling", input, retry);
       }
       return;
     }
     if (next) {
       const input = buildEnablePlanInput(agent, ["firewall_blocks"], options, dcSettings, current, null);
-      void executePlan([rowKey], "enabling", input, () => runOptionalChange(id, rowKey, true));
+      void executePlan([rowKey], "enabling", input, retry);
     } else {
       const input = buildDisablePlanInput(agent, ["firewall_blocks"]);
-      void executePlan([rowKey], "disabling", input, () => runOptionalChange(id, rowKey, false));
+      void executePlan([rowKey], "disabling", input, retry);
     }
   }
 
@@ -859,9 +870,10 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       wrap: true,
       render: row => <span className="sli-agent-audit-table__status" data-tone={row.statusTone}>
         <span>{row.statusText}</span>
-        {row.canRetry ? <Button variant="ghost" className="sli-agent-audit-table__retry" onClick={event => {
+        {row.canRetry ? <Button variant="ghost" className="sli-agent-audit-table__retry" disabled={controlsDisabled} onClick={event => {
           event.stopPropagation();
-          rowErrors[row.spec.key]?.retry();
+          const retry = rowErrors[row.spec.key]?.retry;
+          if (retry) runRetry(retry);
         }}>{t("agents.auditTable.retry")}</Button> : null}
       </span>,
     },
@@ -910,7 +922,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
       </div> : null}
       {row.failureReason || row.blockReason ? <div className="sli-agent-audit-details__issue" role={row.failureReason ? "alert" : "status"}>
         <span>{row.failureReason ?? row.blockReason}</span>
-        {retryAction ? <Button onClick={() => retryAction()}>{t("agents.auditTable.retry")}</Button> : null}
+        {retryAction ? <Button disabled={controlsDisabled} onClick={() => runRetry(retryAction)}>{t("agents.auditTable.retry")}</Button> : null}
       </div> : null}
       <div className="sli-agent-audit-details__events">
         {t("agents.auditTable.events", { ids: formatEventIds(eventList) })}
@@ -950,8 +962,8 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     </div> : null}
     {agent.dc_collection_suspended ? <p role="alert">{t("agents.dcCollectionSuspended")}</p> : null}
     <div className="sli-agent-audit-table__toolbar">
-      <span className="sli-agent-audit-table__summary">{t("agents.auditTable.enabledSummary", { enabled: enabledRowCount, total: totalRowCount })}</span>
-      {!allComplete ? <Button variant="primary" disabled={globalDisabled || !enableAllGroups.length} onClick={enableAll}>
+      {hasReport ? <span className="sli-agent-audit-table__summary">{t("agents.auditTable.enabledSummary", { enabled: enabledRowCount, total: totalRowCount })}</span> : null}
+      {!allComplete ? <Button variant="primary" disabled={controlsDisabled || !enableAllGroups.length} onClick={enableAll}>
         {t("agents.auditTable.enableAll")}
       </Button> : null}
       {checkedAt ? <span className="sli-agent-audit-table__checked">
@@ -960,7 +972,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     </div>
     {globalError ? <div className="sli-agent-audit-details__issue" role="alert">
       <span>{globalError.message}</span>
-      {globalError.retry ? <Button onClick={() => globalError.retry?.()}>{t("agents.auditTable.retry")}</Button> : null}
+      {globalError.retry ? <Button disabled={controlsDisabled} onClick={() => { if (globalError.retry) runRetry(globalError.retry); }}>{t("agents.auditTable.retry")}</Button> : null}
     </div> : null}
     <DataTable
       columns={columns}
@@ -987,7 +999,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
             </label> : null}
             <div className="sli-ds-form__actions">
               <AriaButton className="sli-ds-button" autoFocus onPress={() => setConfirmOptional(null)}>{t("agents.cancel")}</AriaButton>
-              <AriaButton className="sli-ds-button sli-ds-button--primary" isDisabled={globalDisabled} onPress={() => {
+              <AriaButton className="sli-ds-button sli-ds-button--primary" isDisabled={controlsDisabled} onPress={() => {
                 const chosen = confirmOptional;
                 const threshold = adwsThreshold;
                 setConfirmOptional(null);

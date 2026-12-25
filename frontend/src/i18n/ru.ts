@@ -9669,6 +9669,7 @@ export const ru = {
   "agents.auditTable.enabling": "Включается…",
   "agents.auditTable.disabling": "Выключается…",
   "agents.auditTable.enableFailed": "Не удалось включить",
+  "agents.auditTable.disableFailed": "Не удалось выключить",
   "agents.auditTable.retry": "Повторить",
   "agents.auditTable.val.present": "есть",
   "agents.auditTable.val.none": "нет",

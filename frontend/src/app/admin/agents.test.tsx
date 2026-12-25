@@ -226,7 +226,10 @@ it.each([
 
 it("opens an authorized agent directly on Windows audit and supplies its server channel options", async () => {
   state.owner = false; state.capabilities = ["access.manage"];
-  const dc = { ...agent, machine_role: "domain_controller", assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  const dc = { ...agent, machine_role: "domain_controller", audit_plan_ready: true,
+    windows_audit: { policy_revision: 2, reported_at: "2026-12-20T10:00:00Z", management_state: "disabled",
+      command_line_enabled: null, families: {}, dc_audit_support: "v1" },
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
   state.list.mockResolvedValue({ items: [dc], audit_plan_options: [{ group: "dns", managed_event_channels: ["DNS Server"] }] });
   state.dcAuditPlan.mockResolvedValue({ requires_agent_update: false, can_apply: true, awaiting_current_report: false,
     plan_sha256: "a".repeat(64), collection: { allow_event_ids_before: [], allow_event_ids_after: [4016, 5504], channels: [] },
@@ -236,13 +239,44 @@ it("opens an authorized agent directly on Windows audit and supplies its server 
   mount();
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
   expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
-  expect(await drawer.findByRole("heading", { name: t("agents.firewallAudit.title") })).toBeTruthy();
-  expect(state.firewallAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, action: "inspect", groups: [] });
+  await waitFor(() => expect(state.firewallAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, action: "inspect", groups: [] }));
+  expect(drawer.queryByRole("heading", { name: t("agents.firewallAudit.title") })).toBeNull();
   expect(state.dcAuditPlan).not.toHaveBeenCalled();
   await userEvent.click(drawer.getByRole("switch", { name: t("agents.auditTable.row.dns.title") }));
   await waitFor(() => expect(state.dcAuditPlan).toHaveBeenCalledWith({
     agent_id: agent.id, expected_revision: 2, groups: ["dns"], windows: { audit_event_channels: true },
   }));
+});
+
+it("hides the firewall audit block on a DC without active firewall settings and shows it when restore_required is set", async () => {
+  const dc = { ...agent, machine_role: "domain_controller", audit_plan_ready: true,
+    windows_audit: { policy_revision: 2, reported_at: "2026-12-20T10:00:00Z", management_state: "disabled",
+      command_line_enabled: null, families: {}, dc_audit_support: "v1" },
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [dc], audit_plan_options: [{ group: "dns", managed_event_channels: ["DNS Server"] }] });
+  let resolveInspect!: (value: unknown) => void;
+  state.firewallAuditPlan.mockImplementationOnce(() => new Promise(resolve => { resolveInspect = resolve; }));
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  await waitFor(() => expect(state.firewallAuditPlan).toHaveBeenCalledTimes(1));
+  expect(drawer.queryByRole("heading", { name: t("agents.firewallAudit.title") })).toBeNull();
+  await act(async () => {
+    resolveInspect({
+      agent_id: agent.id, expected_revision: 2, blocking_reason: null, workstation: false,
+      current_groups: [], active_settings: [], checks: [], restore_required: false, older_collection_suspended: false,
+    });
+  });
+  expect(drawer.queryByRole("heading", { name: t("agents.firewallAudit.title") })).toBeNull();
+
+  cleanup();
+  state.firewallAuditPlan.mockResolvedValueOnce({
+    agent_id: agent.id, expected_revision: 2, blocking_reason: null, workstation: false,
+    current_groups: [], active_settings: [], checks: [], restore_required: true, older_collection_suspended: false,
+  });
+  mount();
+  const drawerRestore = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  expect(await drawerRestore.findByRole("heading", { name: t("agents.firewallAudit.title") })).toBeTruthy();
 });
 
 it.each(["ru", "en"] as const)("repairs the legacy controller role only by a deliberate action in Windows audit (%s)", async (locale) => {

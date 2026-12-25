@@ -24,7 +24,7 @@ const baseAgent: AgentItem & { windows_audit: AgentWindowsAudit } = {
   last_seen: "2026-12-20T10:00:00Z",
   policy_revision: 7,
   applied_policy_revision: 7,
-  rights_probe: {},
+  rights_probe: { dc_audit_client_v1: true, windows_audit_group_off_v1: true },
   certificates: [],
   assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
   audit_plan_ready: true,
@@ -47,6 +47,7 @@ const baseAgent: AgentItem & { windows_audit: AgentWindowsAudit } = {
   windows_audit: {
     policy_revision: 7, reported_at: "2026-12-20T10:00:00Z", checked_at: "2026-12-20T09:59:00Z",
     management_state: "applied", command_line_enabled: false, families: {}, dc_audit_support: "v1",
+    windows_audit_v2: true,
     dc_audit_groups: ["scheduled_tasks"],
     dc_settings: [
       { name: "Microsoft-Windows-TaskScheduler/Operational", state: "ok", enabled: true },
@@ -155,9 +156,104 @@ describe("AgentAuditTable", () => {
     expect(screen.getByText(t("agents.auditTable.enabled"))).toBeTruthy();
     expect(screen.queryByRole("button", { name: t("agents.auditTable.enableAll") })).toBeNull();
 
-    view.rerender(<AgentAuditTable agent={{ ...baseAgent, audit_plan_ready: false }} options={optionsOf("powershell")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    view.rerender(<AgentAuditTable agent={{ ...baseAgent, windows_audit: undefined, audit_plan_ready: false }} options={optionsOf("powershell")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
     const psRow = screen.getByText(t("agents.auditTable.row.powershell.title")).closest("tr")!;
     expect(within(psRow).getByText("—")).toBeTruthy();
+    expect(screen.queryByText(/Включено 0 из/)).toBeNull();
+  });
+
+  it("keeps last report states and count when report is from previous revision with audit_plan_ready false, disables switches and Enable all, and hides count when no report exists", () => {
+    const previousReportAgent: AgentItem = {
+      ...baseAgent,
+      policy_revision: 8,
+      applied_policy_revision: 7,
+      audit_plan_ready: false,
+      windows_audit: {
+        ...baseAgent.windows_audit,
+        policy_revision: 7,
+        families: {
+          domain_controller: {
+            state: "ok", non_security_channels: [], required: [
+              { guid: "g1", subcategory: "other_object_access", state: "ok", success: true, failure: false, actual_success: true, actual_failure: false, enabled_at: "2026-12-20T09:59:00Z" },
+            ],
+          },
+        },
+      },
+    };
+    const view = render(<AgentAuditTable agent={previousReportAgent} options={optionsOf("scheduled_tasks", "powershell")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(screen.getByText(t("agents.auditTable.enabledSummary", { enabled: 1, total: 2 }))).toBeTruthy();
+    expect(screen.getByText(t("agents.auditTable.enabled"))).toBeTruthy();
+    expect(screen.getByText(t("agents.auditTable.disabled"))).toBeTruthy();
+    expect(screen.getByRole("switch", { name: t("agents.auditTable.row.scheduled_tasks.title") })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("switch", { name: t("agents.auditTable.row.powershell.title") })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: t("agents.auditTable.enableAll") })).toHaveProperty("disabled", true);
+
+    fireEvent.click(screen.getByText(t("agents.auditTable.row.scheduled_tasks.title")).closest("tr")!);
+    const details = screen.getByRole("group", { name: t("agents.auditTable.row.scheduled_tasks.title") });
+    expect(within(details).getAllByText("SLI").length).toBeGreaterThanOrEqual(1);
+
+    view.rerender(<AgentAuditTable agent={{ ...baseAgent, windows_audit: undefined, audit_plan_ready: false }} options={optionsOf("scheduled_tasks", "powershell")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(screen.queryByText(/Включено \d+ из \d+/)).toBeNull();
+    expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole("switch", { name: t("agents.auditTable.row.scheduled_tasks.title") })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: t("agents.auditTable.enableAll") })).toHaveProperty("disabled", true);
+  });
+
+  it("sends only active groups in remove_groups for a multi-group row (DPAPI keys) and disables switch when no group is removable", async () => {
+    const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue({ ...okPlan, remove_groups: ["dpapi_activity"] });
+    const apply = vi.spyOn(api, "applyAgentAuditPlan").mockResolvedValue(savedRevision);
+    const onSaved = vi.fn().mockResolvedValue(undefined);
+    const dpapiAgent: AgentItem = {
+      ...baseAgent,
+      assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: { allow_event_ids: [4624, 4692, 4693] } }],
+      collection_policy: {
+        ...baseAgent.collection_policy!,
+        dc_audit_groups: ["dpapi_activity"],
+      },
+      windows_audit: {
+        ...baseAgent.windows_audit,
+        families: {
+          domain_controller: {
+            state: "ok", non_security_channels: [], required: [
+              { guid: "g-dpapi", subcategory: "dpapi_activity", state: "ok", success: true, failure: true, actual_success: true, actual_failure: true },
+              { guid: "g-dsa", subcategory: "directory_service_access", state: "ok", success: true, failure: false, actual_success: true, actual_failure: false },
+            ],
+          },
+        },
+        dc_settings: [
+          { name: "dpapi_backup_key_sacl", state: "ok", enabled: true },
+        ],
+      },
+    };
+    const view = render(<AgentAuditTable agent={dpapiAgent} options={optionsOf("dpapi_activity", "dpapi_backup_key_sacl")} canManage timeZone="UTC" onSaved={onSaved}/>);
+    const sw = () => screen.getByRole("switch", { name: t("agents.auditTable.row.dpapi.title") });
+    expect(sw()).toHaveProperty("checked", true);
+    expect(sw()).toHaveProperty("disabled", false);
+    fireEvent.click(sw());
+
+    await waitFor(() => expect(preview).toHaveBeenCalledWith({
+      agent_id: baseAgent.id,
+      expected_revision: 7,
+      groups: [],
+      windows: null,
+      remove_groups: ["dpapi_activity"],
+    }));
+    await waitFor(() => expect(apply).toHaveBeenCalledWith({
+      agent_id: baseAgent.id,
+      expected_revision: 7,
+      groups: [],
+      windows: null,
+      remove_groups: ["dpapi_activity"],
+      plan_sha256: okPlan.plan_sha256,
+    }));
+
+    view.rerender(<AgentAuditTable agent={{
+      ...dpapiAgent,
+      assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: { allow_event_ids: [4624] } }],
+      collection_policy: { ...dpapiAgent.collection_policy!, dc_audit_groups: [] },
+    }} options={optionsOf("dpapi_activity", "dpapi_backup_key_sacl")} canManage timeZone="UTC" onSaved={onSaved}/>);
+    expect(sw()).toHaveProperty("checked", true);
+    expect(sw()).toHaveProperty("disabled", true);
   });
 
   it("disables policy-controlled rows, shows policy name or fallback, and skips them plus optional flags in Enable all", async () => {
@@ -309,7 +405,53 @@ describe("AgentAuditTable", () => {
     expect(sw()).toHaveProperty("disabled", true);
   });
 
-  it("disables an enabled row switch when supports_group_removal is false on the agent or preview response", async () => {
+  it("requires windows_audit_group_off_v1, dc_audit_client_v1 and windows_audit_v2 to enable switch-off on an enabled row", () => {
+    const enabledAgent: AgentItem & { windows_audit: AgentWindowsAudit } = {
+      ...baseAgent,
+      windows_audit: {
+        ...baseAgent.windows_audit,
+        families: {
+          domain_controller: {
+            state: "ok", non_security_channels: [], required: [
+              { guid: "g1", subcategory: "other_object_access", state: "ok", success: true, failure: false, actual_success: true, actual_failure: false },
+            ],
+          },
+        },
+      },
+    };
+    const sw = () => screen.getByRole("switch", { name: t("agents.auditTable.row.scheduled_tasks.title") });
+
+    const view = render(<AgentAuditTable agent={{
+      ...enabledAgent,
+      rights_probe: { dc_audit_client_v1: true },
+    }} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(sw()).toHaveProperty("checked", true);
+    expect(sw()).toHaveProperty("disabled", true);
+
+    view.rerender(<AgentAuditTable agent={{
+      ...enabledAgent,
+      rights_probe: { dc_audit_client_v1: true, windows_audit_group_off_v1: false },
+    }} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(sw()).toHaveProperty("disabled", true);
+
+    view.rerender(<AgentAuditTable agent={{
+      ...enabledAgent,
+      rights_probe: { windows_audit_group_off_v1: true },
+    }} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(sw()).toHaveProperty("disabled", true);
+
+    view.rerender(<AgentAuditTable agent={{
+      ...enabledAgent,
+      windows_audit: { ...enabledAgent.windows_audit, windows_audit_v2: false },
+    }} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(sw()).toHaveProperty("disabled", true);
+
+    view.rerender(<AgentAuditTable agent={enabledAgent} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(sw()).toHaveProperty("disabled", false);
+  });
+
+  it.each(["ru", "en"] as const)("shows disableFailed and upgrade reason when switch-off preview answers supports_group_removal false (%s)", async locale => {
+    setLocale(locale);
     const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue({
       ...okPlan, supports_group_removal: false, can_apply: false,
     });
@@ -327,34 +469,42 @@ describe("AgentAuditTable", () => {
         },
       },
     };
-    const view = render(<AgentAuditTable agent={enabledAgent} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    render(<AgentAuditTable agent={enabledAgent} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
     const sw = () => screen.getByRole("switch", { name: t("agents.auditTable.row.scheduled_tasks.title") });
     fireEvent.click(sw());
     await waitFor(() => expect(preview).toHaveBeenCalledTimes(1));
     expect(apply).not.toHaveBeenCalled();
+    expect(await screen.findByText(t("agents.auditTable.disableFailed"))).toBeTruthy();
+    expect(screen.queryByText(t("agents.auditTable.enableFailed"))).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain(t("agents.auditPlan.upgrade"));
     await waitFor(() => expect(sw()).toHaveProperty("disabled", true));
-
-    view.rerender(<AgentAuditTable agent={{ ...enabledAgent, supports_group_removal: false }} options={optionsOf("scheduled_tasks")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
-    expect(sw()).toHaveProperty("disabled", true);
   });
 
-  it("shows refusal reason and Retry on apply failure, and reloads on stale revision conflict", async () => {
+  it("shows refusal reason and Retry on apply failure, reloads on stale revision conflict, and retries with the new expected_revision", async () => {
     const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(okPlan);
     const apply = vi.spyOn(api, "applyAgentAuditPlan")
       .mockRejectedValueOnce(new ApiResponseError(409, "agent_policy_revision_conflict"))
-      .mockResolvedValueOnce(savedRevision);
+      .mockResolvedValueOnce({ policy_revision: 9, status: "saved" as const });
     const onSaved = vi.fn().mockResolvedValue(undefined);
 
-    render(<AgentAuditTable agent={baseAgent} options={optionsOf("powershell")} canManage timeZone="UTC" onSaved={onSaved}/>);
+    const view = render(<AgentAuditTable agent={baseAgent} options={optionsOf("powershell")} canManage timeZone="UTC" onSaved={onSaved}/>);
     fireEvent.click(screen.getByRole("switch", { name: t("agents.auditTable.row.powershell.title") }));
 
     expect(await screen.findByText(t("agents.auditTable.enableFailed"))).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain(t("agents.auditPlan.stale"));
     expect(onSaved).toHaveBeenCalledTimes(1);
 
+    view.rerender(<AgentAuditTable agent={{
+      ...baseAgent,
+      policy_revision: 8,
+      applied_policy_revision: 8,
+      windows_audit: { ...baseAgent.windows_audit, policy_revision: 8 },
+    }} options={optionsOf("powershell")} canManage timeZone="UTC" onSaved={onSaved}/>);
+
     fireEvent.click(screen.getAllByRole("button", { name: t("agents.auditTable.retry") })[0]);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(preview).toHaveBeenCalledTimes(2);
+    expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({ expected_revision: 8 }));
+    expect(apply).toHaveBeenLastCalledWith(expect.objectContaining({ expected_revision: 8, plan_sha256: okPlan.plan_sha256 }));
   });
 
   it("disables controls without manage rights, expands one row via click/Enter/Space, and never expands when toggling switch", () => {
