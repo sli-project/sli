@@ -21,22 +21,22 @@ describe("buildNavigation for beta", () => {
   it("keeps preview modules off both menus unless the server opts in", () => {
     const defaultPaths = items(buildNavigation(allAccess, registry)).map((item) => item.path);
     const previewPaths = items(buildNavigation(allAccess, { ...registry, modules_preview: true })).map((item) => item.path);
-    for (const path of ["/report/file-audit.overview", "/report/workstations.overview"]) {
+    for (const path of ["/report/file-audit.overview", "/report/workstations.overview",
+      "/admin/plugins/sli.file-audit", "/admin/plugins/sli.workstations"]) {
       expect(defaultPaths).toContain(path);
       expect(previewPaths).toContain(path);
     }
     expect(previewPaths.filter(path => path.startsWith("/report/file-audit."))).toEqual(["/report/file-audit.overview"]);
-    for (const path of ["/report/vpn.connections",
-      "/admin/plugins/sli.file-audit", "/admin/plugins/sli.workstations", "/admin/plugins/sli.remote-access"]) {
+    for (const path of ["/report/vpn.connections", "/admin/plugins/sli.remote-access"]) {
       expect(defaultPaths).not.toContain(path);
       expect(previewPaths).toContain(path);
     }
   });
 
   it.each([
-    ["ru", ["Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Все модули"]],
-    ["en", ["Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "All modules"]],
-  ] as const)("shows only the ordered beta destinations in %s even with all grants", (locale, workLabels, adminLabels) => {
+    ["ru", ["Проблемы", "Изменения в домене", "Журнал событий", "Состояние AD", "Пользователи", "Компьютеры", "Групповые политики", "Файловые серверы", "Рабочие станции"], ["Состояние системы", "Агенты", "Пользователи и роли", "Оповещения", "Хранение", "Общие", "Все модули"], ["Active Directory", "Sigma", "Файловые серверы", "Рабочие станции", "Все модули"]],
+    ["en", ["Problems", "Domain changes", "Event journal", "AD state", "Users", "Computers", "Group policies", "File servers", "Workstations"], ["System status", "Agents", "Users & roles", "Notifications", "Storage", "General", "All modules"], ["Active Directory", "Sigma", "File servers", "Workstations", "All modules"]],
+  ] as const)("shows only the ordered beta destinations in %s even with all grants", (locale, workLabels, adminLabels, pluginLabels) => {
     vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
     setLocale(locale);
     const nav = buildNavigation(allAccess, registry);
@@ -50,6 +50,9 @@ describe("buildNavigation for beta", () => {
     expect(admin.map((item) => item.label)).toEqual(expect.arrayContaining([...adminLabels]));
     expect(admin).toContainEqual(expect.objectContaining({ path: "/admin/plugins/sli.ad", label: "Active Directory" }));
     expect(admin).toContainEqual(expect.objectContaining({ id: "admin-plugin-sigma", path: "/admin/plugins/sli.sigma", label: "Sigma" }));
+    expect(admin).toContainEqual(expect.objectContaining({ id: "admin-plugin-file-audit", path: "/admin/plugins/sli.file-audit", label: pluginLabels[2] }));
+    expect(admin).toContainEqual(expect.objectContaining({ id: "admin-plugin-workstations", path: "/admin/plugins/sli.workstations", label: pluginLabels[3] }));
+    expect(admin.slice(-5).map((item) => item.label)).toEqual([...pluginLabels]);
     expect(nav.every((section) => section.groups.length && section.groups.every((group) => group.items.length))).toBe(true);
   });
 

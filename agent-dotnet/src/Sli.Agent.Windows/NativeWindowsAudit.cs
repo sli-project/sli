@@ -25,6 +25,7 @@ public sealed class NativeWindowsAudit : IWindowsAudit
         _folderAudit = new(directory, files, fileApi);
     }
     public string? ReadbackError => _api.BackupKeyError ?? _api.ReadbackError;
+    public Guid[]? BackupKeyObjects() => _manager.BackupKeyObjects();
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         var previous = ReadbackError;

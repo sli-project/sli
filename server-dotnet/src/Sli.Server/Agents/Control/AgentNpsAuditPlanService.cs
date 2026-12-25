@@ -22,6 +22,7 @@ internal sealed class AgentNpsAuditPlanService(IAgentControlAudit audit, IConfig
         probe.Remove(Support);
         probe.Remove(Grant);
         probe.Remove(Observation);
+        probe.Remove(WorkstationDefender.FirewallState);
     }
 
     internal async Task<JsonElement> ExecuteAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement payload,

@@ -103,6 +103,7 @@ public static class AttackPrecursors
                 entity = DcAuditEvents.LogonEntity(row);
                 episode = D.Hash(new JsonArray(match.Rule, entity));
             }
+            if (match.Rule == DcAuditEvents.Sacl) entity = DcAuditEvents.SaclEntity(row);
             if (match.Rule is DcAuditEvents.BackupKey or DcAuditEvents.Laps)
             {
                 entity = match.Rule == DcAuditEvents.Laps && row.Get("SubjectUserSid") is not ("" or "-")

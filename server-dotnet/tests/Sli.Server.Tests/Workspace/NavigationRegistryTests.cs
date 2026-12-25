@@ -145,18 +145,24 @@ public sealed class NavigationRegistryTests
         var access = Access(["vpn.audit", "file-audit.overview", "workstations.overview"], ["operations.view", "access.manage"]);
         var defaultNavigation = Ids(WorkspaceReportCatalog.Navigation(access, Rules, States()));
         var preview = Ids(WorkspaceReportCatalog.Navigation(access, Rules, States(), preview: true));
-        foreach (string id in new[] { "file-audit", "workstations-overview", "admin-plugin-sigma" })
+        foreach (string id in new[] { "file-audit", "workstations-overview", "admin-plugin-sigma",
+            "admin-plugin-file-audit", "admin-plugin-workstations" })
         {
             Assert.Contains(id, defaultNavigation);
             Assert.Contains(id, preview);
         }
-        foreach (string id in new[] { "vpn-connections", "admin-plugin-file-audit",
-            "admin-plugin-remote-access", "admin-plugin-workstations" })
+        foreach (string id in new[] { "vpn-connections", "admin-plugin-remote-access" })
         {
             Assert.DoesNotContain(id, defaultNavigation);
             Assert.Contains(id, preview);
         }
-        Assert.DoesNotContain("admin-plugin-file-audit", Ids(WorkspaceReportCatalog.Navigation(Access([], []), Rules, States(), preview: true)));
+        var noGrants = Ids(WorkspaceReportCatalog.Navigation(Access([], []), Rules, States()));
+        var noGrantsPreview = Ids(WorkspaceReportCatalog.Navigation(Access([], []), Rules, States(), preview: true));
+        foreach (string id in new[] { "admin-plugin-file-audit", "admin-plugin-workstations" })
+        {
+            Assert.DoesNotContain(id, noGrants);
+            Assert.DoesNotContain(id, noGrantsPreview);
+        }
     }
 
     [Fact]
@@ -298,13 +304,13 @@ public sealed class NavigationRegistryTests
         var expected = new Dictionary<string, string[]>
         {
             ["status"] = ["/admin/status"], ["base"] = ["/agents", "/access", "/notifications", "/operations", "/admin/language-time", "/admin/update"],
-            ["plugins"] = ["/admin/plugins/sli.ad", "/admin/plugins/sli.gpo", "/admin/plugins/sli.sigma", "/plugins"],
+            ["plugins"] = ["/admin/plugins/sli.ad", "/admin/plugins/sli.gpo", "/admin/plugins/sli.workstations", "/admin/plugins/sli.file-audit", "/admin/plugins/sli.sigma", "/plugins"],
             ["advanced"] = ["/report-studio", "/admin/activity"]
         };
         Assert.Equal(expected.Keys, admin["groups"]!.AsArray().Select(g => S(g!["id"])));
         foreach (var group in admin["groups"]!.AsArray()) Assert.Equal(expected[S(group!["id"])], group["entries"]!.AsArray().Select(e => S(e!["path"])));
         Assert.Equal(new[] { "problems" }, Ids(Nav(Access([], []))));
-        Assert.Equal(new[] { "problems", "admin-status", "operations", "admin-plugin-ad", "admin-plugin-gpo", "admin-plugin-sigma", "plugins" },
+        Assert.Equal(new[] { "problems", "admin-status", "operations", "admin-plugin-ad", "admin-plugin-gpo", "admin-plugin-workstations", "admin-plugin-file-audit", "admin-plugin-sigma", "plugins" },
             Ids(Nav(Access([], ["operations.view"]))));
     }
 

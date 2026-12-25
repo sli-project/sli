@@ -73,6 +73,66 @@ public sealed class AgentClientPolicyTests
         Assert.Equal("Windows 11 Pro", AgentClientPolicy.Report(agent, report, Now).Probe["windows_product"]?["name"]?.ToString());
     }
 
+    [Fact]
+    public void Workstation_firewall_report_is_validated_stored_and_preserved_across_reports()
+    {
+        var agent = Agent();
+        agent["machine_role"] = "workstation";
+        var wire = AgentClientPolicy.CheckIn(agent, false);
+        Assert.False(wire.ContainsKey(WorkstationDefender.FirewallRequest));
+
+        var valid = new WorkstationDefender.Firewall(true, true, false, true, false, 5).ToJson();
+        var report = new JsonObject
+        {
+            ["applied_policy_revision"] = 4,
+            ["collection_state"] = "paused",
+            [WorkstationDefender.FirewallState] = valid.DeepClone(),
+        };
+        var result = AgentClientPolicy.Report(agent, report, Now);
+        var stored = Assert.IsType<JsonObject>(result.Probe[WorkstationDefender.FirewallState]);
+        Assert.Equal("2026-11-03T01:02:03+00:00", stored["reported_at"]?.ToString());
+        Assert.Equal(4L, stored["revision"]?.GetValue<long>());
+        Assert.True(JsonNode.DeepEquals(valid, stored["state"]));
+        agent["rights_probe"] = result.Probe;
+
+        void AssertRefused(JsonObject targetAgent, JsonNode? value)
+        {
+            var bad = new JsonObject
+            {
+                ["applied_policy_revision"] = 4,
+                ["collection_state"] = "paused",
+                [WorkstationDefender.FirewallState] = value,
+            };
+            Assert.Equal("invalid_agent_policy_report",
+                Assert.Throws<AgentControlException>(() => AgentClientPolicy.Report(targetAgent, bad, Now)).Message);
+        }
+
+        var extra = valid.DeepClone().AsObject();
+        extra["extra"] = true;
+        AssertRefused(agent, extra);
+
+        var wrongType = valid.DeepClone().AsObject();
+        wrongType["public"] = 1;
+        AssertRefused(agent, wrongType);
+
+        var badMask = valid.DeepClone().AsObject();
+        badMask["active_profiles"] = 8;
+        AssertRefused(agent, badMask);
+
+        AssertRefused(agent, null);
+
+        foreach (var role in new[] { "domain_controller", "file_server" })
+        {
+            var nonWorkstation = agent.DeepClone().AsObject();
+            nonWorkstation["machine_role"] = role;
+            AssertRefused(nonWorkstation, valid.DeepClone());
+        }
+
+        var withoutFirewall = new JsonObject { ["applied_policy_revision"] = 4, ["collection_state"] = "paused" };
+        var kept = AgentClientPolicy.Report(agent, withoutFirewall, Now.AddMinutes(2));
+        Assert.True(JsonNode.DeepEquals(stored, kept.Probe[WorkstationDefender.FirewallState]));
+    }
+
     private static JsonObject Agent() => JsonNode.Parse("""
         {"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","host_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         "assigned_modules":[],"policy_revision":4,"applied_policy_revision":2,"applied_collection_state":"active",

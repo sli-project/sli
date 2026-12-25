@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import { FileAuditReport } from "./FileAuditReport";
-import { t } from "../../i18n";
+import { localeRuntime, setLocale, t } from "../../i18n";
 import { OverlayProvider } from "../../design-system";
 import { TimeZoneContext } from "../../shared/time-zone";
 import reportDefinitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
@@ -580,3 +580,21 @@ it.each(["off", "upgrade", "observed", "stale", "hidden", "preview"] as const)(
       agent_id: agent, source_instance_id: source, action: "file_server_spn", spn_revision: 1, expected_revision: 2, enabled,
     });
   });
+
+it.each([
+  ["ru", "Слишком много файлов, аудит включён не на всех"],
+  ["en", "Too many files, audit is not on for all of them"],
+] as const)("says that a folder has too many files for audit (%s)", async (locale, text) => {
+  const reload = vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale(locale);
+  try {
+    mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [
+      { ...auditShare, id: "error", share_name: "Large share", audit_state: "error", audit_reason: "inventory_limit" },
+      { id: "check", share_name: "Checked share", check_receipt: {
+        observed_at: "2026-12-25T08:00:00Z", state: "failed", reason_code: "inventory_limit" } },
+    ] }));
+    mount(declaration("file-audit.audit-state"));
+    expect((await screen.findByRole("row", { name: /Large share/ })).textContent).toContain(text);
+    expect(screen.getByRole("row", { name: /Checked share/ }).textContent).not.toContain(text);
+  } finally { setLocale("ru"); reload.mockRestore(); }
+});

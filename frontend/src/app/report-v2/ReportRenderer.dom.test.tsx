@@ -368,14 +368,14 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
   const detail = within(heading.closest("section")!);
   const accounts = detail.getByText(t("problems.queue.accounts"), { selector: "dt" }).nextElementSibling;
   expect(accounts?.textContent).toBe(`Tatiana, backup, Victoria, admins, ${unreadableAccount} ${locale === "en" ? "and 1 more" : "и ещё 1"}`);
-  expect(detail.getByText("203.0.113.5", { selector: "div" })).toBeTruthy();
-  expect(detail.getByText(t("problems.queue.first"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:00:00");
-  expect(detail.getByText(t("problems.queue.latest"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:09:00");
-  const journal = await detail.findByRole("link", { name: t("problems.queue.investigate") });
+  expect(detail.getByRole("heading", { level: 1 }).textContent).toContain("203.0.113.5");
+  expect(detail.queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
+  expect(detail.queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
+  const journal = await detail.findByRole("link", { name: t("problems.drawer.journal") });
   expect(journal.getAttribute("href")).toBe("/app/report/events.journal?finding=1700&hide_open_problem_evidence=off");
-  const events = within(await detail.findByRole("table", { name: t("problems.queue.events") }));
+  const events = within(await detail.findByRole("table", { name: t("problems.card.events") }));
   expect(events.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(
-    (["time", "event", "account", "from"] as const).map((key) => t(`problems.queue.${key}`)));
+    (["time", "event", "account", "source"] as const).map((key) => t(`problems.queue.${key}`)));
   expect(events.getByRole("cell", { name: /10:03:00/ })).toBeTruthy();
   expect(events.getByText(unreadableAccount)).toBeTruthy();
   expect(events.queryByText(event.account_raw)).toBeNull();

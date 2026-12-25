@@ -866,6 +866,16 @@ public sealed partial class ProblemRepository
                     auditChanges ? DetectionChangePresentationSql : DetectionPresentationSql,
                     new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
             }
+            var saclIds = rows.OfType<JsonObject>().Where(r => ProblemJson.Text(r["rule_code"]) == "semantic.qw.dc-sacl-changed")
+                .Select(r => ProblemJson.Long(r["id"])).ToArray();
+            if (saclIds.Length > 0 && ProblemJson.Bool((await One(tx,
+                "select to_regprocedure('public.folder_audit_objects752(bigint)') is not null as available",
+                null, ct))?["available"]))
+                foreach (var counted in (await Rows(tx,
+                    "select id,public.folder_audit_objects752(id) as facts from unnest(@ids) id",
+                    new() { ["ids"] = saclIds }, ct)).OfType<JsonObject>())
+                    foreach (var row in rows.OfType<JsonObject>().Where(r => ProblemJson.Long(r["id"]) == ProblemJson.Long(counted["id"])))
+                        row["presentation_facts"] = ProblemJson.Object(counted["facts"]).DeepClone();
             if (query.PageQueue) await AttachQueueNames(rows, async (family, domains, token) => {
                 // A missing optional snapshot table must not abort the remaining finding reads.
                 await tx.SaveAsync("queue_names", token);

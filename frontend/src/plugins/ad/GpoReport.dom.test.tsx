@@ -79,6 +79,8 @@ let cardLinks: Array<Record<string, unknown>> | undefined;
 let eventCoverage: Record<string, unknown> | undefined;
 let policyEvents: Record<string, unknown>[] = [];
 let onEventFetch: ((url: URL, signal?: AbortSignal) => Promise<Response> | Response | undefined) | undefined;
+let linkedScopesOverride: Array<Record<string, unknown>> | undefined;
+let linkedTruncated = false;
 
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -87,6 +89,8 @@ beforeEach(() => {
   eventCoverage = undefined;
   policyEvents = [];
   onEventFetch = undefined;
+  linkedScopesOverride = undefined;
+  linkedTruncated = false;
   latestSnapshot = inventorySnapshot;
   expiredSnapshot = undefined;
   inventoryPolicies = policies;
@@ -133,7 +137,7 @@ beforeEach(() => {
         ...row, link_count: id ? (row.id === "linked" ? 1 : row.link_count) : row.link_count,
         setting_count: row.id === "linked" ? (selected.visible_setting_rows ?? selected.setting_rows ?? selected.settings).length : row.setting_count,
       })),
-      collections: linked ? { linked_scopes: details.links.map((row) => ({ ...row, gpo_guid: policies[0].guid, gpo_name: policies[0].display_name })) }
+      collections: linked ? { linked_scopes: linkedScopesOverride ?? details.links.map((row) => ({ ...row, gpo_guid: policies[0].guid, gpo_name: policies[0].display_name })) }
         : !id ? url.searchParams.get("tab") === "changes" ? { changes } : {} : eventRequest ? { policy_events: policyEvents } : history ? { changes: id === "unobserved" ? [] : changes } :
         snapshotList ? { snapshots: id === "linked" ? snapshots : [{ ...policies[1], id: inventorySnapshot, observed_at: older }] } :
           before ? { snapshot_comparison: before === "snapshot-2" ? [] : comparison } : selected,
@@ -142,6 +146,7 @@ beforeEach(() => {
       metrics: [], filter_options: {},
       coverage: { snapshot_id: exact ?? latestSnapshot, domain_id: 7, observed_at_utc: observedAt,
         domain_sid: "S-1-5-21-100000001-200000002-300000003", policy_sources: aces ? { acl: "observed" } : {},
+        ...(linked ? { truncated: linkedTruncated, links_state: { status: "observed" } } : {}),
         ...(eventRequest ? eventCoverage : {}), policy_history_state: history ? id === "unobserved" ? "empty" : "ok" : undefined },
       limitations: [{ code: "fixture", text: "Removed collection explanation" }],
     };
@@ -980,4 +985,100 @@ it.each(["en", "ru"] as const)("shows one template with localized values in sett
     changes.pop();
     comparison.pop();
   }
+});
+
+it("T47: shows sequential winning order per OU group across pagination, dashes inactive/unknown/truncated, and displays server winning_order in PolicyCardLinks", async () => {
+  const user = userEvent.setup();
+  const baseOu = { scope_name: "Finance", scope_type: "ou", scope_dn: "OU=Finance,DC=example,DC=test", path: "Finance", inherited: false, enabled: true, enforced: false };
+  const unknownOu = { scope_name: "Lab", scope_type: "ou", scope_dn: "OU=Lab,DC=example,DC=test", path: "Lab", inherited: false, enabled: true, enforced: false };
+  linkedScopesOverride = [
+    { ...baseOu, id: "all-dis", gpo_name: "All Disabled Enforced", enforced: true, gpo_status: "AllSettingsDisabled", order: 1 },
+    { ...baseOu, id: "comp-dis", gpo_name: "User Half Active", gpo_status: "ComputerSettingsDisabled", order: 1 },
+    { ...baseOu, id: "user-dis", gpo_name: "Computer Half Active", gpo_status: "UserSettingsDisabled", order: 2 },
+    { ...baseOu, id: "no-stat", gpo_name: "Missing Status Active", order: 3 },
+    { ...baseOu, id: "link-dis", gpo_name: "Disabled Link", enabled: false, order: 4 },
+    { ...baseOu, id: "link-blk", gpo_name: "Blocked Link", path: "example.test → Finance", inherited: true, inheritance_blocked: true, order: 1 },
+    ...Array.from({ length: 24 }, (_, idx) => ({
+      ...baseOu, id: `extra-${idx}`, gpo_name: `Extra Policy ${idx + 1}`, order: idx + 4,
+    })),
+    { ...unknownOu, id: "unk-ok", gpo_name: "Lab Active", order: 1 },
+    { ...unknownOu, id: "unk-bad", gpo_name: "Lab Unknown", outcome: "unknown", order: 2 },
+  ];
+  const orderCol = (table: HTMLElement) => {
+    const headers = within(table).getAllByRole("columnheader").map((th) => th.textContent?.trim());
+    const idx = headers.indexOf("Order");
+    expect(idx, `Order column missing in headers: ${JSON.stringify(headers)}`).toBeGreaterThanOrEqual(0);
+    return idx;
+  };
+  const dataRows = (table: HTMLElement) => [...table.querySelectorAll<HTMLElement>("tbody tr")];
+  const cellAt = (row: HTMLElement, col: number) => {
+    const cells = within(row).getAllByRole("cell");
+    expect(cells[col], `col ${col} missing in row: ${row.innerHTML}`).toBeTruthy();
+    return cells[col].textContent?.trim();
+  };
+
+  openAddress("/app/report/ad.gpo.v2?domain=7&tab=linked_scopes");
+  const financeSummary = await screen.findByText(/Finance · 30/);
+  await user.click(financeSummary);
+  const financeTable = await screen.findByRole("table", { name: "Links and inheritance" });
+  const col = orderCol(financeTable);
+  const firstPageRows = dataRows(financeTable);
+  expect(firstPageRows[0].textContent).toContain("Extra Policy 24");
+  expect(cellAt(firstPageRows[0], col)).toBe("1");
+  expect(firstPageRows[1].textContent).toContain("Extra Policy 23");
+  expect(cellAt(firstPageRows[1], col)).toBe("2");
+  expect(firstPageRows[2].textContent).toContain("Extra Policy 22");
+  expect(cellAt(firstPageRows[2], col)).toBe("3");
+  expect(firstPageRows[24].textContent).toContain("Missing Status Active");
+  expect(cellAt(firstPageRows[24], col)).toBe("25");
+  expect(firstPageRows.map((row) => cellAt(row, col))).toEqual([
+    ...Array.from({ length: 27 }, (_, i) => String(i + 1)),
+    "—", "—", "—",
+  ]);
+
+  // Go to page 2 -> active rows #26 and #27 keep their ranks, inactive rows (AllSettingsDisabled, Disabled, Blocked) have "—"
+  const nextButtons = screen.getAllByRole("button", { name: /Next|Следующая/ });
+  await user.click(nextButtons[0]);
+  const page2Rows = dataRows(financeTable);
+  expect(page2Rows.find((r) => r.textContent?.includes("Computer Half Active"))).toBeTruthy();
+  expect(cellAt(page2Rows.find((r) => r.textContent?.includes("Computer Half Active"))!, col)).toBe("26");
+  expect(page2Rows.find((r) => r.textContent?.includes("User Half Active"))).toBeTruthy();
+  expect(cellAt(page2Rows.find((r) => r.textContent?.includes("User Half Active"))!, col)).toBe("27");
+  for (const name of ["All Disabled Enforced", "Disabled Link", "Blocked Link"]) {
+    const row = page2Rows.find((r) => r.textContent?.includes(name));
+    expect(row, name).toBeTruthy();
+    expect(cellAt(row!, col)).toBe("—");
+  }
+
+  // Group with outcome: "unknown" shows "—" for every row in that group
+  await user.click(financeSummary);
+  await user.click(screen.getByText(/Lab · 2/));
+  const labTable = await screen.findByRole("table", { name: "Links and inheritance" });
+  const labCol = orderCol(labTable);
+  for (const row of dataRows(labTable)) {
+    expect(cellAt(row, labCol)).toBe("—");
+  }
+
+  // Truncated response -> all rows in Finance also show "—"
+  linkedTruncated = true;
+  openAddress("/app/report/ad.gpo.v2?domain=7&tab=linked_scopes");
+  await user.click(await screen.findByText(/Finance · 30/));
+  const truncTable = await screen.findByRole("table", { name: "Links and inheritance" });
+  const truncCol = orderCol(truncTable);
+  for (const row of dataRows(truncTable)) {
+    expect(cellAt(row, truncCol)).toBe("—");
+  }
+
+  // PolicyCardLinks displays server winning_order (1 and —) instead of raw gPLink order (6 and 11)
+  cardLinks = [
+    { id: "c1", scope_name: "example.test", scope_type: "domain", path: "example.test", enabled: true, enforced: false, order: 6, winning_order: 1, inherited: false },
+    { id: "c2", scope_name: "Sales", scope_type: "ou", path: "Sales", enabled: true, enforced: false, order: 11, winning_order: null, inherited: false },
+  ];
+  openDetails("linked", "links");
+  const cardTable = await screen.findByRole("table", { name: "Links" });
+  const cardCol = orderCol(cardTable);
+  const cardRows = dataRows(cardTable);
+  expect(cellAt(cardRows.find((r) => r.textContent?.includes("example.test"))!, cardCol)).toBe("1");
+  expect(cellAt(cardRows.find((r) => r.textContent?.includes("Sales"))!, cardCol)).toBe("—");
+  expect(cardRows.map((r) => cellAt(r, cardCol))).toEqual(["—", "1"]);
 });
