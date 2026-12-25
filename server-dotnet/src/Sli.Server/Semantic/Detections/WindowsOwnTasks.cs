@@ -49,6 +49,6 @@ internal static partial class WindowsOwnTasks
     private static partial Regex Antivirus();
     [GeneratedRegex(@"\A(?:-IdleTask -TaskName Wd[a-z]+|Scan -ScheduleJob(?: -[a-z]+(?: [0-9]+)?)*)\z", Options)]
     private static partial Regex AntivirusWork();
-    [GeneratedRegex(System32 + @"wermgr\.exe\z", Options)]
+    [GeneratedRegex(@"\A(?:%systemroot%|%windir%|c:\\windows)\\system32\\wermgr\.exe\z", Options)]
     private static partial Regex ErrorReporting();
 }

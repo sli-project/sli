@@ -43,6 +43,9 @@ public sealed class WindowsOwnTasksTests
     [InlineData(ErrorReporting, null, null)]
     [InlineData(ErrorReporting, @"C:\Users\Public\wermgr.exe", "-upload")]
     [InlineData(ErrorReporting, @"C:\Windows\Temp\System32\wermgr.exe", "-upload")]
+    [InlineData(ErrorReporting, @"D:\Windows\System32\wermgr.exe", "-upload")]
+    [InlineData(ErrorReporting, "%windir%\\system32\\wermgr.exe\nC:\\Windows\\System32\\notepad.exe", "-upload")]
+    [InlineData(ErrorReporting, @"%windir%\system32\wermgr.exe; C:\Windows\System32\notepad.exe", "-upload")]
     [InlineData(Orchestrator, @"%windir%\system32\wermgr.exe", "-upload")]
     [InlineData(ErrorReporting, @"%windir%\system32\wermgr.exe", "-upload", "S-1-5-21-100000001-200000002-300000003-500")]
     public void A_changed_account_program_or_argument_stays_a_problem(string task, string? command, string? arguments, string actor = "S-1-5-18")
