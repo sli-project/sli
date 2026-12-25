@@ -709,3 +709,96 @@ def test_restore_removed_units_succeeds_on_retry_after_interruption(machine, mon
         assert stat.S_IMODE(target.stat().st_mode) == 0o644
     assert ctx.state["mounted"] is True
     assert machine.restore_removed_units() is False
+
+
+def _setup_directory_prepare(machine, monkeypatch, *, directory=host.DIRECTORY):
+    parent = machine.path(directory).parent
+    missing = []
+    cursor = parent
+    while cursor != machine.root and not cursor.exists():
+        missing.append(cursor)
+        cursor = cursor.parent
+    for item in reversed(missing):
+        item.mkdir(mode=0o755)
+        item.chmod(0o755)
+
+    source = machine.path(directory)
+    state = {"mounted": False}
+    original_run = host.run
+
+    def fake_run(argv, **kw):
+        result = original_run(argv, **kw)
+        if argv == ["systemctl", "start", host.MOUNT_UNIT]:
+            state["mounted"] = True
+        return result
+
+    monkeypatch.setattr(host, "run", fake_run)
+    monkeypatch.setattr(
+        machine, "backup_mounted",
+        lambda src, dst: state["mounted"] and dst.is_dir() and src == source and dst == machine.path(host.MOUNT),
+    )
+    machine.prepare(directory=directory)
+    assert state["mounted"] is True
+    state["mounted"] = False
+    machine.calls.clear()
+    return SimpleNamespace(source=source, state=state, unit=machine.path(host.SYSTEMD_DIRECTORY + "/" + host.MOUNT_UNIT))
+
+
+def test_prepare_retry_starts_the_mount_lost_with_power(machine, monkeypatch):
+    ctx = _setup_directory_prepare(machine, monkeypatch)
+
+    machine.prepare()
+
+    commands = [argv for argv, _ in machine.calls]
+    assert commands.count(["systemctl", "start", host.MOUNT_UNIT]) == 1
+    assert commands.index(["systemctl", "daemon-reload"]) < commands.index(["systemctl", "start", host.MOUNT_UNIT])
+    assert ctx.state["mounted"] is True
+    assert machine.receipt()["directory"] == host.DIRECTORY
+
+
+@pytest.mark.parametrize("case", ["other_body", "symlink_unit", "nonempty_target", "different_filesystem_uuid"])
+def test_prepare_retry_never_mounts_over_foreign_state(machine, monkeypatch, case):
+    ctx = _setup_directory_prepare(machine, monkeypatch)
+    if case == "other_body":
+        ctx.unit.write_text(host.directory_mount_unit("/mnt/other"), encoding="utf-8")
+    elif case == "symlink_unit":
+        replacement = machine.path(host.SYSTEMD_DIRECTORY + "/other.mount")
+        replacement.write_text(host.directory_mount_unit(host.DIRECTORY), encoding="utf-8")
+        replacement.chmod(0o644)
+        ctx.unit.unlink()
+        ctx.unit.symlink_to(replacement)
+    elif case == "nonempty_target":
+        (machine.path(host.MOUNT) / "foreign").write_text("occupied\n", encoding="utf-8")
+    else:
+        receipt_path = machine.path(host.STATE + "/host-prepared.json")
+        saved = json.loads(receipt_path.read_text(encoding="utf-8"))
+        saved["filesystem_uuid"] = "22222222-3333-4444-5555-666666666666"
+        receipt_path.write_text(json.dumps(saved, sort_keys=True) + "\n", encoding="utf-8")
+        receipt_path.chmod(0o600)
+
+    with pytest.raises(host.HostError):
+        machine.prepare()
+
+    assert not any(argv[:2] == ["systemctl", "start"] for argv, _ in machine.calls)
+    assert ctx.state["mounted"] is False
+
+
+def test_prepare_retry_leaves_a_uuid_volume_alone(machine, monkeypatch):
+    machine.prepare(DB_UUID)
+    machine.calls.clear()
+    original_run = host.run
+
+    def fake_run(argv, **kw):
+        if argv[0] == "findmnt":
+            machine.calls.append((argv, kw))
+            return '{"filesystems": []}'
+        return original_run(argv, **kw)
+
+    monkeypatch.setattr(host, "run", fake_run)
+    machine.start_prepared_mount()
+    with pytest.raises(RuntimeError, match="native_database_mount_mismatch"):
+        machine.receipt()
+    with pytest.raises(RuntimeError, match="native_database_mount_mismatch"):
+        machine.prepare(DB_UUID)
+
+    assert not any(argv[:2] == ["systemctl", "start"] for argv, _ in machine.calls)

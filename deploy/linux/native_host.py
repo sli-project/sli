@@ -943,6 +943,45 @@ class Host:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600:
             raise HostError("native_preparation_receipt_invalid")
 
+    def start_prepared_mount(self):
+        path = self.path(STATE + "/host-prepared.json")
+        if not path.exists():
+            return
+        self.validate_receipt_file(path)
+        try:
+            value = json.loads(path.read_text())
+            if value["version"] != 1 or value["mount"] != MOUNT:
+                raise ValueError
+            if value.get("storage_mode", "uuid") != "directory":
+                return
+            directory = value["directory"]
+            filesystem_uuid = value.get("filesystem_uuid")
+        except (KeyError, TypeError, ValueError):
+            raise HostError("native_preparation_receipt_invalid") from None
+        source = self.validate_database_directory(directory, fresh=False, filesystem_uuid=filesystem_uuid)
+        target = self.path(MOUNT)
+        if self.backup_mounted(source, target):
+            return
+        unit = self.root / (SYSTEMD_DIRECTORY + "/" + MOUNT_UNIT).lstrip("/")
+        if unit.is_symlink() or not unit.exists():
+            return
+        try:
+            if not stat.S_ISREG(unit.lstat().st_mode):
+                return
+            self.backup_trusted(unit)
+            body = unit.read_text(encoding="utf-8")
+        except (HostError, OSError, UnicodeDecodeError):
+            return
+        if body != directory_mount_unit(directory):
+            return
+        if target.exists():
+            if target.is_symlink() or not target.is_dir() or any(target.iterdir()) or os.path.ismount(target):
+                return
+        else:
+            self.directory(MOUNT, 0o755)
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "start", MOUNT_UNIT])
+
     def receipt(self):
         path = self.path(STATE + "/host-prepared.json")
         self.validate_receipt_file(path)
@@ -1157,6 +1196,7 @@ class Host:
             source = self.validate_database_directory(directory, fresh=not receipt.exists())
         validate_identity()
         if receipt.exists():
+            self.start_prepared_mount()
             saved = self.receipt()
             if (saved["uuid"] != expected or expected is None and saved.get("directory") != directory):
                 raise HostError("native_database_mount_mismatch")

@@ -591,6 +591,8 @@ def configure(args):
                 code='native_setup_install_failed', cwd=root, env=env)
     else:
         with host.administrative_lock(wait=True):
+            if hasattr(machine, 'start_prepared_mount'):
+                machine.start_prepared_mount()
             machine.receipt()
         receipt = json.loads(install.trusted(install.STATE / 'package-install.json'))
         require(receipt.get('site_sha256') == install.site_digest(site), 'native_setup_configuration_conflict')
