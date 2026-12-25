@@ -13,7 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from deploy.linux import native_backup, native_dotnet_generator, native_preinstall, native_upgrade
+from deploy.linux import (
+    native_backup,
+    native_dotnet_generator,
+    native_preinstall,
+    native_upgrade,
+)
 from deploy.linux import native_host as host
 from deploy.linux import native_install as install
 from deploy.linux import native_package as package
@@ -131,6 +136,7 @@ def test_package_requires_dotnet_before_writing(payload, tmp_path):
 def test_archive_imports_in_packaged_host_and_immutable_release_without_checkout(payload, dotnet_payload, tmp_path, monkeypatch):
     """Use the actual trees handed to dpkg-deb. Do not install or launch services."""
     import importlib.util
+
     from deploy.linux import build_beta_kit as kit
 
     staged = tmp_path / "stage"
@@ -241,8 +247,8 @@ def test_clean_apt_install_needs_no_manual_postgresql_common_step(payload, dotne
     PostgreSQL-common must own its config before SLI's real preinst guard edits
     it. Otherwise its later unpack needs a manual keep/replace decision.
     """
-    from email import message_from_string
     import stat
+    from email import message_from_string
 
     from deploy.linux import native_preinstall as preinstall
 
@@ -794,16 +800,22 @@ def test_package_scripts_reinstall_and_remove_without_adopting_data(tmp_path, wo
         body = body.replace('package_install(sys.argv[2], sys.argv[3])',
                             f'package_install(sys.argv[2], sys.argv[3], root=Path({str(tmp_path)!r}))')
         body = body.replace('readlink -f /opt/sli/current', "printf '%s' /opt/sli/releases/test")
+        body = body.replace('/var/lib/sli/recovery/', (tmp_path / 'recovery').as_posix() + '/')
         body = body.replace('cleanup_recovery(accepted.name)',
                             f"cleanup_recovery(accepted.name, recovery=Path({str(tmp_path / 'recovery')!r}))")
         body = body.replace('logger -t sli-setup native_host_still_installed', ':')
         script = tmp_path / 'maintainer.sh'
         script.write_text(body, newline='\n')
-        return subprocess.run([shell, script.as_posix(), *args], capture_output=True, text=True, check=False)
+        env = {**os.environ, 'MSYS_NO_PATHCONV': '1'}
+        return subprocess.run([shell, script.as_posix(), *args], capture_output=True, text=True, check=False, env=env)
 
     for name, args in [('prerm', ('upgrade', '2.0-1~deb13')),
                        ('prerm', ('failed-upgrade', '0.9-1~deb13')),
                        ('preinst', ('upgrade', '0.9-1~deb13')), ('postinst', ('configure',))]:
+        if working and name == 'postinst':
+            seal = tmp_path / 'recovery/test/recovery.json'
+            seal.parent.mkdir(parents=True, exist_ok=True)
+            seal.write_text('{}')
         result = run(scripts[name], *args)
         assert result.returncode == int(working), result.stderr
     retain = package.retain_recovery_prerm()
@@ -825,6 +837,58 @@ def test_package_scripts_reinstall_and_remove_without_adopting_data(tmp_path, wo
         assert record.read_text().splitlines() == ['stage test', 'remove', 'stage test']
     assert json.loads((state / 'package-install.json').read_text()) == receipt
     assert data.read_bytes() == b'18\n' and conf.read_bytes() == b'# synthetic configuration\n'
+
+
+@pytest.mark.parametrize('broken_seal', [False, True])
+def test_postinst_configures_an_upgrade_interrupted_before_the_seal(tmp_path, broken_seal):
+    shell = shutil.which('sh')
+    if not shell:
+        pytest.skip('POSIX shell is required for Debian maintainer scripts')
+    state = tmp_path / 'var/lib/sli/state'
+    state.mkdir(parents=True)
+    (state / 'package-install.json').write_text(json.dumps({
+        'schema_version': 1, 'release': 'test', 'status': 'configured',
+        'first_start_pending': False, 'site_sha256': '1' * 64,
+    }))
+    (state / 'installed.json').write_text('{}')
+    recovery = tmp_path / 'recovery'
+    saved = recovery / 'test'
+    saved.mkdir(parents=True)
+    if broken_seal:
+        (saved / 'recovery.json').write_text('{not valid json')
+    calls = tmp_path / 'upgrade-calls.jsonl'
+    recorder = tmp_path / 'native_upgrade.py'
+    recorder.write_text(
+        'import json, sys\n'
+        'from pathlib import Path\n'
+        f'with Path({str(calls)!r}).open("a", encoding="utf-8") as stream:\n'
+        '    stream.write(json.dumps(sys.argv[1:]) + "\\n")\n',
+        newline='\n',
+    )
+    body = package.scripts('test', VERSION)['postinst']
+    body = body.replace('/usr/bin/python3', shlex.quote(Path(sys.executable).as_posix()))
+    body = body.replace('/usr/lib/sli/native_upgrade.py', shlex.quote(recorder.as_posix()))
+    body = body.replace('/var/lib/sli/state/reuse-package.json',
+                        shlex.quote((state / 'reuse-package.json').as_posix()))
+    body = body.replace('/var/lib/sli/recovery/', recovery.as_posix() + '/')
+    body = body.replace("if __name__ == '__main__':",
+                        "trusted = lambda path: None\nos.geteuid = lambda: 0\nif __name__ == '__main__':")
+    body = body.replace('recovery_required() else', f'recovery_required(root=Path({str(tmp_path)!r})) else')
+    body = body.replace('readlink -f /opt/sli/current', "printf '%s' /opt/sli/releases/test")
+    body = body.replace('cleanup_recovery(accepted.name)',
+                        f'cleanup_recovery(accepted.name, recovery=Path({str(recovery)!r}))')
+    script = tmp_path / 'postinst'
+    script.write_text(body, newline='\n')
+    env = {**os.environ, 'MSYS_NO_PATHCONV': '1'}
+    result = subprocess.run([shell, script.as_posix(), 'configure'],
+                            capture_output=True, text=True, check=False, env=env)
+    if broken_seal:
+        assert result.returncode == 1, result.stderr
+        assert not calls.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        recorded = [json.loads(line) for line in calls.read_text(encoding='utf-8').splitlines()]
+        assert recorded == [['dispatch', 'configure-package', 'test', VERSION]]
 
 
 @pytest.mark.parametrize('accepted', [False, True])

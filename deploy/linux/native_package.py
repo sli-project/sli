@@ -14,7 +14,6 @@ import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 
-
 ID = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13")
 HELPERS = ("native_host.py", "native_runtime.py", "native_install.py", "native_backup.py", "native_upgrade.py",
@@ -96,7 +95,8 @@ def scripts(release, version):
                      '    recovery=$(sli_preinstall --recovery-kind)\n'
                      '    if test "$recovery" = accepted; then\n'
                      "    accepted=$(readlink -f /opt/sli/current)\n"
-                     "    sli_clean_bytecode\n"
+                     '    seal="/var/lib/sli/recovery/${accepted##*/}/recovery.json"\n'
+                     '    if test -e "$seal" || test -L "$seal"; then sli_clean_bytecode; fi\n'
                      f"    exec /usr/bin/python3 -I -B /usr/lib/sli/native_upgrade.py dispatch configure-package {release} '{version}'\n"
                      f"    else exec /usr/sbin/sli-native-install stage {release}; fi ;;\n"
                      "  abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;\n  *) exit 1 ;;\nesac\n"),
