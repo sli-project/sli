@@ -279,6 +279,7 @@ public sealed partial class PasswordThresholdPostgresTests
             analyze failed_logon_spray_inputs555;
             """
             : """
+            select create_event_storage_partitions((@from at time zone 'UTC')::date,((@from+interval '9 hours 30 minutes') at time zone 'UTC')::date);
             alter table event_hot disable trigger attest_short_event337;
             insert into event_hot
             select (jsonb_populate_record(null::event_hot,to_jsonb(h)||jsonb_build_object('event_id',2000000+g,'event_record_id',2000000+g,
@@ -384,6 +385,7 @@ public sealed partial class PasswordThresholdPostgresTests
         CancellationToken ct, long firstId = 900101)
     {
         await using var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions((@at at time zone 'UTC')::date,((@at+@count*interval '100 milliseconds') at time zone 'UTC')::date);
             alter table event_hot disable trigger attest_short_event337;
             insert into event_hot
             select (jsonb_populate_record(null::event_hot,to_jsonb(h)||jsonb_build_object('event_id',@id+g,'event_record_id',@id+g,'event_kind',4624,
