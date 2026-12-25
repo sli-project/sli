@@ -6,8 +6,16 @@ namespace Sli.Server.Agents.FileAudit;
 // Portable subset of file_audit/acl.py. Unknown descriptors are never grants.
 public static class FileAuditAcl
 {
-    public sealed record Ace(string Kind, string Sid, uint Mask, bool Inherited, bool InheritOnly);
-    public sealed record Parsed(IReadOnlyList<Ace> Aces, bool Complete);
+    public sealed record Ace(string Kind, string Sid, uint Mask, bool Inherited, bool InheritOnly)
+    {
+        public bool ObjectInherit { get; init; }
+        public bool ContainerInherit { get; init; }
+        public bool NoPropagate { get; init; }
+    }
+    public sealed record Parsed(IReadOnlyList<Ace> Aces, bool Complete)
+    {
+        public bool Protected { get; init; }
+    }
     private static readonly Dictionary<string,string> Aliases = new() { ["WD"]="S-1-1-0", ["AU"]="S-1-5-11", ["SY"]="S-1-5-18", ["BA"]="S-1-5-32-544", ["BU"]="S-1-5-32-545", ["AN"]="S-1-5-7", ["CO"]="S-1-3-0", ["CG"]="S-1-3-1" };
     private static readonly Dictionary<string,uint> Rights = new() { ["FA"]=0x1f01ff, ["FR"]=0x120089, ["FW"]=0x120116, ["FX"]=0x1200a0, ["SD"]=0x10000, ["RC"]=0x20000, ["WD"]=0x40000, ["WO"]=0x80000, ["GA"]=0x1f01ff, ["GR"]=0x120089, ["GW"]=0x120116, ["GX"]=0x1200a0 };
     private static readonly HashSet<string> Flags = ["OI", "CI", "NP", "IO", "ID"];
@@ -41,9 +49,15 @@ public static class FileAuditAcl
             }
             foreach (var (flag, key) in new (uint,string)[] { (0x10000000,"GA"), (0x80000000,"GR"), (0x40000000,"GW"), (0x20000000,"GX") })
                 if ((mask & flag) != 0) mask = (mask & ~flag) | Rights[key];
-            aces.Add(new(fields[0], sid, mask, pairs.Contains("ID"), pairs.Contains("IO"))); pos = match.Index + match.Length;
+            aces.Add(new(fields[0], sid, mask, pairs.Contains("ID"), pairs.Contains("IO"))
+            {
+                ObjectInherit = pairs.Contains("OI"),
+                ContainerInherit = pairs.Contains("CI"),
+                NoPropagate = pairs.Contains("NP")
+            });
+            pos = match.Index + match.Length;
         }
-        return new(aces, pos == sddl.Length);
+        return new(aces, pos == sddl.Length) { Protected = header.Contains('P') };
     }
     public static uint AccessMask(IEnumerable<Ace> aces, IReadOnlySet<string> token)
     {
