@@ -348,6 +348,67 @@ it("shows filter counts and requests the selected severity and domain", async ()
   });
 });
 
+const bruteFinding = {
+  ...problem, rule_code: "semantic.qw.password-brute-force", occurrence_count: 1293339,
+  queue_attack: { accounts: ["Administrator"], addresses: ["198.51.100.10"], address_count: 387,
+    event_count: 1293339, successful_sign_in: false, successful_sign_in_count: 0 },
+};
+
+async function openBruteDrawer(finding: ReportResultDto["items"][number], canEvidence = true,
+  details: Promise<ReportResultDto> = Promise.resolve(page([finding]))) {
+  vi.spyOn(api, "problemsTrend").mockRejectedValue(new ApiResponseError(500));
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => params.has("id") ? details : page([finding]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ProblemsQueue definition={canEvidence ? definition : { ...definition, detail: "none" }} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: name =>
+    name === t("security.problems.presentation.brute_title") || name === t("problems.queue.bruteSuccessTitle") }));
+  return screen.findByRole("dialog");
+}
+
+for (const locale of ["en", "ru"] as const) {
+  it.each([0, 3, null])(`matches sign-ins in the drawer and full page (${locale}, count %s)`, async count => {
+    setLocale(locale);
+    const finding = { ...bruteFinding, queue_attack: { ...bruteFinding.queue_attack,
+      successful_sign_in: count !== 0, successful_sign_in_count: count } };
+    const expected = t("problems.queue.successTotal", { count: count === null ? t("problems.queue.successObserved") : String(count) });
+    const dialog = await openBruteDrawer(finding, false);
+    expect(dialog.textContent).toContain(expected);
+    expect(dialog.textContent).toContain(formatNumber(1293339));
+    expect(within(dialog).queryByRole("link", { name: t("problems.drawer.journal") })).toBeNull();
+    expect(api.reportV2Detail).not.toHaveBeenCalled();
+    cleanup();
+    renderQueue(() => page([finding]), "domain=7&id=41");
+    await screen.findByText(expected, { exact: false });
+    expect((await problemPage()).textContent).toContain(expected);
+  });
+}
+
+it.each([
+  { successful_sign_in: null, successful_sign_in_count: null, addresses: null, address_count: null },
+  { successful_sign_in: false, successful_sign_in_count: null },
+  {},
+])("omits unavailable sign-ins in the drawer (%j)", async fields => {
+  const dialog = await openBruteDrawer({ ...bruteFinding, next_text: "Check the source address.",
+    queue_attack: { ...problem.queue_attack, ...fields } });
+  expect(dialog.textContent).not.toContain("Successful sign-ins");
+  expect(dialog.textContent).toContain("Check the source address.");
+  expect(await within(dialog).findByRole("link", { name: t("problems.drawer.journal") })).toBeTruthy();
+});
+
+it("replaces the listed zero when drawer details report success without a count", async () => {
+  let resolve!: (result: ReportResultDto) => void;
+  const details = new Promise<ReportResultDto>(done => { resolve = done; });
+  const dialog = await openBruteDrawer(bruteFinding, true, details);
+  expect(dialog.textContent).toContain("Successful sign-ins from these addresses: 0");
+  resolve(page([{ ...bruteFinding, queue_attack: { ...bruteFinding.queue_attack,
+    successful_sign_in: true, successful_sign_in_count: null } }]));
+  await waitFor(() => expect(dialog.textContent).toContain("Successful sign-ins from these addresses: observed"));
+  expect(dialog.textContent).not.toContain("Successful sign-ins from these addresses: 0");
+});
+
 it("shows a 14-account spray and a distinct brute-force problem with 38 sources", async () => {
   const user = userEvent.setup();
   const accounts = Array.from({ length: 14 }, (_, index) => `test-user${String(index + 1).padStart(2, "0")}`);
