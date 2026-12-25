@@ -531,7 +531,8 @@ public sealed class GpoPolicyEventTests(ITestOutputHelper output)
             string? nodeType = node["Node Type"]?.GetValue<string>();
             string? indexName = node["Index Name"]?.GetValue<string>();
             string? indexCond = node["Index Cond"]?.GetValue<string>();
-            if (indexCond is not null)
+            // Skip the controller EXISTS lookup by primary key on the small servers table.
+            if (indexCond is not null && relation != "servers")
                 Assert.DoesNotContain("$server_id", indexCond, StringComparison.OrdinalIgnoreCase);
             if (indexName is not null && (indexName.Contains("event_hot", StringComparison.OrdinalIgnoreCase)
                 || indexName.Contains("event_cold", StringComparison.OrdinalIgnoreCase)))

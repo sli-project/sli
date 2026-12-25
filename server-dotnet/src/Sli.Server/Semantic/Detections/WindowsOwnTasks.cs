@@ -10,6 +10,7 @@ internal static partial class WindowsOwnTasks
 {
     private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     private const string System32 = @"\A(?:%systemroot%|%windir%|[a-z]:\\windows)\\system32\\";
+    private const string ErrorReportingTask = @"\Microsoft\Windows\Windows Error Reporting\QueueReporting";
 
     // These tasks start a COM handler, so the event has no program.
     private static readonly HashSet<string> WithoutProgram = new(StringComparer.OrdinalIgnoreCase)
@@ -31,7 +32,9 @@ internal static partial class WindowsOwnTasks
             || Inventory().IsMatch(command) && arguments.ToLowerInvariant() is "" or "-maintenance"
             || Service().IsMatch(command) && arguments.Equals("start wuauserv", StringComparison.OrdinalIgnoreCase)
             // The antivirus program has other uses. Accept only its own maintenance and scheduled scans.
-            || Antivirus().IsMatch(command) && AntivirusWork().IsMatch(arguments);
+            || Antivirus().IsMatch(command) && AntivirusWork().IsMatch(arguments)
+            || task.Equals(ErrorReportingTask, StringComparison.OrdinalIgnoreCase)
+                && ErrorReporting().IsMatch(command) && arguments.Equals("-upload", StringComparison.OrdinalIgnoreCase);
     }
 
     [GeneratedRegex(System32 + @"(?:usoclient|musnotification|musnotifyicon)\.exe\z", Options)]
@@ -46,4 +49,6 @@ internal static partial class WindowsOwnTasks
     private static partial Regex Antivirus();
     [GeneratedRegex(@"\A(?:-IdleTask -TaskName Wd[a-z]+|Scan -ScheduleJob(?: -[a-z]+(?: [0-9]+)?)*)\z", Options)]
     private static partial Regex AntivirusWork();
+    [GeneratedRegex(@"\A(?:%systemroot%|%windir%|c:\\windows)\\system32\\wermgr\.exe\z", Options)]
+    private static partial Regex ErrorReporting();
 }
