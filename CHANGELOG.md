@@ -59,6 +59,7 @@ Since the release of 18 December 2026.
 - Если при выключении аудита какой-то файл не удалось открыть, SLI всё равно пишет «выключено», а на этом файле может остаться аудит SLI.
 - Если аудит папки включали и выключали в версии от 18 декабря, часть вложенных файлов и папок могла остаться закрытой от наследования аудита. SLI это не исправляет.
 - При включении или выключении аудита папки события других папок того же сервера, принятые в эту минуту, могут не попасть в отчёт.
+- Пока не закончилось выключение аудита одной папки, выключить другую на том же сервере нельзя.
 - Правила Sigma по умолчанию выключены.
 
 ## Known limitations
@@ -77,6 +78,7 @@ Since the release of 18 December 2026.
 - If a file could not be opened while auditing was being turned off, SLI still shows auditing as turned off, and SLI auditing may stay on that file.
 - If folder auditing was turned on and off in the 18 December version, some of the files and folders inside may still be blocked from inheriting auditing. SLI does not fix this.
 - When folder auditing is turned on or off, events from other folders on the same server received in that minute may be missing from the report.
+- Until auditing of one folder has finished turning off, it cannot be turned off for another folder on the same server.
 - Sigma rules are off by default.
 
 ## До беты
