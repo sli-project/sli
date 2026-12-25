@@ -11141,6 +11141,7 @@ export const en: Record<MessageKey, string> = {
   "file-audit.screen.permission_change": "Permission change",
   "file-audit.screen.access_denied": "Access denied",
   "file-audit.screen.audit_unreadable": "Could not read audit settings",
+  "file-audit.screen.too_many_files": "Too many files, audit is not on for all of them",
   "file-audit.screen.sacl_missing": "Audit entry missing",
   "file-audit.screen.audit_policy_missing": "Audit policy missing",
   "file-audit.screen.audit_failed": "Audit failed for this resource",

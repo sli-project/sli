@@ -11135,6 +11135,7 @@ export const ru = {
   "file-audit.screen.permission_change": "Изменение прав",
   "file-audit.screen.access_denied": "Отказ в доступе",
   "file-audit.screen.audit_unreadable": "Не удалось прочитать настройки аудита",
+  "file-audit.screen.too_many_files": "Слишком много файлов, аудит включён не на всех",
   "file-audit.screen.sacl_missing": "Нет записи аудита",
   "file-audit.screen.audit_policy_missing": "Нет политики аудита",
   "file-audit.screen.audit_failed": "Сбой аудита ресурса",

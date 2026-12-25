@@ -650,6 +650,266 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
         Assert.Equal("S:AI"+wider,folder.Row["sacl"]!.ToString());
     }
 
+    private const int JournalLimit = 8*1024*1024;
+    // A long original list makes the journal reach its size with few objects.
+    private static readonly string Long = "S:" + new string('x',60000);
+    private long JournalLength => new FileInfo(Path.Combine(_dir,"state.json")).Length;
+    private static Dictionary<string,string> Lists(FakeFileApi api) =>
+        api.Nodes.ToDictionary(p => p.Key,p => p.Value.Row["sacl"]!.ToString());
+
+    private FakeFileApi TreeThatDoesNotFit()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        for (int i=0;i<170;i++) api.Add(Root+"\\f"+i.ToString("D3"),true).Row["sacl"]=Long;
+        return api;
+    }
+
+    // Audit is on for the root and enough files to leave exactly "room" bytes below the limit.
+    private FakeFileApi Brim(int room, Action<JsonNode>? change = null)
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        Step(api,Request());
+        Edit(state =>
+        {
+            var objects = state["objects"]!.AsObject();
+            (string Name,JsonObject Record) Add(string original)
+            {
+                var name = Root+"\\f"+objects.Count.ToString("D3");
+                api.Add(name,true).Row["sacl"]="S:old+ours+ID";
+                var record = (JsonObject)objects[Root]!.DeepClone();
+                record["previous"]=original; record["applied"]="S:old+ours+ID";
+                objects[name]=record;
+                return (name,record);
+            }
+            change?.Invoke(state);
+            while (JournalLimit-room-CanonicalJson.ToBytes(state).Length > 61000) Add(Long);
+            var last = Add("S:").Record;
+            last["previous"]="S:"+new string('x',JournalLimit-room-CanonicalJson.ToBytes(state).Length);
+        });
+        Assert.Equal(JournalLimit-room,JournalLength);
+        return api;
+    }
+
+    private static void Unfinished(JsonNode state)
+    {
+        state["completed_at"]=null;
+        state["walks"]!["scope:one"]!["done"]=false;
+        state["walks"]!["scope:one"]!["stack"]=new JsonArray(new JsonArray(Root,0,""));
+    }
+
+    private static JsonObject TwoFolders(string action, string id, string[] configured, params string[] selected)
+    {
+        var all = new Dictionary<string,(string Share,string Path)> { ["scope:one"]=("synthetic",Root), ["scope:two"]=("other",@"C:\other"), ["scope:three"]=("third",@"C:\third") };
+        var config = Config();
+        var template = config["roots"]![0]!;
+        config["roots"] = new JsonArray(configured.Select(scope =>
+        {
+            var root = template.DeepClone();
+            root["collection_scope_id"]=scope; root["share_name"]=all[scope].Share; root["path"]=all[scope].Path;
+            return (JsonNode?)root;
+        }).ToArray());
+        var request = Request(action,id,config);
+        request["command"]!["collection_scope_ids"] = new JsonArray(selected.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
+        return request;
+    }
+
+    private static void AssertLimit(JsonObject report, string scope = "scope:one")
+    {
+        var receipt = Assert.Single(report["scopes"]!.AsArray())!;
+        Assert.Equal(scope,receipt["collection_scope_id"]!.ToString());
+        Assert.Equal("failed",receipt["state"]!.ToString());
+        Assert.Equal("inventory_limit",receipt["reason_code"]!.ToString());
+        Assert.Empty(receipt["required_masks"]!.AsObject());
+        Assert.Empty(receipt["actual_masks"]!.AsObject());
+        Assert.True(report["ownership_remaining"]!.GetValue<bool>());
+        var snapshot = Assert.Single(report["snapshots"]!.AsArray())!;
+        Assert.False(snapshot["has_more"]!.GetValue<bool>());
+        Assert.Equal("partial",snapshot["completeness"]!.ToString());
+    }
+
+    [Fact]
+    public void ATreeThatDoesNotFitEndsWithAReportAndCanBeTurnedOff()
+    {
+        var api = TreeThatDoesNotFit();
+        var original = Lists(api);
+        var manager = new FileAuditManager(_dir,_files,api);
+        JsonObject report;
+        var calls = 0;
+        do { report=Step(api,Request()); Assert.True(++calls < 50); }
+        while (report["scopes"]![0]!["state"]!.ToString() != "failed");
+        AssertLimit(report);
+        var recorded = Records().Count;
+        Assert.InRange(recorded,100,170);
+        Assert.Equal(recorded,api.Writes);
+        Assert.All(api.Nodes.Where(p => !Records().ContainsKey(p.Key)),p => Assert.Equal(original[p.Key],p.Value.Row["sacl"]!.ToString()));
+
+        var opened = 0; api.Opening = _ => opened++;
+        Assert.Null(manager.Reconcile(Policy(Request()),new FakeAudit(),Helpers.Now).Report);
+        Assert.Equal(0,opened);
+
+        AssertOff(Finish(api,Request("restore","off")));
+        Assert.Equal(original,Lists(api));
+    }
+
+    [Fact]
+    public void AnUnfinishedJournalLeftAtTheLimitIsReportedAndTurnedOff()
+    {
+        // As the earlier agent left it: the command is accepted, the walk goes on, no report.
+        var api = Brim(100,Unfinished);
+        var added = api.Add(Root+@"\0new",true);
+        var original = added.Row["sacl"]!.ToString();
+
+        var report = Step(api,Request());
+
+        AssertLimit(report);
+        Assert.Equal(original,added.Row["sacl"]!.ToString());
+        AssertOff(Finish(api,Request("restore","off")));
+        Assert.All(api.Nodes.Values,node => Assert.DoesNotContain("ours",node.Row["sacl"]!.ToString()));
+    }
+
+    [Fact]
+    public void TurningOffAboveTheLimitSurvivesARestart()
+    {
+        var api = Brim(10);
+        var off = Request("restore","off-"+new string('o',100));
+        // The turn runs out of time before its first object, so the journal only grows.
+        var clockReads = 0;
+        var manager = new FileAuditManager(_dir,_files,api,()=>TimeSpan.FromSeconds(clockReads++ == 0 ? 0 : 600));
+        var first = manager.Reconcile(Policy(off),new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal("restore_incomplete",first["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.True(JournalLength > JournalLimit);
+
+        var restarted = new FileAuditManager(_dir,_files,api);
+        Assert.True(JsonNode.DeepEquals(first,restarted.Reconcile(Policy(off),new FakeAudit(),Helpers.Now).Report));
+        restarted.Acknowledge(first);
+        AssertOff(Finish(api,off));
+        Assert.All(api.Nodes.Values,node => Assert.DoesNotContain("ours",node.Row["sacl"]!.ToString()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACrashAroundTheWriteAtTheLimitKeepsTheObject(bool written)
+    {
+        // Room for the intent of one more object and almost nothing else.
+        var api = Brim(300,Unfinished);
+        var added = api.Add(Root+@"\z",true);
+        Action<string> die = _ => throw new OperationCanceledException();
+        if (written) api.Written=die; else api.Writing=die;
+        var manager = new FileAuditManager(_dir,_files,api);
+        Assert.Throws<OperationCanceledException>(() => manager.Reconcile(Policy(Request()),new FakeAudit(),Helpers.Now));
+        Assert.Equal("pending",Records()[Root+@"\z"]!["phase"]!.ToString());
+        api.Writing=null; api.Written=null;
+
+        var off = Request("restore","off-"+new string('o',100));
+        var report = Finish(api,off);
+        // A write that reached the disk can show as a conflict once; the agent's next turn closes it.
+        if (report["scopes"]![0]!["reason_code"]!.ToString() == "restore_conflict") report = Finish(api,off);
+        AssertOff(report);
+        Assert.DoesNotContain("ours",added.Row["sacl"]!.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASecondFolderGetsItsOwnResultAtTheLimit(bool alreadyOn)
+    {
+        var api = TreeThatDoesNotFit();
+        api.Nodes[@"C:\other"] = new FakeFileApi.FakeObject(api,@"C:\other");
+        var other = api.Add(@"C:\other\note",true);
+        var original = Lists(api);
+        var both = new[] {"scope:one","scope:two"};
+        if (alreadyOn)
+            Assert.Equal("verified",Step(api,TwoFolders("apply","first",["scope:two"],"scope:two"))["scopes"]![0]!["state"]!.ToString());
+
+        var request = TwoFolders("apply","both",both,both);
+        var results = new Dictionary<string,string>();
+        var manager = new FileAuditManager(_dir,_files,api);
+        for (int i=0;manager.Reconcile(Policy(request),new FakeAudit(),Helpers.Now).Report is { } report;i++)
+        {
+            Assert.True(i < 50);
+            var receipt = report["scopes"]![0]!;
+            results[receipt["collection_scope_id"]!.ToString()] = receipt["state"]!+"/"+receipt["reason_code"];
+            manager.Acknowledge(report);
+        }
+        Assert.Equal("failed/inventory_limit",results["scope:one"]);
+        // The small folder fits into what is left and gets its own result.
+        Assert.Equal("verified/ok",results["scope:two"]);
+
+        var off = Finish(api,TwoFolders("restore","off-two",both,"scope:two"));
+        Assert.Equal("verified",off["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal(original[@"C:\other\note"],other.Row["sacl"]!.ToString());
+        Assert.DoesNotContain(Records(),p => p.Key.StartsWith(@"C:\other",StringComparison.Ordinal));
+        Assert.NotEmpty(Records());
+
+        AssertOff(Finish(api,TwoFolders("restore","off-one",["scope:one"],"scope:one")));
+        Assert.Equal(original,Lists(api));
+    }
+
+    [Fact]
+    public void TurningOffALargeTreeAtTheLimitIsDoneInOneReportAndAnotherFolderCanBeTurnedOn()
+    {
+        var api = TreeThatDoesNotFit();
+        var original = Lists(api);
+        while (Step(api,Request())["scopes"]![0]!["state"]!.ToString() != "failed") { }
+        var added = new List<FakeFileApi.FakeObject>();
+        for (int i=0;i<2500;i++) added.Add(api.Add(Root+@"\"+i.ToString("D4")+new string('n',220),true));
+
+        var report = Step(api,Request("restore","off"),() => TimeSpan.Zero); // A slow test machine must not cut the turn.
+
+        AssertOff(report);
+        var snapshot = Assert.Single(report["snapshots"]!.AsArray())!;
+        Assert.False(snapshot["has_more"]!.GetValue<bool>());
+        Assert.Equal(Root,Assert.Single(snapshot["objects"]!.AsArray())!["path"]!.ToString());
+        Assert.All(original,p => Assert.Equal(p.Value,api.Nodes[p.Key].Row["sacl"]!.ToString()));
+
+        api.Nodes[@"C:\other"] = new FakeFileApi.FakeObject(api,@"C:\other");
+        api.Add(@"C:\other\note",true);
+        var next = Step(api,TwoFolders("apply","next",["scope:two"],"scope:two"));
+        Assert.Equal("verified",next["scopes"]![0]!["state"]!.ToString());
+    }
+
+    [Fact]
+    public void AfterTheLimitACommandForThreeFoldersIsAnsweredAndEachIsTurnedOffByItself()
+    {
+        var api = TreeThatDoesNotFit();
+        var notes = new List<string>();
+        foreach (var path in new[] {@"C:\other",@"C:\third"})
+        {
+            api.Nodes[path] = new FakeFileApi.FakeObject(api,path);
+            api.Add(path+@"\note",true);
+            notes.Add(path+@"\note");
+        }
+        var original = Lists(api);
+        while (Step(api,Request())["scopes"]![0]!["state"]!.ToString() != "failed") { }
+        var all = new[] {"scope:one","scope:two","scope:three"};
+        var results = new Dictionary<string,string>();
+        var manager = new FileAuditManager(_dir,_files,api);
+        for (int i=0;manager.Reconcile(Policy(TwoFolders("apply","all",all,all)),new FakeAudit(),Helpers.Now).Report is { } report;i++)
+        {
+            Assert.True(i < 50);
+            var receipt = report["scopes"]![0]!;
+            results[receipt["collection_scope_id"]!.ToString()] = receipt["state"]+"/"+receipt["reason_code"];
+            manager.Acknowledge(report);
+        }
+        Assert.Equal(new[] {"failed/inventory_limit","verified/ok","verified/ok"},all.Select(scope => results[scope]));
+        int Kept(string root) => Records().Count(p => p.Key.StartsWith(root+@"\",StringComparison.Ordinal) || p.Key == root);
+        var (two,three) = (Kept(@"C:\other"),Kept(@"C:\third"));
+        Assert.True(two > 0 && three > 0);
+        var applied = Lists(api);
+
+        void Off(string scope) => Assert.Equal("verified",
+            Finish(api,TwoFolders("restore","off-"+scope.Split(':')[1],all,scope))["scopes"]![0]!["state"]!.ToString());
+        Off("scope:one");
+        Assert.Equal((two,three,two+three),(Kept(@"C:\other"),Kept(@"C:\third"),Records().Count));
+        Assert.All(notes,note => Assert.Equal(applied[note],api.Nodes[note].Row["sacl"]!.ToString()));
+        Off("scope:two");
+        Assert.Equal(three,Records().Count);
+        Off("scope:three");
+        Assert.Empty(Records());
+        Assert.Equal(original,Lists(api));
+    }
+
     private JsonObject Records() => JsonNode.Parse(File.ReadAllBytes(Path.Combine(_dir,"state.json")))!["objects"]!.AsObject();
 
     private readonly string _dir = Helpers.TempDirectory();
@@ -1900,6 +2160,9 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
         public bool Sddl { get; set; }
         public Dictionary<string,FakeObject> Nodes { get; } = new();
         public Action<string>? Opening { get; set; }
+        // Around the native write: a throw here is the agent dying at that point.
+        public Action<string>? Writing { get; set; }
+        public Action<string>? Written { get; set; }
         public FakeObject Add(string path,bool file=false)
         {
             var node = Nodes[path] = new FakeObject(this,path);
@@ -2071,9 +2334,11 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
                 var state = api.Journal();
                 Assert.Contains(state["objects"]![auditPath]!["phase"]!.ToString(),new[] {"pending","restoring"});
                 if (auditPath == api.UnwritablePath) throw new FileAuditNativeReadException("file_audit_sacl_write_failed",5);
+                api.Writing?.Invoke(auditPath);
                 api.Writes++; Row["sacl"]=api.Persistent ? ExpectedSacl(value) : api.ForeignReadback ? "S:foreign" : value == "" ? api.EmptyReadback : value;
                 if (api.ChangeDacl) Row["dacl"]="D:foreign";
                 if (api.FailAfterWrite) { api.FailAfterWrite=false; throw new IOException("private-native-error"); }
+                api.Written?.Invoke(auditPath);
             }
             public long? LastWriteTime { get; set; }
             public int Enumerations { get; private set; }

@@ -47,6 +47,10 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
     private const int MaxCachedNames = 2_000_000;
     private readonly Dictionary<(string Scope,string Path),(int Depth,long? WriteTime,TimeSpan ReadAt,string[] Names)> _directories = new();
     private int _cachedNames;
+    // The journal stops taking new objects at this size. Everything already in it,
+    // commands and reports are saved and read whatever the size is.
+    private const int JournalLimit = 8*1024*1024;
+    private int _journalBytes;
 
     private void ForgetDirectory((string Scope,string Path) key)
     {
@@ -69,16 +73,13 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
     private void Save(JsonObject state)
     {
         var raw = CanonicalJson.ToBytes(state);
-        if (raw.Length > 8*1024*1024) throw new AgentException("file_audit_state_limit");
         files.WriteAtomic(StatePath,raw);
+        _journalBytes = raw.Length;
     }
     private JsonObject Load()
     {
         try
         {
-            try { if (files.Length(StatePath) > 8*1024*1024) throw new AgentException("file_audit_state_invalid"); }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
             var raw = files.ReadAll(StatePath);
             if (raw is null) return new JsonObject { ["masks"]=new JsonObject(),["objects"]=new JsonObject(),["commands"]=new JsonObject(),["active"]=null,
                 ["walks"]=new JsonObject(),["pending_report"]=null,["scan_command"]=null,["completed_at"]=null };
@@ -426,6 +427,12 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     report["scopes"]!.AsArray().Add(scope);
                     break;
                 }
+                if (scope["state"]!.ToString() == "failed")
+                {
+                    // The journal is full. The server takes no masks with a failed scope.
+                    report["scopes"]!.AsArray().Add(Failed(root["collection_scope_id"]!, scope["reason_code"]!.ToString()));
+                    report["snapshots"]!.AsArray().Add(snapshot); break;
+                }
                 if (action == "restore" && reason == "restore_incomplete")
                 { scope["state"]="partial"; scope["reason_code"]=reason; ResetWalk(state,root); }
                 else if (action == "check" && reason != "ok" || action != "check" && !writable)
@@ -524,6 +531,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var share = InventoryShare(root);
         setReadStage("local_groups");
         string? inventoryFailure = null;
+        var full = false;
         JsonObject groups;
         try
         {
@@ -542,7 +550,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var keys = objects.ToDictionary(pair => pair.Key, pair => pair.Key, StringComparer.OrdinalIgnoreCase);
         var rowBytes = 2; // Array brackets, then one comma between adjacent rows.
         var pageLimit = Math.Min(config.Number("max_bytes"),48*1024-16384);
-        var pageObjects = config.Number("inventory_objects");
+        // The closing walk of a turn-off sends only the root row, so nothing but time ends its page.
+        // By pages of rows a large tree would take hundreds of deliveries to be "off".
+        var pageObjects = cleanup ? int.MaxValue : config.Number("inventory_objects");
         var children = new Dictionary<JsonArray,(string[] Names,int Next)>();
         bool Expired() => seen > 0 && (Clock() >= deadline || budgetExpired?.Invoke() == true);
 
@@ -671,12 +681,16 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     }
                     if (plan != Text(row,"sacl"))
                     {
-                        if (objects.Count >= 100000 && saved is null) throw new AgentException("file_audit_state_limit");
-                        keys[path]=objectKey;
-                        objects[objectKey]=new JsonObject { ["root"]=saved?["root"]?.DeepClone() ?? JsonValue.Create(rootPath),["object_id"]=row["object_id"]!.DeepClone(),
+                        var record = new JsonObject { ["root"]=saved?["root"]?.DeepClone() ?? JsonValue.Create(rootPath),["object_id"]=row["object_id"]!.DeepClone(),
                             ["previous"]=saved?["previous"]?.DeepClone() ?? row["sacl"]!.DeepClone(),["applied"]=plan,["phase"]="pending" };
                         if (!config.Workstation && (saved is null || saved["security_hash"] is not null))
-                            objects[objectKey]!["security_hash"] = saved?["security_hash"]?.DeepClone() ?? JsonValue.Create(SecurityHash(row));
+                            record["security_hash"] = saved?["security_hash"]?.DeepClone() ?? JsonValue.Create(SecurityHash(row));
+                        // Only a new object can be refused, before anything is written to it.
+                        if (saved is null && (objects.Count >= 100000
+                            || _journalBytes + CanonicalJson.ToBytes(new JsonObject { [objectKey]=record.DeepClone() }).Length - 1 > JournalLimit))
+                        { full=true; break; }
+                        keys[path]=objectKey;
+                        objects[objectKey]=record;
                         Save(state); obj.SetSacl(plan); var after = obj.Describe();
                         if (Text(after,"sacl") != plan || Text(after,"owner_sid") != Text(row,"owner_sid") || Text(after,"dacl") != Text(row,"dacl") || Text(after,"object_id") != Text(row,"object_id"))
                         { objects[objectKey]!["phase"]="conflict"; Save(state); throw new AgentException("file_audit_readback_failed"); }
@@ -687,7 +701,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 var missing = eligible && !protectedChild && obj.Plan(aces) != Text(row,"sacl");
                 var candidate = (JsonObject)row.DeepClone(); candidate["path"]=path; candidate["sacl_missing"]=missing;
                 var length = CanonicalJson.ToBytes(candidate).Length + (rows.Count == 0 ? 0 : 1);
-                if (rowBytes + length > pageLimit)
+                if (cleanup && depth > 0) { }
+                else if (rowBytes + length > pageLimit)
                 {
                     if (rows.Count > 0) break;
                     gaps++; // An individually oversized row must not hide its descendants.
@@ -720,14 +735,17 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             }
         }
         setReadStage("inventory");
+        // The same tree would not fit again, so this command is finished with the scope.
+        if (full) { stack.Clear(); ForgetWalk(scopeId); }
         walk["done"]=stack.Count == 0; walk["gaps"]=walk["gaps"]!.GetValue<int>()+gaps;
         var snapshot = new JsonObject { ["contract_id"]="sli.file-audit.inventory.v1",["collection_scope_id"]=scopeId,["policy_revision"]=cmd["policy_revision"]!.DeepClone(),
             ["observed_at_utc"]=Iso8601.Format(now),["scan_id"]=Uuid5(Text(cmd,"command_id")+scopeId+Text(walk,"started")),["page_number"]=walk["page"]!.DeepClone(),
-            ["has_more"]=stack.Count > 0,["completeness"]=metadataIncomplete || gaps > 0 || stack.Count > 0 || walk["page"]!.GetValue<int>() > 0 ? "partial" : "complete",["unread_objects"]=gaps,
+            ["has_more"]=stack.Count > 0,["completeness"]=full || metadataIncomplete || gaps > 0 || stack.Count > 0 || walk["page"]!.GetValue<int>() > 0 ? "partial" : "complete",["unread_objects"]=gaps,
             ["share"]=share,["local_groups"]=groups,["objects"]=rows };
         var hash=Hash(snapshot); snapshot["snapshot_sha256"]=hash; snapshot["snapshot_id"]=Uuid5(Text(cmd,"command_id")+hash);
         walk["page"]=walk["page"]!.GetValue<int>()+1;
         if (CanonicalJson.ToBytes(snapshot).Length > 48*1024) throw new AgentException("file_audit_snapshot_limit");
+        if (full) return (new JsonObject { ["collection_scope_id"]=scopeId,["state"]="failed",["reason_code"]="inventory_limit" },snapshot);
         var missingAny = Text(cmd,"action") != "restore" && walk["sacl_missing"]?.GetValue<int>() > 0;
         var incomplete = metadataIncomplete || !cleanup && walk["gaps"]!.GetValue<int>() > 0 || stack.Count > 0 || Text(cmd,"action") != "restore" && walk["sacl_missing"] is null;
         return (new JsonObject { ["collection_scope_id"]=scopeId,["state"]=incomplete || missingAny ? "partial" : "verified",["reason_code"]=(cleanup && !incomplete ? null : inventoryFailure) ?? (incomplete ? "coverage_incomplete" : missingAny ? "sacl_missing" : "ok") },snapshot);

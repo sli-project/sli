@@ -12,6 +12,11 @@ using Sli.Server.Infrastructure;
 using Sli.Server.Storage.Lifecycle;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.FileAudit;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents;
+using Sli.Server.Agents.Ingress;
+using FileAuditPolicy = Sli.Agent.Core.FileAuditPolicy;
+using Sli.Server.Auth.Lifecycle.Security;
 using Sli.Server.Auth;
 using Sli.Server.Problems;
 using Sli.Server.Tests.Agents;
@@ -128,6 +133,150 @@ public sealed partial class FileAuditReportTests
         Assert.Null(restricted["audit_revision"]);
         Assert.Null(restricted["check_revision"]);
         Assert.Null(restricted["audit_management_disabled"]);
+    }
+
+    // A at the journal limit and B never carried out used to refuse each other's turn-off.
+    [Theory]
+    [InlineData("limit_first")]
+    [InlineData("unanswered_first")]
+    [InlineData("old_agent")]
+    public async Task A_folder_that_is_not_verified_does_not_block_turning_folders_off(string order)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
+        var host = Guid.Parse("22222222-2222-4222-8222-222222222222");
+        var source = host.ToString("D");
+        await PostCollectionPostgres.Sql(owner, """
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,rights_probe)
+            values('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',
+                repeat('a',64),'fs.example.test','domain_controller',1,'{"manage_windows_audit":true}','{"windows_product_type":"LanmanNT"}');
+            insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
+            select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now(),
+                '[{"Name":"A","Path":"C:\\A"},{"Name":"B","Path":"C:\\B"},{"Name":"C","Path":"C:\\C"}]'::jsonb
+            from public.sli_agents;
+            """, ct);
+        string Scope(string name) => FileAuditCatalog.ScopeId(source, name, @"C:\" + name);
+        string a = Scope("A"), b = Scope("B"), c = Scope("C");
+
+        var definition = new ReportDefinitionRegistry().Get("file-audit.audit-state");
+        var reader = new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(fixture)));
+        await using var web = await ReportFixture.Start(Facts("audit-state"), definition, nativeReader: reader);
+        await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        var control = new FileAuditControlService(new AgentControlAudit());
+        var ingest = new FileAuditIngestService(null!);
+        var principal = new Principal("session", 1, "admin");
+        var access = new CapabilityDecisionSet(true, new HashSet<string>(), new HashSet<string>(), [],
+            new Dictionary<string, System.Text.Json.JsonElement>());
+        var identity = new AgentIdentity(agent, host, new string('a', 64), "active");
+        long revision = 1;
+        var clock = DateTimeOffset.UtcNow;
+
+        async Task Change(string action, string scope)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            await control.ChangeResources(db, tx, new JsonObject { ["agent_id"] = agent.ToString("D"),
+                ["source_instance_id"] = source, ["expected_revision"] = revision, ["action"] = action,
+                ["collection_scope_ids"] = new JsonArray(scope) }, principal, access, ct);
+            await tx.CommitAsync(ct);
+            revision++;
+        }
+        async Task<JsonObject> Stored()
+        {
+            await using var command = new NpgsqlCommand("select file_audit::text from public.sli_agents", owner);
+            return JsonNode.Parse((string)(await command.ExecuteScalarAsync(ct))!)!.AsObject();
+        }
+        // One agent report per folder, as the agent sends them.
+        async Task Report(string scope, string state = "verified")
+        {
+            var request = (await Stored())["request"]!;
+            var command = request["command"]!;
+            var config = FileAuditPolicy.Parse(request["config"]!.AsObject());
+            var root = config.Value["roots"]!.AsArray().Single(x => x!["collection_scope_id"]!.ToString() == scope)!;
+            var one = config.Value.DeepClone().AsObject();
+            one["roots"] = new JsonArray(root.DeepClone());
+            var masks = state != "verified" ? new JsonObject() : new JsonObject(FileAuditPolicy.Parse(one).RequiredMasks()
+                .Select(x => KeyValuePair.Create(x.Key, (JsonNode?)JsonValue.Create(x.Value))));
+            string id = command["command_id"]!.ToString(), action = command["action"]!.ToString();
+            var observed = Iso8601.Format(clock = clock.AddSeconds(1));
+            var snapshot = new JsonObject
+            {
+                ["contract_id"] = "sli.file-audit.inventory.v1", ["collection_scope_id"] = scope,
+                ["policy_revision"] = command["policy_revision"]!.DeepClone(), ["observed_at_utc"] = observed,
+                ["scan_id"] = AuthAudit.Uuid5(id + scope + observed).ToString(), ["page_number"] = 0, ["has_more"] = false,
+                ["completeness"] = state == "verified" ? "complete" : "partial", ["unread_objects"] = 0,
+                ["share"] = new JsonObject { ["name"] = root["share_name"]!.DeepClone(), ["path"] = root["path"]!.DeepClone(),
+                    ["dacl"] = "", ["complete"] = true },
+                ["local_groups"] = new JsonObject { ["complete"] = true, ["groups"] = new JsonArray() },
+                ["objects"] = new JsonArray(new JsonObject { ["path"] = root["path"]!.DeepClone(), ["object_id"] = "fixture",
+                    ["object_type"] = "directory", ["owner_sid"] = "S-1-5-18", ["dacl"] = "", ["sacl"] = "",
+                    ["sacl_protected"] = false, ["sacl_missing"] = false }),
+            };
+            var digest = Packets.Digest(snapshot);
+            snapshot["snapshot_sha256"] = digest;
+            snapshot["snapshot_id"] = AuthAudit.Uuid5(id + digest).ToString();
+            var report = new JsonObject
+            {
+                ["contract_id"] = "sli.file-audit.audit-result.v1", ["command_id"] = id, ["action"] = action,
+                ["policy_revision"] = command["policy_revision"]!.DeepClone(), ["observed_at_utc"] = observed,
+                ["ownership_remaining"] = action == "apply", ["snapshots"] = new JsonArray(snapshot),
+                ["scopes"] = new JsonArray(new JsonObject { ["collection_scope_id"] = scope, ["state"] = state,
+                    ["reason_code"] = state == "verified" ? "ok" : "inventory_limit",
+                    ["required_masks"] = masks, ["actual_masks"] = masks.DeepClone() }),
+            };
+            await using var tx = await db.BeginTransactionAsync(ct);
+            Assert.Equal("accepted", (await ingest.Ingest(db, tx, identity, report, ct, () => new MemoryStream()))["status"]!.ToString());
+            await tx.CommitAsync(ct);
+        }
+        async Task<Dictionary<string, JsonObject>> Rows()
+        {
+            using var response = await web.Client.GetAsync("/api/v2/reports/file-audit.audit-state/data?source_kind=server", ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return (await ReportFixture.Body(response))["items"]!.AsArray().OfType<JsonObject>()
+                .ToDictionary(row => row["share_name"]!.ToString());
+        }
+        async Task<bool> EventsAccepted()
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            return await AgentPolicyAssignments.FilePermissionsAllowedAsync(db, tx, agent, null, true, ct);
+        }
+        async Task TurnOff(string scope)
+        {
+            await Change("restore", scope);
+            await Report(scope);
+        }
+
+        await Change("apply", c);
+        await Report(c);
+        await Change("apply", a);
+        if (order != "old_agent") { await Report(c); await Report(a, "failed"); }
+        await Change("apply", b);
+        if (order != "old_agent") { await Report(c); await Report(a, "failed"); }
+
+        var (first, second) = order == "unanswered_first" ? (b, a) : (a, b);
+        var (kept, keptName) = order == "unanswered_first" ? (a, "A") : (b, "B");
+        await TurnOff(first);
+        var state = await Stored();
+        Assert.True(state["may_own_audit"]!.GetValue<bool>());
+        Assert.Equal("verified", state["permissions_retained"]![c]!["state"]!.ToString());
+        bool answered = order == "unanswered_first";
+        Assert.Equal(answered ? "failed" : "pending", state["permissions_retained"]![kept]!["state"]!.ToString());
+        var rows = await Rows();
+        Assert.Equal("error", rows[keptName]["audit_state"]!.ToString());
+        Assert.Equal(answered ? "inventory_limit" : null, rows[keptName]["audit_reason"]?.ToString());
+        Assert.True(rows[keptName]["audit_can_restore"]!.GetValue<bool>());
+        Assert.Equal("enabled", rows["C"]["audit_state"]!.ToString());
+        Assert.False(await EventsAccepted());
+
+        await TurnOff(second);
+        Assert.True((await Stored())["may_own_audit"]!.GetValue<bool>());
+        Assert.Equal("enabled", (await Rows())["C"]["audit_state"]!.ToString());
+        Assert.True(await EventsAccepted());
+
+        await TurnOff(c);
+        Assert.False((await Stored())["may_own_audit"]!.GetValue<bool>());
     }
 
     [Fact]

@@ -7,6 +7,8 @@ public interface IWindowsAudit
 {
     string? ReadbackError => null;
     JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now);
+    // A read without any change, for a capture that has no report.
+    Guid[]? BackupKeyObjects() => null;
 }
 
 public interface IWindowsAuditApi
@@ -122,6 +124,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private bool _backupKeyConsent;
     private bool _templateConsent;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
+
+    public Guid[]? BackupKeyObjects() => api.BackupKeyObjects();
 
     public static void SignDcPatchReport(JsonObject body, IPacketSigner signer)
     {
