@@ -57,6 +57,7 @@ Since the release of 18 December 2026.
 - Если папку переименовали после включения аудита, после выключения на ней остаётся аудит SLI.
 - Если человек изменил права в самой записи аудита SLI, выключение не завершится, пока он не удалит эту запись в Windows. До этого включить аудит других папок на том же сервере нельзя.
 - Если при выключении аудита какой-то файл не удалось открыть, SLI всё равно пишет «выключено», а на этом файле может остаться аудит SLI.
+- Если аудит папки включали и выключали в версии от 18 декабря, часть вложенных файлов и папок могла остаться закрытой от наследования аудита. SLI это не исправляет.
 - Правила Sigma по умолчанию выключены.
 
 ## Known limitations
@@ -73,6 +74,7 @@ Since the release of 18 December 2026.
 - If a folder is renamed after auditing was turned on, SLI auditing stays on it after auditing is turned off.
 - If someone changes the rights in the SLI audit entry itself, turning auditing off does not finish until they delete that entry in Windows. Until then, auditing cannot be turned on for other folders on the same server.
 - If a file could not be opened while auditing was being turned off, SLI still shows auditing as turned off, and SLI auditing may stay on that file.
+- If folder auditing was turned on and off in the 18 December version, some of the files and folders inside may still be blocked from inheriting auditing. SLI does not fix this.
 - Sigma rules are off by default.
 
 ## До беты
