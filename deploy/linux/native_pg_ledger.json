@@ -970,6 +970,8 @@
     "config/postgres_migrations/752_own_folder_audit.sql": "df9b1a203f094687a9b61d32861181e71cbe24e64e3a0a6c838d54eab04e5ad8",
     "config/postgres_migrations/753_folder_audit_agent_server.rollback.sql": "d42f69576a64c284715b52dc1c303f791e1e23fe320ecfc93d410ea2239e2b4b",
     "config/postgres_migrations/753_folder_audit_agent_server.sql": "6c05c026b08869953c052eefeff2dd4f124b9e035fc9e0e16da855b61ff85adb",
+    "config/postgres_migrations/754_detection_backlog_pages.rollback.sql": "3b5ec1fba3106d5d4380378ddc858240519d1bb416afacd2aafe858f8807e905",
+    "config/postgres_migrations/754_detection_backlog_pages.sql": "0eccd2e5df9f1e585b7b0ed665aba2270767be0ee25be6385a761505840aab43",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

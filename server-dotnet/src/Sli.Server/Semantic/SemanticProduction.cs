@@ -15,12 +15,21 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     private readonly SemanticWork work = new(independent, concurrency, reserveLive: mode == SemanticRuntimeSettings.FindingsMode);
     private readonly System.Collections.Concurrent.ConcurrentQueue<JsonObject> published = new();
 
+    // Sources take their turns in every cycle, so a backlog only shortens the pause between cycles.
+    private readonly SemaphoreSlim backlog = new(0, 1);
+    internal Task PauseAsync(TimeSpan time, CancellationToken ct) => backlog.WaitAsync(time, ct);
+    private void WakeForBacklog()
+    {
+        try { backlog.Release(); }
+        catch (SemaphoreFullException) { /* already awake */ }
+    }
+
     private Task<Detections.DetectionBatch?> Detect(bool live, CancellationToken ct, JsonArray? sources = null) =>
         work.Run(live ? "live_detections" : "password_producer", async () => {
             if (Stopping) return null;
             await using var detectorDb = await runtime.OpenAsync(ct);
             var producer = new Detections.DetectionProducer(new(), new()) {
-                Work = work, Runtime = runtime,
+                Work = work, Runtime = runtime, MoreWork = WakeForBacklog,
                 PublishFresh = independent && live ? async db =>
                     published.Enqueue(await ProcessRisk(db, ct, freshDetectionsOnly: true)) : null
             };
@@ -533,7 +542,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                     if (result is not null) heartbeatInterval = Math.Clamp(options.PollSeconds + (int)Math.Ceiling(cycleStarted.Elapsed.TotalSeconds), 1, 86400);
                     if (status == "idle" && production.work.BackgroundActive) status = "running";
                     await Heartbeat(db, worker, mode, status, heartbeatInterval, workStop.Token, result, executing: production.work.Snapshot(), repairDigest: repair);
-                }, () => ct.IsCancellationRequested || StopRequested(started), Task.Delay, workStop.Token);
+                }, () => ct.IsCancellationRequested || StopRequested(started), production.PauseAsync, workStop.Token);
             } finally { await production.StopAsync(pulse, workStop); }
             await Heartbeat(db, worker, mode, "stopped", heartbeatInterval, CancellationToken.None, repairDigest: repair);
             return failed;

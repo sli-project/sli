@@ -13,6 +13,18 @@ internal interface IDetectionSql
 {
     Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args);
     Task Execute(string query,CancellationToken ct,params (string,object?)[] args);
+    // The leading rows of a backlog that one pass accepts; Cut says that more is waiting.
+    async Task<(List<JsonObject> Rows,bool Cut)> Page(string query,CancellationToken ct,params (string,object?)[] args)
+    {
+        var rows=await Rows(query,ct,args);int taken=0;long size=0;
+        while(taken<rows.Count&&DetectionPage.Admits(taken,size+=CanonicalJson.Length(rows[taken])))taken++;
+        return (rows.GetRange(0,taken),taken<rows.Count);
+    }
+}
+internal static class DetectionPage
+{
+    // At least one row, so that one oversized event can never stop a source.
+    internal static bool Admits(int taken,long size)=>taken==0||taken<10000&&size<=16777216;
 }
 internal sealed class DetectionSql(NpgsqlConnection db,NpgsqlTransaction tx,DetectionDiagnostics? diagnostics=null):IDetectionSql
 {
@@ -20,12 +32,22 @@ internal sealed class DetectionSql(NpgsqlConnection db,NpgsqlTransaction tx,Dete
     {
         SemanticWork.Query(db,query);var cmd=new NpgsqlCommand(query,db,tx){CommandTimeout=0};foreach(var (key,value) in args){if(value is null)cmd.Parameters.AddWithValue(key,NpgsqlDbType.Array|NpgsqlDbType.Bigint,DBNull.Value);else if(value is JsonNode n)cmd.Parameters.AddWithValue(key,NpgsqlDbType.Jsonb,CanonicalJson.Serialize(n));else cmd.Parameters.AddWithValue(key,value);}return cmd;
     }
-    public async Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args)
+    public async Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args) =>
+        (await Read(query,false,ct,args)).Rows;
+    public async Task<(List<JsonObject> Rows,bool Cut)> Page(string query,CancellationToken ct,params (string,object?)[] args)
+    {
+        var page=await Read(query,true,ct,args);
+        // Migration 754 cuts the page in the database; older schemas leave the setting empty.
+        var database=await Rows("select coalesce(current_setting('sli.t109_page_cut',true),'')='1' as cut",ct);
+        return (page.Rows,page.Cut||database[0].Flag("cut"));
+    }
+    private async Task<(List<JsonObject> Rows,bool Cut)> Read(string query,bool page,CancellationToken ct,(string,object?)[] args)
     {
         diagnostics?.Query(query);await using var cmd=Command(query,db,tx,args);await using var reader=await cmd.ExecuteReaderAsync(ct);var result=new List<JsonObject>();long bytes=0;
-        while(await reader.ReadAsync(ct)){D.Require(result.Count<10001,"detection_reader_bound");var row=new JsonObject();for(int i=0;i<reader.FieldCount;i++){
+        while(await reader.ReadAsync(ct)){D.Require(page||result.Count<10001,"detection_reader_bound");var row=new JsonObject();for(int i=0;i<reader.FieldCount;i++){
             if(await reader.IsDBNullAsync(i,ct)){row[reader.GetName(i)]=null;continue;}object v=reader.GetValue(i);row[reader.GetName(i)]=reader.GetDataTypeName(i) is "jsonb" or "json"?JsonNode.Parse((string)v):v switch{DateTime t=>JsonValue.Create(D.Stamp(new(t))),long l=>JsonValue.Create(l),int n=>JsonValue.Create(n),bool b=>JsonValue.Create(b),string s=>JsonValue.Create(s),_=>throw new DetectionFailure("detection_reader_type")};
-        }bytes+=CanonicalJson.Length(row);D.Require(bytes<=33554432,"detection_reader_bound");result.Add(row);}return result;
+        }bytes+=CanonicalJson.Length(row);if(page&&!DetectionPage.Admits(result.Count,bytes))return (result,true);
+            D.Require(page||bytes<=33554432,"detection_reader_bound");result.Add(row);}return (result,false);
     }
     public async Task Execute(string query,CancellationToken ct,params (string,object?)[] args){diagnostics?.Query(query);await using var cmd=Command(query,db,tx,args);await cmd.ExecuteNonQueryAsync(ct);}
 }
@@ -47,13 +69,15 @@ public sealed class IdentityAttackProducer
 }
 public sealed class AttackPrecursorProducer
 {
-    internal Task<int> RunAsync(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)=>DetectionProducer.RunPrecursors(sql,source,now,ct);
+    internal Task<int> RunAsync(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct,Action? moreWork=null)=>DetectionProducer.RunPrecursors(sql,source,now,ct,moreWork);
 }
 public sealed partial class DetectionProducer(IdentityAttackProducer identities,AttackPrecursorProducer precursors)
 {
     internal SemanticWork? Work { get; init; }
     internal Func<NpgsqlConnection, Task>? PublishFresh { get; init; }
     internal PasswordProducerRuntime? Runtime { get; init; }
+    // A source committed a cut page: its next pass must not wait for the poll.
+    internal Action? MoreWork { get; init; }
     public Task<DetectionBatch> RunOnceAsync(NpgsqlConnection db,CancellationToken ct,JsonArray? discovered=null,bool refreshImport=true) =>
         RunOnceAsync(db,ct,discovered,refreshImport,live:null);
 
@@ -116,6 +140,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 return passwordJobs;
             }
             int jobs = 0;
+            bool more = false;
             await using (var tx = await connection.BeginTransactionAsync(ct))
             {
                 var sql = new DetectionSql(connection, tx, sourceDiagnostics);
@@ -126,10 +151,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     ct, ("key", key))).Single();
                 if (lease["acquired"]!.GetValue<bool>())
                     jobs = identity ? await identities.RunAsync(sql, source, DateTimeOffset.UtcNow, ct, skipFreshKerberos: HasLiveKerberos(source, identity))
-                        : await precursors.RunAsync(sql, source, DateTimeOffset.UtcNow, ct);
+                        : await precursors.RunAsync(sql, source, DateTimeOffset.UtcNow, ct, () => more = true);
                 sourceDiagnostics.Step = "source_commit";
                 await tx.CommitAsync(ct);
             }
+            if (more) MoreWork?.Invoke();
             // The source pass committed; the failure belongs to the password rules, not to that commit.
             if (passwordFailure is not null) { sourceDiagnostics.Step = "password_threshold"; System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(passwordFailure); }
             return jobs + passwordJobs;
@@ -714,9 +740,9 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         }
     }
     internal static IReadOnlyList<DetectionRow> FileRows(PasswordScope scope,IEnumerable<JsonObject> rows,string host)=>rows.Select(row=>new DetectionRow(new(scope with{CollectionScopeId=D.Text(row["collection_scope_id"])},"file_audit_observation",D.Text(row["native_id"]),D.Text(row["sha256"])),D.Time(row["occurred_at_utc"]),Host:host,Record:row["document"]!.AsObject())).ToArray();
-    internal static async Task<int> RunPrecursors(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)
+    internal static async Task<int> RunPrecursors(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct,Action? moreWork=null)
     {
-        var scope=PasswordScope.Read(source["scope"]);var policies=await sql.Rows("select public.read_t109_policy() as policy",ct);var policy=PrecursorPolicy.Read(policies.Single()["policy"]);var rows=await sql.Rows("select * from public.read_t109_native(@scope::jsonb)",ct,("scope",scope.Document));D.Require(rows.Count<=10000&&rows.Sum(r=>(long)CanonicalJson.Length(r))<=16777216,"t109_source_window_truncated");
+        var scope=PasswordScope.Read(source["scope"]);var policies=await sql.Rows("select public.read_t109_policy() as policy",ct);var policy=PrecursorPolicy.Read(policies.Single()["policy"]);var (rows,cut)=await sql.Page("select * from public.read_t109_native(@scope::jsonb)",ct,("scope",scope.Document));
         IReadOnlyList<JsonObject> signals;
         var pendingStops = new HashSet<string>(StringComparer.Ordinal);
         if(scope.PluginId=="sli.file-audit"){
@@ -770,7 +796,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             jobs += await Enqueue(sql, item, ct);
         }
         string kind=scope.PluginId=="sli.file-audit"?"file_audit_observation":scope.PluginId=="sli.workstations"?"workstation_observation":"core_event";
-        foreach(var id in rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal))await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) values(@key,@native,@scope::jsonb,@kind) on conflict do nothing",ct,("key",D.Hash(scope.Document)),("native",id),("scope",scope.Document),("kind",kind));return jobs;
+        // One statement for the page: a row at a time costs thousands of round trips.
+        var read=rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal).ToArray();
+        if(read.Length>0)await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) select @key,native_id,@scope::jsonb,@kind from unnest(@natives) as native_id on conflict do nothing",ct,("key",D.Hash(scope.Document)),("natives",read),("scope",scope.Document),("kind",kind));
+        // A page of nothing but stops still awaiting the agent's report is not progress.
+        if(cut&&rows.Count>pendingStops.Count)moreWork?.Invoke();return jobs;
     }
 
     private static async Task<IReadOnlyList<DetectionRow>> ExcludeAgentUpdateStops(IDetectionSql sql, PasswordScope scope,
