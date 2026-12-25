@@ -101,19 +101,17 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         {
             bool verified = await AgentPolicyAssignments.FilePermissionsAvailableAsync(db,tx,ct)
                 && await AgentPolicyAssignments.FilePermissionsAllowedAsync(db,tx,identity.Id,null,true,ct);
-            if (!verified)
-            {
-                fileAssignment["enabled"]=false;
-                var applyScopes = fileAudit["permissions_scopes"] as JsonArray
-                    ?? new JsonArray(fileAudit["permissions_scope"]?.DeepClone());
-                if (applyScopes.Any(scope => scope is JsonValue value && value.TryGetValue<string>(out var id)
-                    && fileAudit["scopes"]?[id] is JsonObject receipt
-                    && receipt["state"]?.ToString() == "partial" && receipt["reason_code"]?.ToString() == "coverage_incomplete")
-                    && await AgentPolicyAssignments.FileActivityAvailableAsync(db,tx,ct))
-                    result["file_audit_retry_paged_apply"]=true;
-            }
+            if (!verified) fileAssignment["enabled"]=false;
             else if (await AgentPolicyAssignments.FileActivityAvailableAsync(db,tx,ct))
                 result["file_audit_activity"]=true;
+            // Collecting from the healthy folders must not stop the retry of a paged one.
+            var applyScopes = fileAudit["permissions_scopes"] as JsonArray
+                ?? new JsonArray(fileAudit["permissions_scope"]?.DeepClone());
+            if (applyScopes.Any(scope => scope is JsonValue value && value.TryGetValue<string>(out var id)
+                && fileAudit["scopes"]?[id] is JsonObject receipt
+                && receipt["state"]?.ToString() == "partial" && receipt["reason_code"]?.ToString() == "coverage_incomplete")
+                && await AgentPolicyAssignments.FileActivityAvailableAsync(db,tx,ct))
+                result["file_audit_retry_paged_apply"]=true;
         }
         await AgentPolicyAssignments.FilterAccountingCheckInAsync(db,tx,result,ct);
         var probe = agent["rights_probe"]!.AsObject();

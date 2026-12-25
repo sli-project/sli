@@ -199,6 +199,14 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         var requestConfig = previous?["config"] as JsonObject;
         var assignment = AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), FileAuditPolicy.ModuleId);
         var active = assignment?["config"] as JsonObject;
+        bool previousRestore = previous?["command"]?["action"]?.ToString() == "restore";
+        // A check-in can switch the module off while SLI still owns the audit of its folders.
+        if (active is null && Flag(state?["may_own_audit"]) && state?["retired_apply"] is null && (action == "restore" || previousRestore)
+            && agent["assigned_modules"]!.AsArray().OfType<JsonObject>()
+                .Where(module => module["module_id"]?.ToString() == FileAuditPolicy.ModuleId).ToArray() is [var off]
+            && off["enabled"]?.ToJsonString() == "false" && off["config"] is JsonObject switchedOff
+            && (switchedOff["source_kind"]?.ToString() ?? "server") == "server")
+            active = switchedOff;
         if (requestConfig?["source_kind"]?.ToString() == "workstation" || active?["source_kind"]?.ToString() == "workstation"
             || state?["retired_apply"] is not null
             || Flag(state?["may_own_audit"]) && active is null && previous?["command"]?["action"]?.ToString() != "restore"
@@ -218,18 +226,22 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         }
         RequireScopes(access, principal, agentId, source, priorRoots.OfType<JsonObject>().Select(root => S(root["collection_scope_id"])));
 
-        var available = await ReadResourceCatalog(db, tx, agentId, source, ct);
         var known = (requestConfig?["roots"] as JsonArray ?? []).OfType<JsonObject>().Concat(priorRoots.OfType<JsonObject>());
-        foreach (var root in known)
+        JsonArray roots;
+        // A deleted or removed share must still be turned off, so only turning on asks the catalog.
+        if (action == "restore") roots = priorRoots.DeepClone().AsArray();
+        else
         {
-            string key = FileAuditCatalog.ScopeId(source, S(root["share_name"]), S(root["path"]));
-            if (available.TryGetValue(key, out var value)) available[S(root["collection_scope_id"])] = value;
+            var available = await ReadResourceCatalog(db, tx, agentId, source, ct);
+            foreach (var root in known)
+            {
+                string key = FileAuditCatalog.ScopeId(source, S(root["share_name"]), S(root["path"]));
+                if (available.TryGetValue(key, out var value)) available[S(root["collection_scope_id"])] = value;
+            }
+            if (selected.Any(value => !available.ContainsKey(S(value))))
+                throw new AgentControlException("file_audit_resource_conflict", 409);
+            roots = MergeResourceRoots(priorRoots, selected, available, known);
         }
-        if (selected.Any(value => !available.ContainsKey(S(value))))
-            throw new AgentControlException("file_audit_resource_conflict", 409);
-
-        var roots = action == "apply" ? MergeResourceRoots(priorRoots, selected, available, known)
-            : priorRoots.DeepClone().AsArray();
         var remaining = action == "restore" ? new JsonArray(roots.Where(root => !selected.Any(id =>
             JsonNode.DeepEquals(id, root!["collection_scope_id"]))).Select(root => root!.DeepClone()).ToArray()) : null;
         if (remaining is not null && roots.Count - remaining.Count != selected.Count)
