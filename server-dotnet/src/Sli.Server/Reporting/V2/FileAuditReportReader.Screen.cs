@@ -60,6 +60,11 @@ public sealed partial class FileAuditReportReader
             )
             select a.id::text as agent_id,c.source_id as source_instance_id,a.registration_host_name as source_name,
                 a.policy_revision as audit_policy_revision,a.file_audit as audit, m.config as assigned,c.cached_shares,
+                case when m.config is null and a.file_audit->>'may_own_audit'='true' and a.file_audit->'retired_apply' is null then (
+                    select item->'config' from jsonb_array_elements(a.assigned_modules) item
+                    where item->>'module_id'='sli.file-audit' and item->'enabled'='false'::jsonb
+                        and coalesce(item#>>'{config,source_kind}','server')='server'
+                    limit 1) end as held,
                 jsonb_build_object('manage_windows_audit',a.collection_policy->'manage_windows_audit') ||
                     case when a.collection_policy ? 'dc_audit_groups' then jsonb_build_object(
                         'dc_audit_groups','[]'::jsonb,'dc_audit_consent_agent_id',a.collection_policy->'dc_audit_consent_agent_id')
@@ -91,8 +96,9 @@ public sealed partial class FileAuditReportReader
         var request = audit?["request"];
         bool restoreOnly = Text(request?["command"], "action") == "restore" && Text(audit, "state") != "verified";
         if (audit?["retired_apply"] is not null || Text(request?["config"], "source_kind") == "workstation"
-            || audit?["may_own_audit"]?.GetValue<bool>() == true && server["assigned"] is null && !restoreOnly) return null;
-        var prior = restoreOnly ? request?["config"] : server["assigned"];
+            || audit?["may_own_audit"]?.GetValue<bool>() == true && server["assigned"] is null && server["held"] is null
+                && !restoreOnly) return null;
+        var prior = restoreOnly ? request?["config"] : server["assigned"] ?? server["held"];
         foreach (var root in Array(prior?["roots"]))
         {
             string scope = Text(root, "collection_scope_id") ?? "";
@@ -123,7 +129,6 @@ public sealed partial class FileAuditReportReader
         foreach (var server in agents.OfType<JsonObject>())
         {
             string agent = Text(server, "agent_id")!, source = Text(server, "source_instance_id")!;
-            if (server["cached_shares"] is null) continue;
             if (CatalogControlFor(context, server, agent, source) is { } control)
                 controls[agent] = control;
             foreach (var share in Array(server["cached_shares"]).OfType<JsonObject>())
@@ -142,38 +147,7 @@ public sealed partial class FileAuditReportReader
                 };
                 root["workstation"] = server.Flag("workstation") || Text(root, "source_kind") == "workstation";
                 root["source_name"] = SourceName(previous) ?? Text(server, "source_name");
-                var scope = Text(root, "collection_scope_id")!;
-                var audit = server["audit"];
-                var command = audit?["request"]?["command"];
-                bool selected = Array(command?["collection_scope_ids"]).Any(value => value?.ToString() == scope);
-                bool assigned = Array(server["assigned"]?["roots"]).Any(value => Text(value, "collection_scope_id") == scope);
-                var receipt = audit?["scopes"]?[scope];
-                string? status = Text(receipt, "state");
-                string? reason = Text(receipt, "reason_code");
-                bool changing = selected && Text(command, "action") is "apply" or "restore";
-                bool restoring = changing && Text(command, "action") == "restore";
-                bool verified = Text(audit, "state") == "verified";
-                var retained = audit?["permissions_retained"]?[scope];
-                string auditState = "disabled";
-                if (changing && !verified)
-                {
-                    bool error = status is "failed" or "blocked" || status == "partial" &&
-                        (reason != "coverage_incomplete" || receipt?["inventory_pending"]?.GetValue<bool>() != true);
-                    auditState = error ? "error" : restoring ? "restoring" : "applying";
-                }
-                else if (assigned && (changing && !restoring && verified || retained is not null))
-                    auditState = "enabled";
-                root["audit_state"] = auditState;
-                root["audit_checked_at"] = (receipt?["observed_at_utc"] ?? retained?["observed_at_utc"])?.DeepClone();
-                root["audit_reason"] = reason ?? (!assigned && auditState == "disabled" ? "policy_not_assigned" : null);
-                root["audit_can_restore"] = assigned || restoring;
-                if (restoring) root["audit_restore_selected"] = true;
-                root["audit_policy_revision"] = server["audit_policy_revision"]?.DeepClone();
-                root["catalog_checkable"] = server["assigned"] is null && audit?["retired_apply"] is null
-                    && audit?["may_own_audit"]?.GetValue<bool>() != true
-                    && Text(audit, "state") != "pending"
-                    && (command is null || Text(command, "action") == "check")
-                    && Text(audit?["request"]?["config"], "source_kind") != "workstation";
+                ApplyAuditState(root, server);
                 root["catalog_configured"] = previous is not null;
                 roots.Add(root);
                 if (roots.Count == 1001) return roots;
@@ -184,10 +158,73 @@ public sealed partial class FileAuditReportReader
             if (matched.Contains(root)) continue;
             var copy = root.Copy();
             copy["workstation"] = workstations.Contains(Text(root, "agent_id")) || Text(root, "source_kind") == "workstation";
+            // A deleted or removed share keeps its state and its turn-off.
+            var server = agents.OfType<JsonObject>().FirstOrDefault(row => Text(row, "agent_id") == Text(root, "agent_id")
+                && Text(row, "source_instance_id") == Text(root, "source_instance_id"));
+            if (server is not null && !copy.Flag("workstation") && IsCurrentFolder(server, Text(root, "collection_scope_id")))
+            {
+                ApplyAuditState(copy, server);
+                copy["catalog_configured"] = true;
+            }
             roots.Add(copy);
             if (roots.Count == 1001) break;
         }
         return roots;
+    }
+
+    private static bool IsCurrentFolder(JsonObject server, string? scope) =>
+        Array((server["assigned"] ?? server["held"])?["roots"]).Any(value => Text(value, "collection_scope_id") == scope)
+        || Text(server["audit"]?["request"]?["command"], "action") == "restore" && Text(server["audit"], "state") != "verified"
+            && Array(server["audit"]?["request"]?["command"]?["collection_scope_ids"]).Any(value => value?.ToString() == scope);
+
+    private static void ApplyAuditState(JsonObject root, JsonObject server)
+    {
+        var scope = Text(root, "collection_scope_id")!;
+        var audit = server["audit"];
+        var command = audit?["request"]?["command"];
+        bool selected = Array(command?["collection_scope_ids"]).Any(value => value?.ToString() == scope);
+        bool held = Array(server["held"]?["roots"]).Any(value => Text(value, "collection_scope_id") == scope);
+        bool assigned = held || Array(server["assigned"]?["roots"]).Any(value => Text(value, "collection_scope_id") == scope);
+        var receipt = audit?["scopes"]?[scope];
+        string? status = Text(receipt, "state");
+        string? reason = Text(receipt, "reason_code");
+        bool changing = selected && Text(command, "action") is "apply" or "restore";
+        bool restoring = changing && Text(command, "action") == "restore";
+        bool verified = Text(audit, "state") == "verified";
+        // Once every folder of an apply has answered, a neighbour's failure no longer hides this one.
+        bool confirmed = changing && !restoring && (verified || Text(audit, "state") != "pending" && status == "verified");
+        var retained = audit?["permissions_retained"]?[scope];
+        string auditState = "disabled";
+        if (changing && !verified && !confirmed)
+        {
+            bool error = status is "failed" or "blocked" || status == "partial" &&
+                (reason != "coverage_incomplete" || receipt?["inventory_pending"]?.GetValue<bool>() != true);
+            auditState = error ? "error" : restoring ? "restoring" : "applying";
+        }
+        else if (assigned && (confirmed || retained is not null))
+        {
+            // A folder kept through another folder's turn-off may not be verified.
+            bool unverified = !confirmed && Text(retained, "state") != "verified";
+            auditState = unverified ? "error" : "enabled";
+            if (unverified) reason ??= Text(retained, "reason_code");
+        }
+        // Nothing is collected while the module is off.
+        if (held)
+        {
+            auditState = "error";
+            reason = status == "verified" ? null : reason ?? Text(retained, "reason_code");
+        }
+        root["audit_state"] = auditState;
+        root["audit_checked_at"] = (receipt?["observed_at_utc"] ?? retained?["observed_at_utc"])?.DeepClone();
+        root["audit_reason"] = reason ?? (!assigned && auditState == "disabled" ? "policy_not_assigned" : null);
+        root["audit_can_restore"] = assigned || restoring;
+        if (restoring) root["audit_restore_selected"] = true;
+        root["audit_policy_revision"] = server["audit_policy_revision"]?.DeepClone();
+        root["catalog_checkable"] = server["assigned"] is null && audit?["retired_apply"] is null
+            && audit?["may_own_audit"]?.GetValue<bool>() != true
+            && Text(audit, "state") != "pending"
+            && (command is null || Text(command, "action") == "check")
+            && Text(audit?["request"]?["config"], "source_kind") != "workstation";
     }
 
     private static string? SourceName(JsonNode? root) =>

@@ -527,7 +527,7 @@ for (const screen of screens) {
       const scroll = page.locator('.sli-ds-table__scroll').filter({ has: list });
       // The 1440px start screen fits all columns and gives spare width to the primary fact.
       const headers = list.getByRole('columnheader');
-      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(386);
+      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(374);
       expect(await list.evaluate(table => table.clientWidth)).toBe(1182);
       expect(await scroll.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
       expect(await scroll.evaluate(box => box.scrollWidth - box.querySelector('table')!.clientWidth)).toBeLessThanOrEqual(1);
@@ -980,7 +980,7 @@ for (const locale of ['ru', 'en']) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 1080 });
       const { unexpected } = await installStandardFixtures(page, 0, 1, { locale, theme: 'dark' });
       const russian = locale === 'ru';
-      const title = 'DNS';
+      const title = russian ? 'Регистрация контроллера в DNS' : 'Controller registration in DNS';
       const host = 'dc01.example.test';
       const value = russian ? 'Нет записи в DNS' : 'Not in DNS';
       const condition = russian ? 'Контроллер зарегистрирован в DNS' : 'Controller is registered in DNS';
@@ -1383,7 +1383,7 @@ for (const locale of ['en', 'ru']) {
     const save = page.getByRole('button', { name: ru ? 'Сохранить' : 'Save', exact: true });
     const end = page.getByRole('textbox', { name: ru ? 'Конец' : 'End time' });
     await expect(end).toBeEnabled();
-    await expect(page.getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
+    await expect(page.locator('#main').getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
     await expect(save).toHaveCount(0);
     const measure = () => page.locator('.sli-ds-form__rows').evaluate(form => {
       const box = (element: Element) => element.getBoundingClientRect();

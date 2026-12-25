@@ -7,25 +7,25 @@ domain controller can reach the server directly over HTTPS.
 
 ## Register the agent
 
-1. Sign in as the platform owner or with the `access.manage` permission.
-   Choose **Add agent** on **Home** when no agent is registered, or open
-   **Agents → Add agent**.
-2. Enter the HTTPS origin reachable directly from Windows, for example
-   `https://sli.example.test:8443`, without `/app`. The name or IP must be in
-   the server certificate. The command connects without a proxy or redirects.
-   Select 1–100 computers (default 1). Leave audit
-   management on to let SLI configure Windows auditing on the domain controller.
-   If the address is rejected, use a name or IP listed in the error. If the
-   form cannot load settings or the package, check the server's MSI and
-   certificate and reopen the form.
-3. Select **Create command** and run the copied line in 64-bit PowerShell as
-   administrator on the domain controller. The UI saves the address. The line
-   contains a secret registration key valid for one hour, with one registration
-   per computer up to the selected count. Share it only with the administrator
-   installing the agent. Create a new command if it expires or reaches its limit.
-   The script verifies TLS and the expected MSI hash before installing. The
-   beta MSI is unsigned. For a signed MSI it also checks Authenticode.
-   [Package verification](trust.md)
+1. Sign in as the platform owner or with the `access.manage` permission. Open
+   **Agents → Add agent**. While there are no agents, **Home** shows the button too.
+2. Check the address next to **Agents connect to**. Windows must reach it
+   directly, without a proxy. The name or IP must be in the server certificate.
+   To change the address, select **Edit** and enter it without `/app`, for example
+   `https://sli.example.test:8443`.
+3. Select **Download Windows agent**. The file already contains the address, the
+   server certificate and a registration key. Give it only to people who install
+   agents.
+4. Run the installer on the computer as administrator. The beta MSI has no
+   publisher signature. Before running it, compare the file's SHA-256 with the
+   value in the window. [Verify an MSI download](#verify-an-msi-download)
+5. Wait until the window reports that the computer has connected.
+
+One file works for many computers. Set the number of computers and the key expiry
+in **Agents → Registration → Limits**. Revoke the key on the **Keys** tab.
+
+A new agent configures Windows auditing for the assigned checks. You can switch
+this off in the agent card. [Windows auditing](windows-audit.md)
 
 ## Confirm the first data
 
@@ -326,24 +326,22 @@ management off.
 
 ## Verify an MSI download
 
-Verify a standalone download in PowerShell on a computer that trusts the server
-CA. Substitute your server's HTTPS origin in the URL.
+Check the file downloaded from **Agents → Add agent** in PowerShell. Open the
+download directory and substitute the file name.
 
 ```powershell
-curl.exe -fsS -D - -o SliAgent.msi https://sli.example.test:8443/api/v1/agent/installer/SliAgent.msi
-Get-FileHash .\SliAgent.msi -Algorithm SHA256
-Get-AuthenticodeSignature .\SliAgent.msi | Select-Object Status, SignerCertificate
+Get-FileHash .\<file-name>.msi -Algorithm SHA256
+Get-AuthenticodeSignature .\<file-name>.msi | Select-Object Status, SignerCertificate
 ```
 
-Compare `X-SLI-Package-SHA256` with the file hash and the expected hash in the
-command from your trusted SLI server. For the beta workflow, `NotSigned` is
-expected. If an expected signature is invalid, investigate before installing.
-Use the generated command for first registration.
+The file's SHA-256 must match the value in the **Add agent** window; **Copy**
+copies it in full. For the current beta MSI, `NotSigned` is expected. If the
+hash differs, do not run the file and download it again.
 
 ## Replace a standard installation
 
-For a planned replacement of a standard MSI installation, issue a new command
-for that computer and verify its contact and first data again. If the existing
+For a planned replacement of a standard MSI installation, download the agent again,
+run it on that computer and verify its contact and first data again. If the existing
 registration requires owner approval, obtain it before replacement. If the
 script reports a custom state directory, `agent.json` or a remaining old
 service, keep its configuration and state and resolve the reported conflict

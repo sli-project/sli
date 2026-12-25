@@ -32,9 +32,12 @@ public static class WindowsFirewallReader
             Try(replacement), mask is >= 0 and <= 7 ? mask : null);
     }
 
-    internal static bool ActiveReplacement(int productState, bool isDefault) => productState switch
+    internal static bool ActiveReplacement(int productState, string? productGuid) => productState switch
     {
-        0 => !isDefault,
+        // Windows 10 lists the built-in firewall with the text "NULL" instead of a GUID.
+        0 when string.IsNullOrWhiteSpace(productGuid) ||
+            string.Equals(productGuid, "NULL", StringComparison.OrdinalIgnoreCase) => false,
+        0 when Guid.TryParse(productGuid, out _) => true,
         1 or 2 or 3 => false, // Off, snoozed, expired
         _ => throw new InvalidOperationException(),
     };
@@ -77,7 +80,7 @@ public static class WindowsFirewallReader
             {
                 var product = (IWscProduct)Hold(products.Item(i));
                 int state = product.ProductState;
-                if (ActiveReplacement(state, state == 0 && product.ProductIsDefault)) return true;
+                if (ActiveReplacement(state, state == 0 ? product.ProductGuid : null)) return true;
             }
             return false;
         }

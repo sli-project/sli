@@ -1419,6 +1419,20 @@
             "ProcessName"
           ],
           "max_length": 512
+        },
+        {
+          "name": "OldSd",
+          "sources": [
+            "OldSd"
+          ],
+          "max_length": 8192
+        },
+        {
+          "name": "NewSd",
+          "sources": [
+            "NewSd"
+          ],
+          "max_length": 8192
         }
       ]
     },

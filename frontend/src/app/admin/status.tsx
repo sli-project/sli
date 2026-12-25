@@ -387,7 +387,7 @@ export function SystemStatusPage() {
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "telegram" && channel.enabled) });
   const collection = setup.data?.agent_collection;
   const unnamed = canViewAgents ? collection?.items.filter((agent) => !agent.name.trim()
-    && (agent.data_gaps?.length || agent.file_audit_sequence_gap || agent.file_audit_blocked || agent.file_audit_recovery || agent.dc_dropped_packets)) ?? [] : [];
+    && (agent.data_gaps?.length || agent.file_audit_sequence_gap || agent.file_audit_blocked || agent.file_rules_blocked_since || agent.file_audit_recovery || agent.dc_dropped_packets)) ?? [] : [];
   const identities = useQueries({ queries: unnamed.map(({ id }) => ({
     queryKey: ["system-status-gap-agent", id], queryFn: () => api.agents(id), retry: false, staleTime: 60_000,
   })) });
@@ -449,6 +449,9 @@ export function SystemStatusPage() {
       ...(gap ? [{ id: `${agent.id}:file-audit-gap`, name, nameDetails: <> · <span>{t("systemStatus.fileAudit")}</span></>, checked: lastCheck,
         state: t("systemStatus.skippedPackets", { from: gap.from_sequence, to: gap.to_sequence,
           time: formatDateTime(gap.accepted_at, timeZone, { seconds: true }) }), action: canViewAgents ? agentLink(href) : null }] : []),
+      ...(agent.file_rules_blocked_since ? [{ id: `${agent.id}:file-rules`, name,
+        checked: formatDateTime(agent.file_rules_blocked_since, timeZone, { seconds: true }),
+        state: t("systemStatus.fileRulesBlocked"), action: canViewAgents ? agentLink(href) : null }] : []),
       ...(agent.password_domain_required ? [{ id: `${agent.id}:password-domain`, name, checked: lastCheck,
         state: t("systemStatus.passwordDomainRequired", { name }),
         action: canViewAgents ? <a className="sli-ds-button" href={`${href}&configure=password-domain`}>{t("systemStatus.setPasswordDomain")}</a> : null }] : []),

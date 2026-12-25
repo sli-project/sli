@@ -26,7 +26,7 @@ $sha = (Get-Content -LiteralPath ($msi + '.sha256') -Raw).Trim().Split(' ')[0]
 .\tools\lab\lab-orchestrate.ps1 -Target $vds -MsiPath $msi -CaFile $ca -MsiSha256 $sha
 ```
 
-Scripts create `LAB-DC01`, the `demo.example` / `DEMO` forest and DNS, eight
+Scripts create a domain controller, the `demo.example` / `DEMO` forest and DNS, eight
 department OUs under Departments, server/workstation/service OUs, 150 fictional
 Russian users (three disabled), two service accounts with SPNs, 40 computer
 objects, VPN/department groups and nested membership including Backup Operators.

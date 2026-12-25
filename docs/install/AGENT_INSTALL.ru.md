@@ -27,7 +27,7 @@ $sha = (Get-Content -LiteralPath ($msi + '.sha256') -Raw).Trim().Split(' ')[0]
 .\tools\lab\lab-orchestrate.ps1 -Target $vds -MsiPath $msi -CaFile $ca -MsiSha256 $sha
 ```
 
-Скрипты создают `LAB-DC01`, лес `demo.example` / `DEMO` и DNS, восемь отделов
+Скрипты создают контроллер домена, лес `demo.example` / `DEMO` и DNS, восемь отделов
 в OU «Отделы», OU серверов, рабочих станций и сервисных записей, 150 вымышленных
 пользователей (три отключены), две сервисные записи с SPN, 40 объектов компьютеров,
 группы VPN/отделов и вложенные группы, включая Backup Operators. Восемь GPO имеют
