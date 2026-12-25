@@ -15,7 +15,7 @@ import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
   configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn(),
-  dcAuditPlan: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), npsAuditPlan: vi.fn(), agentDcGaps: vi.fn(), agentEventAge: vi.fn() }));
+  dcAuditPlan: vi.fn(), dcAuditApply: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), npsAuditPlan: vi.fn(), agentDcGaps: vi.fn(), agentEventAge: vi.fn() }));
 const AccessRevision = createContext("first");
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
@@ -25,6 +25,7 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   agents: (id?: string, after?: string) => state.list(id, after), agentAction: (kind: string, body: unknown) => state.action(kind, body), createAgentToken: (body: unknown) => state.token(body),
   agentPolicyHistory: (id: string, before: string) => state.policyHistory(id, before),
   previewAgentAuditPlan: (body: unknown) => state.dcAuditPlan(body),
+  applyAgentAuditPlan: (body: unknown) => state.dcAuditApply(body),
   previewFirewallAuditPlan: (body: unknown) => state.firewallAuditPlan(body),
   previewWorkstationAuditPlan: (body: unknown) => state.workstationAuditPlan(body), npsAuditPlan: (body: unknown) => state.npsAuditPlan(body),
   setupStatus: () => state.setupStatus(),
@@ -227,15 +228,21 @@ it("opens an authorized agent directly on Windows audit and supplies its server 
   state.owner = false; state.capabilities = ["access.manage"];
   const dc = { ...agent, machine_role: "domain_controller", assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
   state.list.mockResolvedValue({ items: [dc], audit_plan_options: [{ group: "dns", managed_event_channels: ["DNS Server"] }] });
+  state.dcAuditPlan.mockResolvedValue({ requires_agent_update: false, can_apply: true, awaiting_current_report: false,
+    plan_sha256: "a".repeat(64), collection: { allow_event_ids_before: [], allow_event_ids_after: [4016, 5504], channels: [] },
+    windows: { requested: true } });
+  state.dcAuditApply.mockResolvedValue({ policy_revision: 3 });
   window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
   mount();
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
   expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
   expect(await drawer.findByRole("heading", { name: t("agents.firewallAudit.title") })).toBeTruthy();
   expect(state.firewallAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, action: "inspect", groups: [] });
-  fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.dns") }));
-  fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") }));
-  expect(drawer.getByText(t("agents.auditWhy.manageChannels", { channels: "DNS Server" }))).toBeTruthy();
+  expect(state.dcAuditPlan).not.toHaveBeenCalled();
+  await userEvent.click(drawer.getByRole("switch", { name: t("agents.auditTable.row.dns.title") }));
+  await waitFor(() => expect(state.dcAuditPlan).toHaveBeenCalledWith({
+    agent_id: agent.id, expected_revision: 2, groups: ["dns"], windows: { audit_event_channels: true },
+  }));
 });
 
 it.each(["ru", "en"] as const)("repairs the legacy controller role only by a deliberate action in Windows audit (%s)", async (locale) => {
@@ -248,7 +255,7 @@ it.each(["ru", "en"] as const)("repairs the legacy controller role only by a del
   window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
   mount();
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
-  expect(drawer.getByRole("checkbox", { name: t("agents.auditPlan.smb_server_audit") })).toHaveProperty("disabled", true);
+  expect(drawer.getByRole("switch", { name: t("agents.auditTable.row.shares_smb.title") })).toHaveProperty("disabled", true);
   expect(state.action).not.toHaveBeenCalled();
   expect(state.firewallAuditPlan).not.toHaveBeenCalled();
   state.list.mockResolvedValue({ items: [{ ...dc, machine_role: "domain_controller", dc_role_confirmation: "pending",
@@ -275,14 +282,14 @@ it("previews certificate mapping for a DC without requesting Windows changes", a
   window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
   mount();
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
-  await userEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.kerberos_certificates") }));
-  expect(drawer.queryByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") })).toBeNull();
-  await userEvent.click(drawer.getByRole("button", { name: t("agents.auditPlan.preview") }));
-  expect(state.dcAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, groups: ["kerberos_certificates"], windows: null });
-  expect(await drawer.findByText("39, 40, 41, 104")).toBeTruthy();
-  expect(drawer.getByText(t("agents.auditPlan.collectionOnly"))).toBeTruthy();
+  await userEvent.click(drawer.getByRole("switch", { name: t("agents.auditTable.row.kerberos_certs.title") }));
+  await waitFor(() => expect(state.dcAuditPlan).toHaveBeenCalledWith({
+    agent_id: agent.id, expected_revision: 2, groups: ["kerberos_certificates"], windows: null,
+  }));
+  expect(state.dcAuditApply).not.toHaveBeenCalled();
+  expect(await drawer.findByText(t("agents.auditTable.enableFailed"))).toBeTruthy();
   expect(drawer.getByText(t("agents.auditPlan.upgrade"))).toBeTruthy();
-  expect((drawer.getByRole("button", { name: t("agents.auditPlan.apply") }) as HTMLButtonElement).disabled).toBe(true);
+  expect(drawer.getAllByRole("button", { name: t("agents.auditTable.retry") }).length).toBeGreaterThanOrEqual(1);
 });
 
 it("does not load the agent inventory or audit detail for a role without access.manage", async () => {
@@ -766,23 +773,62 @@ it("reports the blocking group policy even when the current settings match", asy
 
 it("reads back the saved DC audit setting in the card", async () => {
   const control = { state: "active" as const, interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864 };
-  const controller: AgentItem = { ...agent, assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
-    collection_policy: { ...control, manage_windows_audit: false } };
-  state.list.mockResolvedValue({ items: [controller] });
-  state.action.mockImplementationOnce(async () => {
-    state.list.mockResolvedValue({ items: [{ ...controller, policy_revision: 3, collection_policy: { ...control, manage_windows_audit: true } }] });
-    return {};
+  const baseAudit = {
+    policy_revision: 2, reported_at: "2026-12-20T10:00:00Z", checked_at: "2026-12-20T10:00:00Z",
+    management_state: "applied" as const, command_line_enabled: null, dc_audit_support: "v1" as const,
+    dc_settings: [{ name: "Microsoft-Windows-TaskScheduler/Operational", state: "missing" as const, enabled: false }],
+    families: { domain_controller: { state: "missing" as const, non_security_channels: [], required: [{
+      guid: "fixture-other-object", subcategory: "other_object_access", state: "missing" as const,
+      success: true, failure: false, actual_success: false, actual_failure: false,
+    }] } },
+  };
+  const controller: AgentItem = {
+    ...agent, machine_role: "domain_controller", audit_plan_ready: true, applied_policy_revision: 2,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: { ...control, manage_windows_audit: false },
+    windows_audit: baseAudit,
+  };
+  const auditOptions = [{ group: "scheduled_tasks", managed_event_channels: ["Microsoft-Windows-TaskScheduler/Operational"] }];
+  state.list.mockResolvedValue({ items: [controller], audit_plan_options: auditOptions });
+  state.dcAuditPlan.mockResolvedValue({
+    plan_sha256: "b".repeat(64), can_apply: true, requires_agent_update: false, awaiting_current_report: false,
+    collection: { allow_event_ids_before: [], allow_event_ids_after: [106, 4698], channels: [] },
+    windows: { requested: true },
+  });
+  state.dcAuditApply.mockImplementationOnce(async () => {
+    state.list.mockResolvedValue({
+      items: [{
+        ...controller, policy_revision: 3, applied_policy_revision: 3,
+        collection_policy: { ...control, manage_windows_audit: true, dc_audit_groups: ["scheduled_tasks"] },
+        windows_audit: {
+          ...baseAudit, policy_revision: 3,
+          dc_settings: [{ name: "Microsoft-Windows-TaskScheduler/Operational", state: "ok", enabled: true }],
+          families: { domain_controller: { state: "ok", non_security_channels: [], required: [{
+            guid: "fixture-other-object", subcategory: "other_object_access", state: "ok",
+            success: true, failure: false, actual_success: true, actual_failure: false,
+          }] } },
+        },
+      }],
+      audit_plan_options: auditOptions,
+    });
+    return { policy_revision: 3 };
   });
   mount();
   const card = within(await openCard());
   fireEvent.click(card.getByRole("tab", { name: t("agents.windowsAudit") }));
-  const audit = () => card.getByRole("checkbox", { name: t("agents.manageWindowsAudit") });
-  expect(audit()).toHaveProperty("checked", false);
-  fireEvent.click(audit());
-  fireEvent.click(card.getByRole("button", { name: t("agents.saveAudit") }));
-  expect(await card.findByText(/^Сохранено в \d{2}:\d{2}$/)).toBeTruthy();
-  await waitFor(() => expect(card.getByRole("button", { name: t("agents.saveAudit") })).toHaveProperty("disabled", true));
-  expect(audit()).toHaveProperty("checked", true);
+  const auditSection = within(card.getByRole("region", { name: t("agents.windowsAudit") }));
+  expect(auditSection.queryAllByRole("checkbox")).toHaveLength(0);
+  expect(auditSection.queryByText(t("agents.auditWhy.column"))).toBeNull();
+  expect(auditSection.queryByText(t("agents.auditPlan.unknown"))).toBeNull();
+  const toggle = () => auditSection.getByRole("switch", { name: t("agents.auditTable.row.scheduled_tasks.title") });
+  expect(toggle()).toHaveProperty("checked", false);
+  await userEvent.click(toggle());
+  await waitFor(() => expect(state.dcAuditApply).toHaveBeenCalledWith({
+    agent_id: agent.id, expected_revision: 2, groups: ["scheduled_tasks"],
+    windows: { audit_event_channels: true }, plan_sha256: "b".repeat(64),
+  }));
+  await waitFor(() => expect(toggle()).toHaveProperty("checked", true));
+  expect(auditSection.getByText(t("agents.auditTable.enabled"))).toBeTruthy();
 });
 
 it("renders one row per computer using its active registration", async () => {

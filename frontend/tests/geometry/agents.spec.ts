@@ -211,30 +211,52 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     }
     await card.getByRole('tab', { name: 'Аудит Windows' }).click();
     if (fixtureRole === 'dc') {
-      await expect(card.getByRole('checkbox', { name: 'Настраивать аудит автоматически' })).toBeChecked();
-      await expect(card.getByText('Задаёт групповая политика Audit Policy', { exact: true })).toHaveCount(1);
-    }
-    const audit = card.getByRole('table', { name: 'Аудит Windows' });
-    await expect(audit.getByRole('columnheader')).toHaveText(['Подкатегория', 'Сейчас', 'Нужно']);
-    const row = audit.getByRole('row').nth(1);
-    await expect(row.getByRole('img', { name: 'Отличается от требования' })).toBeVisible();
-    await expect(audit.getByRole('button', { name: 'Настроено правильно: 1' })).toBeVisible();
-    await expect(card).not.toContainText(/00000000-|Запрошено:|подтверждено:|agent:|SHA-256/);
-    const width = (await card.boundingBox())!.width;
-    const rowHeight = (await row.boundingBox())!.height;
-    const minColumn = await audit.getByRole('columnheader').evaluateAll((headers) => Math.min(...headers.map(header => header.getBoundingClientRect().width)));
-    const overflows = await row.getByRole('cell').evaluateAll((cells) => cells.some(cell => cell.scrollWidth > cell.clientWidth));
-    console.log('Agent card 1920x1080', fixtureRole, { width, rowHeight, minColumn, columns: 3 });
-    expect(width).toBeGreaterThanOrEqual(960);
-    expect(rowHeight).toBeLessThanOrEqual(40);
-    expect(minColumn).toBeGreaterThanOrEqual(100);
-    expect(overflows).toBe(false);
-    await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
-    if (fixtureRole === 'dc') await page.screenshot({ path: '.beta1_screens/after-card-audit.png' });
-    if (fixtureRole === 'dc') {
+      const auditRegion = card.getByRole('region', { name: 'Аудит Windows' });
+      const audit = auditRegion.getByRole('table', { name: 'Аудит Windows' });
+      await expect(auditRegion.getByRole('table')).toHaveCount(1);
+      await expect(auditRegion.getByRole('checkbox')).toHaveCount(0);
+      await expect(auditRegion.getByText('Зачем', { exact: true })).toHaveCount(0);
+      await expect(auditRegion.getByText('Состояние не подтверждено', { exact: true })).toHaveCount(0);
+      await expect(audit.getByRole('columnheader')).toHaveText(['Группа', 'Что обнаруживает', 'Состояние', 'Включить или выключить']);
+      await expect(auditRegion.getByRole('button', { name: 'Включить все' })).toBeVisible();
+      await expect(auditRegion.getByText(/Включено \d+ из \d+/)).toBeVisible();
+      await expect(auditRegion.getByText(/Проверено /)).toBeVisible();
+      const firstRow = audit.getByRole('row').nth(1);
+      await expect(firstRow).toContainText('Audit Policy');
+      await expect(firstRow.getByRole('switch')).toBeDisabled();
+      await expect(card).not.toContainText(/00000000-|Запрошено:|подтверждено:|agent:|SHA-256/);
       await expect(card.getByText('Клиент SMB · отказ в гостевом входе', { exact: true })).toHaveCount(0);
-      await row.getByRole('button').click();
-      await expect(audit.getByRole('list')).toBeVisible();
+      const rowHeight = (await firstRow.boundingBox())!.height;
+      expect(rowHeight).toBeLessThanOrEqual(40);
+      await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
+      await page.screenshot({ path: '.beta1_screens/after-card-audit.png' });
+      await firstRow.click();
+      await expect(audit.getByRole('group', { name: 'Входы и проверка паролей' })).toBeVisible();
+      await page.screenshot({ path: '.beta1_screens/after-card-audit-expanded.png' });
+      for (const viewportWidth of [1000, 1366, 1600]) {
+        await page.setViewportSize({ width: viewportWidth, height: 900 });
+        await expect(audit).toBeVisible();
+        const hasHorizontalScroll = await auditRegion.evaluate(el => el.scrollWidth > el.clientWidth + 1);
+        expect(hasHorizontalScroll, `DC audit horizontal overflow at ${viewportWidth}px`).toBe(false);
+      }
+      await page.setViewportSize({ width: 1920, height: 1080 });
+    } else {
+      const audit = card.getByRole('table', { name: 'Аудит Windows' });
+      await expect(audit.getByRole('columnheader')).toHaveText(['Подкатегория', 'Сейчас', 'Нужно']);
+      const row = audit.getByRole('row').nth(1);
+      await expect(row.getByRole('img', { name: 'Отличается от требования' })).toBeVisible();
+      await expect(audit.getByRole('button', { name: 'Настроено правильно: 1' })).toBeVisible();
+      await expect(card).not.toContainText(/00000000-|Запрошено:|подтверждено:|agent:|SHA-256/);
+      const width = (await card.boundingBox())!.width;
+      const rowHeight = (await row.boundingBox())!.height;
+      const minColumn = await audit.getByRole('columnheader').evaluateAll((headers) => Math.min(...headers.map(header => header.getBoundingClientRect().width)));
+      const overflows = await row.getByRole('cell').evaluateAll((cells) => cells.some(cell => cell.scrollWidth > cell.clientWidth));
+      console.log('Agent card 1920x1080', fixtureRole, { width, rowHeight, minColumn, columns: 3 });
+      expect(width).toBeGreaterThanOrEqual(960);
+      expect(rowHeight).toBeLessThanOrEqual(40);
+      expect(minColumn).toBeGreaterThanOrEqual(100);
+      expect(overflows).toBe(false);
+      await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
     }
     if (fixtureRole === 'workstation') {
       await card.getByText('AppLocker и App Control', { exact: true }).click();

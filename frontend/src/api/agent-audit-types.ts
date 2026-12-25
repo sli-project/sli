@@ -3,13 +3,15 @@ export type DcAuditSetting = { name: string; state: DcAuditSettingState; enabled
 export type AgentAuditPlanOption = { group: string; managed_event_channels: string[] };
 export type DcAuditTaskObservation = { group: string; state: DcAuditSettingState;
   checks: Array<{ name: string; state: DcAuditSettingState; confirmed?: boolean | null; policy_name?: string | null; enabled_at?: string | null;
-    detections?: number[] | null; domain_changes?: boolean; audit_level?: number | null }> };
+    detections?: number[] | null; domain_changes?: boolean; audit_level?: number | null;
+    failure?: { step?: string; hresult?: number } | string | null }> };
 
 export type AgentAuditPlanInput = {
   agent_id: string;
   expected_revision: number;
   groups: string[];
   windows: null | Record<string, boolean | number>;
+  remove_groups?: string[];
 };
 
 export type AgentAuditPlan = {
@@ -18,6 +20,9 @@ export type AgentAuditPlan = {
   requires_agent_update: boolean;
   channel_unavailable?: boolean;
   awaiting_current_report: boolean;
+  supports_group_removal?: boolean;
+  remove_groups?: string[];
+  resulting_groups?: string[];
   tasks?: DcAuditTaskObservation[];
   collection: {
     allow_event_ids_before: number[] | null;
