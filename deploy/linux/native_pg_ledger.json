@@ -976,6 +976,8 @@
     "config/postgres_migrations/755_file_audit_restore_keeps_others.sql": "0b2e91921b6954128fcdf9fc03f4a9273f9cac82a6ead30c448bf29505923af4",
     "config/postgres_migrations/756_detection_shared_policy_lock.rollback.sql": "30cfd7144c918e048badd549a128b84239f534471651ed305aeae8ee5ef8270c",
     "config/postgres_migrations/756_detection_shared_policy_lock.sql": "fb7a6a69e0e0e9140cf1d692b6b22ae37b90e8ebf4c28a99af67af2e3c180cc6",
+    "config/postgres_migrations/757_file_audit_partial_folder.rollback.sql": "b03524409102d0f39b3d9656ce842f23de1cacd804d6bdcaa8f26d16ae71780a",
+    "config/postgres_migrations/757_file_audit_partial_folder.sql": "d427fc381a6a53ef5bd15e1ab3084c49e5d625c5793a94db53a823b02a4a19ea",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

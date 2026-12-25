@@ -483,7 +483,7 @@ public sealed partial class FileAuditReportTests
         await audit.Change("apply", "B");
         await audit.Report("A", "blocked", "policy_blocked");
         Assert.False((await audit.Answer()).Events);
-        await audit.Report("B", "partial", "coverage_incomplete");
+        await audit.Report("B", "partial", "coverage_incomplete", rootMissing: true);
         Assert.False((await audit.Answer()).Events);
         Assert.False((await audit.Deliver("A")).Accepted);
     }
@@ -638,7 +638,7 @@ public sealed partial class FileAuditReportTests
     }
 
     // Commands, agent reports, check-ins and packets in the order production runs them.
-    private sealed class FolderAudit : IAsyncDisposable
+    private sealed partial class FolderAudit : IAsyncDisposable
     {
         private static readonly Guid Agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
         private static readonly Guid Host = Guid.Parse("22222222-2222-4222-8222-222222222222");
@@ -773,7 +773,8 @@ public sealed partial class FileAuditReportTests
         }
 
         // One agent report per folder, as the agent sends them.
-        public async Task Report(string name, string state = "verified", string reason = "inventory_limit", bool share = true)
+        public async Task Report(string name, string state = "verified", string reason = "inventory_limit", bool share = true,
+            bool rootMissing = false, int page = 0)
         {
             string scope = Scope(name);
             var request = (await Stored())["request"]!;
@@ -790,15 +791,20 @@ public sealed partial class FileAuditReportTests
             {
                 ["contract_id"] = "sli.file-audit.inventory.v1", ["collection_scope_id"] = scope,
                 ["policy_revision"] = command["policy_revision"]!.DeepClone(), ["observed_at_utc"] = observed,
-                ["scan_id"] = AuthAudit.Uuid5(id + scope + observed).ToString(), ["page_number"] = 0, ["has_more"] = false,
+                ["scan_id"] = AuthAudit.Uuid5(id + scope + observed).ToString(), ["page_number"] = page, ["has_more"] = false,
                 ["completeness"] = state == "verified" ? "complete" : "partial", ["unread_objects"] = 0,
                 ["share"] = new JsonObject { ["name"] = root["share_name"]!.DeepClone(), ["path"] = root["path"]!.DeepClone(),
                     ["dacl"] = "", ["complete"] = share },
                 ["local_groups"] = new JsonObject { ["complete"] = true, ["groups"] = new JsonArray() },
                 ["objects"] = new JsonArray(new JsonObject { ["path"] = root["path"]!.DeepClone(), ["object_id"] = "fixture",
                     ["object_type"] = "directory", ["owner_sid"] = "S-1-5-18", ["dacl"] = "", ["sacl"] = "",
-                    ["sacl_protected"] = false, ["sacl_missing"] = false }),
+                    ["sacl_protected"] = false, ["sacl_missing"] = rootMissing }),
             };
+            // The subfolder an administrator closed against inherited audit.
+            if (state == "partial" && reason == "coverage_incomplete")
+                snapshot["objects"]!.AsArray().Add(new JsonObject { ["path"] = root["path"]!.GetValue<string>() + @"\closed",
+                    ["object_id"] = "closed", ["object_type"] = "directory", ["owner_sid"] = "S-1-5-18", ["dacl"] = "",
+                    ["sacl"] = "", ["sacl_protected"] = true, ["sacl_missing"] = true });
             var digest = Packets.Digest(snapshot);
             snapshot["snapshot_sha256"] = digest;
             snapshot["snapshot_id"] = AuthAudit.Uuid5(id + digest).ToString();
