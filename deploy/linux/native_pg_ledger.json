@@ -966,6 +966,18 @@
     "config/postgres_migrations/750_file_actions_fast_page.sql": "831e37645c5f87c535c38674b66627d847cfdf3c01d2baec9f69306c8b57bc90",
     "config/postgres_migrations/751_file_rules_after_module_off.rollback.sql": "7fa929d1413b2356598c2b9276e50823661dbfe02615e7f53566b8acfc5d98ad",
     "config/postgres_migrations/751_file_rules_after_module_off.sql": "795f137203f43e42e0e2b8efd5eb4957a341d4d96487cc4d3b01f9261ad59887",
+    "config/postgres_migrations/752_own_folder_audit.rollback.sql": "a074ea53f5c2f3ccf36ac6afc36ce8ce065fe134a919fe3835febc7bbecf42e1",
+    "config/postgres_migrations/752_own_folder_audit.sql": "df9b1a203f094687a9b61d32861181e71cbe24e64e3a0a6c838d54eab04e5ad8",
+    "config/postgres_migrations/753_folder_audit_agent_server.rollback.sql": "d42f69576a64c284715b52dc1c303f791e1e23fe320ecfc93d410ea2239e2b4b",
+    "config/postgres_migrations/753_folder_audit_agent_server.sql": "6c05c026b08869953c052eefeff2dd4f124b9e035fc9e0e16da855b61ff85adb",
+    "config/postgres_migrations/754_detection_backlog_pages.rollback.sql": "3b5ec1fba3106d5d4380378ddc858240519d1bb416afacd2aafe858f8807e905",
+    "config/postgres_migrations/754_detection_backlog_pages.sql": "0eccd2e5df9f1e585b7b0ed665aba2270767be0ee25be6385a761505840aab43",
+    "config/postgres_migrations/755_file_audit_restore_keeps_others.rollback.sql": "1c1a5d288c6ab8cb460aaa19646956b11ddeb5c837b77c452a6c5aea440ede68",
+    "config/postgres_migrations/755_file_audit_restore_keeps_others.sql": "0b2e91921b6954128fcdf9fc03f4a9273f9cac82a6ead30c448bf29505923af4",
+    "config/postgres_migrations/756_detection_shared_policy_lock.rollback.sql": "30cfd7144c918e048badd549a128b84239f534471651ed305aeae8ee5ef8270c",
+    "config/postgres_migrations/756_detection_shared_policy_lock.sql": "fb7a6a69e0e0e9140cf1d692b6b22ae37b90e8ebf4c28a99af67af2e3c180cc6",
+    "config/postgres_migrations/757_file_audit_partial_folder.rollback.sql": "b03524409102d0f39b3d9656ce842f23de1cacd804d6bdcaa8f26d16ae71780a",
+    "config/postgres_migrations/757_file_audit_partial_folder.sql": "d427fc381a6a53ef5bd15e1ab3084c49e5d625c5793a94db53a823b02a4a19ea",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

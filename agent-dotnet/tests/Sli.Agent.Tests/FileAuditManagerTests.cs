@@ -1,3 +1,6 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
@@ -7,8 +10,911 @@ using Xunit;
 
 namespace Sli.Agent.Tests;
 
-public sealed class FileAuditManagerTests : IDisposable
+public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper output) : IDisposable
 {
+    [Fact]
+    public void RestoreWithUnownedUnreadableDirectory()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["private"], DeniedName = "private" };
+        var manager = new FileAuditManager(_dir, _files, api);
+        var report = manager.Reconcile(Policy(Request("restore")), new FakeAudit(), Helpers.Now).Report!;
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        var snapshot = Assert.Single(report["snapshots"]!.AsArray())!;
+        Assert.False(snapshot["has_more"]!.GetValue<bool>());
+        Assert.Equal(1, snapshot["unread_objects"]!.GetValue<int>());
+        Assert.Equal("partial", snapshot["completeness"]!.ToString());
+        Assert.Equal("verified", report["scopes"]![0]!["state"]!.ToString());
+    }
+
+    [Fact]
+    public void RestoreAfterFileCreatedUnderAuditedRoot()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        var manager = new FileAuditManager(_dir, _files, api);
+        var applied = manager.Reconcile(Policy(Request()), new FakeAudit(), Helpers.Now).Report!;
+        Assert.Equal("verified", applied["scopes"]![0]!["state"]!.ToString());
+        manager.Acknowledge(applied);
+
+        var folder = api.Add(Root+@"\new");
+        var file = api.Add(Root+@"\new\new.txt",true);
+        var restored = manager.Reconcile(Policy(Request("restore", "off")), new FakeAudit(), Helpers.Now.AddMinutes(1)).Report!;
+        Assert.Equal("ok", restored["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal("verified", restored["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:old",folder.Row["sacl"]!.ToString());
+        Assert.Equal("S:old",file.Row["sacl"]!.ToString());
+        Assert.False(restored["ownership_remaining"]!.GetValue<bool>());
+    }
+
+    private const string Root = @"C:\synthetic";
+
+    private JsonObject Step(FakeFileApi api, JsonObject request, Func<TimeSpan>? clock = null)
+    {
+        var manager = new FileAuditManager(_dir,_files,api,clock);
+        var report = manager.Reconcile(Policy(request),new FakeAudit(),Helpers.Now).Report!;
+        manager.Acknowledge(report);
+        return report;
+    }
+
+    [Fact]
+    public void ChildCreatedBetweenRestoreCallsIsCleanedAndProtectedListsStayIntact()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        api.Add(Root+@"\parent");
+        Step(api,Request());
+        var off = Request("restore","off");
+        var first = Step(api,off,()=>TimeSpan.FromSeconds(api.Writes >= 3 ? 60 : 0));
+        Assert.Equal("restore_incomplete",first["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal("S:old",api.Object.Row["sacl"]!.ToString());
+        var late = api.Add(Root+@"\parent\late",true);
+        Assert.Equal("S:old+ID",late.Row["sacl"]!.ToString());
+        var protectedFolder = api.Add(Root+@"\parent\protected");
+        protectedFolder.Row["sacl_protected"]=true;
+        var before = protectedFolder.Row.DeepClone();
+        Assert.Equal("restore_required",Step(api,Request("apply","retry"))["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal("verified",Step(api,off)["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:old",late.Row["sacl"]!.ToString());
+        Assert.True(JsonNode.DeepEquals(before,protectedFolder.Row));
+    }
+
+    [Theory]
+    [InlineData(1,2)]
+    [InlineData(12,25)]
+    public void ParentBeforeChild(int branches,int depth)
+    {
+        var api = new FakeFileApi(_dir) { Persistent = true };
+        for (int b=0;b<branches;b++)
+        {
+            string path = Root;
+            for (int d=0;d<depth;d++) api.Add(path += "\\a"+b);
+            api.Add(path+@"\note.txt",true);
+        }
+        if (depth == 2) api.Add(Root+@"\c");
+        foreach (var action in new[] {"apply","restore"})
+        {
+            JsonObject report;
+            do
+            {
+                report = Step(api,Request(action,action));
+                Assert.NotEqual("blocked",report["scopes"]![0]!["state"]!.ToString());
+            }
+            while (report["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+            Assert.Equal("verified",report["scopes"]![0]!["state"]!.ToString());
+        }
+        Assert.All(api.Nodes.Values,node => Assert.Equal("S:old",node.Row["sacl"]!.ToString()));
+        Assert.Empty(Records());
+    }
+
+    [Theory]
+    [InlineData(10000)]
+    [InlineData(12000)]
+    public void LargeRestoreResumesAfterRestart(int count)
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        Step(api,Request());
+        var path = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
+        // Start from an applied journal so this measures only switching off.
+        for (int i=1;i<count;i++)
+        {
+            var name = Root+"\\f"+i;
+            var node = api.Add(name,true);
+            node.Row["sacl"]="S:old+ours+ID";
+            var record = state["objects"]![Root]!.DeepClone();
+            record["applied"]="S:old+ours+ID";
+            state["objects"]![name]=record;
+        }
+        _files.WriteAtomic(path,CanonicalJson.ToBytes(state));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var calls = 0;
+        JsonObject report;
+        do
+        {
+            var ticks = 0;
+            report = Step(api,Request("restore","off"),()=>TimeSpan.FromMilliseconds(10L*ticks++));
+            if (++calls == 1) Assert.True(report["ownership_remaining"]!.GetValue<bool>());
+            Assert.True(calls < 300);
+        } while (report["scopes"]![0]!["state"]!.ToString() == "partial");
+        output.WriteLine($"{count} objects, {calls} calls including acknowledgements: {watch.Elapsed.TotalSeconds:F3} seconds");
+        Assert.Equal("verified",report["scopes"]![0]!["state"]!.ToString());
+        Assert.Empty(Records());
+        Assert.All(api.Nodes.Values,node=>Assert.Equal("S:old",node.Row["sacl"]!.ToString()));
+    }
+
+    [Fact]
+    public void DeletedReplacedAndTemporarilyDeniedChildrenDoNotBlockSiblings()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        foreach (var name in new[]{"a","b","c","d","e"}) api.Add(Root+"\\"+name);
+        Step(api,Request());
+        api.Nodes.Remove(Root+@"\a");
+        api.Nodes[Root+@"\c"].Row["object_id"]="replacement";
+        api.Nodes[Root+@"\c"].Row["sacl"]="S:foreign";
+        api.Opening = path =>
+        {
+            if (path == Root+@"\b") api.Nodes.Remove(path);
+            if (path == Root+@"\d") { api.Opening=null; throw new UnauthorizedAccessException(); }
+        };
+        var off = Request("restore","off");
+        Assert.Equal("restore_incomplete",Step(api,off)["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal(Root+@"\d",Assert.Single(Records()).Key);
+        Assert.Equal("S:old",api.Nodes[Root+@"\e"].Row["sacl"]!.ToString());
+        Assert.Equal("verified",Step(api,off)["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:foreign",api.Nodes[Root+@"\c"].Row["sacl"]!.ToString());
+        Assert.Empty(Records());
+    }
+
+    [Fact]
+    public void AForeignChildWithOurInheritedCopyIsCleanedWithoutAcceptance()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        api.Add(Root+@"\a");
+        var child = api.Add(Root+@"\a\b");
+        var sibling = api.Add(Root+@"\c");
+        Step(api,Request());
+        child.Row["sacl"]="S:foreign+ID";
+        Assert.Equal("verified",Step(api,Request("restore","off"))["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:foreign",child.Row["sacl"]!.ToString());
+        Assert.Equal("S:old",sibling.Row["sacl"]!.ToString());
+        Assert.Empty(Records());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OldRefusedRestoreFinishes(bool conflict)
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        var child = api.Add(Root+@"\a");
+        api.Add(Root+@"\gone");
+        Step(api,Request());
+        var path = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
+        state["scan_command"]="off";
+        state["completed_at"]=null;
+        state["walks"]!["scope:one"]!["done"]=false;
+        state["walks"]!["scope:one"]!["stack"]=new JsonArray(new JsonArray(Root,0));
+        api.Nodes.Remove(Root+@"\gone");
+        if (conflict)
+        {
+            api.Object.Row["sacl"]="S:old";
+            state["objects"]!.AsObject().Remove(Root);
+            child.Row["sacl"]="S:old+ID";
+            foreach (var pair in state["objects"]!.AsObject()) pair.Value!["phase"]="conflict";
+        }
+        _files.WriteAtomic(path,CanonicalJson.ToBytes(state));
+        Assert.Equal("verified",Step(api,Request("restore","off"))["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:old",child.Row["sacl"]!.ToString());
+        Assert.Empty(Records());
+    }
+
+    [Fact]
+    public void NativeCleanupKeepsExplicitAndUnrelatedInheritedAuditEntries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string ours = "(AU;OICISA;FR;;;WD)";
+        const string inherited = "(AU;OICIIDSA;FR;;;WD)";
+        const string other = "(AU;OICIIDFA;FR;;;SY)";
+        const string keep = "S:AI"+ours+other;
+        const string file = "S:AI(AU;IDSA;FR;;;WD)";
+        Assert.Equal(file,NativeFileAuditApi.RemoveInherited(file,"S:","S:(AU;CISA;FR;;;WD)","S:AI",false));
+        Assert.Equal("S:AI",NativeFileAuditApi.RemoveInherited(file,"S:","S:"+ours,"S:AI",false));
+        Assert.Equal(keep,NativeFileAuditApi.RemoveInherited(keep+inherited,"S:","S:"+ours,"S:AI"+ours,true));
+        Assert.Equal(keep+inherited,NativeFileAuditApi.RemoveInherited(keep+inherited,"S:","S:"+ours,keep+inherited,true));
+        Assert.Equal(keep+inherited,NativeFileAuditApi.RemoveInherited(keep+inherited,"S:"+ours,"S:"+ours,"S:AI",true));
+    }
+
+    [Theory]
+    [InlineData(false,false)]
+    [InlineData(true,false)]
+    [InlineData(false,true)]
+    public void OldStateWithoutRootNeverTakesAFileAsTheModel(bool journaledDirectory,bool savedFromFile)
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true, Sddl=true };
+        api.Object.Row["sacl"]="S:AI";
+        Step(api,Request());
+        var old = new List<string> { Root+@"\1.txt" };
+        api.Add(old[0],true);
+        if (journaledDirectory) { old.Add(Root+@"\a"); api.Add(old[^1]); }
+        var path = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
+        foreach (var name in old)
+        {
+            var record = state["objects"]![Root]!.DeepClone();
+            record["previous"]="S:AI";
+            record["applied"]=api.Nodes[name].Row["sacl"]!.ToString();
+            record["phase"]="conflict";
+            state["objects"]![name]=record;
+        }
+        state["objects"]!.AsObject().Remove(Root);
+        if (savedFromFile)
+            state["restore_sources"]=new JsonObject { [Root]=new JsonObject { ["previous"]="S:AI",
+                ["applied"]=api.Nodes[old[0]].Row["sacl"]!.ToString() } };
+        _files.WriteAtomic(path,CanonicalJson.ToBytes(state));
+        var folder = api.Add(Root+@"\b");
+        var file = api.Add(Root+@"\b\new.txt",true);
+        Assert.Contains("ID",folder.Row["sacl"]!.ToString());
+        api.Object.Row["sacl"]="S:AI";
+
+        var off = Request("restore","off");
+        Assert.Equal("verified",Step(api,off)["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:AI",folder.Row["sacl"]!.ToString());
+        Assert.Equal("S:AI",file.Row["sacl"]!.ToString());
+        Assert.All(api.Nodes.Values,node => Assert.Equal("S:AI",node.Row["sacl"]!.ToString()));
+        Assert.Empty(Records());
+    }
+
+    [Fact]
+    public void ConflictRecordThatAlreadyMatchesIsFinishedWithoutWritingOrAccepting()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        var child = api.Add(Root+@"\a");
+        Step(api,Request());
+        var path = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
+        state["objects"]!.AsObject().Remove(Root);
+        state["objects"]![Root+@"\a"]!["phase"]="conflict";
+        _files.WriteAtomic(path,CanonicalJson.ToBytes(state));
+        api.Object.Row["sacl"]="S:old";
+        child.Row["sacl"]="S:old";
+        api.Writes=0;
+
+        Assert.Equal("verified",Step(api,Request("restore","off"))["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal(0,api.Writes);
+        Assert.Empty(Records());
+    }
+
+    [Theory]
+    [InlineData("S:(AU;SA;FA;;;BA)","S:AI(AU;SA;FA;;;BA)",true)]
+    [InlineData("S:AI(AU;SA;FA;;;BA)","S:ARAI(AU;SA;FA;;;BA)",true)]
+    [InlineData("S:PAI(AU;SA;FA;;;BA)","S:P(AU;SA;FA;;;BA)",true)]
+    [InlineData("S:(AU;SA;FA;;;BA)","S:PAI(AU;SA;FA;;;BA)",false)]
+    [InlineData("S:PAI(AU;SA;FA;;;BA)","S:AI(AU;SA;FA;;;BA)",false)]
+    [InlineData("S:(AU;SA;FA;;;BA)","S:AI(AU;SAFA;FA;;;BA)",false)]
+    [InlineData("S:(AU;SA;FA;;;BA)","S:AI(AU;IDSA;FA;;;BA)",false)]
+    [InlineData("S:(AU;SA;FA;;;BA)(AU;FA;FA;;;SY)","S:AI(AU;FA;FA;;;SY)(AU;SA;FA;;;BA)",false)]
+    public void OnlyAutoInheritedFlagsMayDiffer(string previous,string current,bool restored)
+    {
+        var row = new JsonObject { ["sacl"]=current,["sacl_protected"]=false };
+        Assert.Equal(restored,FileAuditManager.RestoredSacl(row,new JsonObject { ["previous"]=previous }));
+    }
+
+    [Fact]
+    public void SwitchingOffKeepsAHumanEntryWhenWindowsAddsTheAutoInheritedFlag()
+    {
+        const string human = "(AU;SA;FA;;;BA)";
+        var api = new FakeFileApi(_dir) { Persistent=true, Sddl=true };
+        api.Object.Row["sacl"]="S:"+human;
+        Step(api,Request());
+        Assert.NotEqual("S:"+human,api.Object.Row["sacl"]!.ToString());
+
+        Assert.Equal("verified",Step(api,Request("restore","off"))["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:AI"+human,api.Object.Row["sacl"]!.ToString());
+        Assert.Empty(Records());
+    }
+
+    // What a nested folder of the laboratory controller held: SLI's explicit entries and their inherited copies.
+    private const string OurSuccess = "(AU;OICISA;DCLCDTSDWDWO;;;AU)";
+    private const string OurFailure = "(AU;OICIFA;CCDCLCDTSDWDWO;;;AU)";
+    private const string Ours = "S:AI" + OurSuccess + OurFailure;
+    private const string NestedApplied = "S:ARAI" + OurSuccess + OurFailure
+        + "(AU;OICIIDSA;DCLCDTSDWDWO;;;AU)(AU;OICIIDFA;CCDCLCDTSDWDWO;;;AU)";
+    private const string FileCurrent = "S:AI(AU;SA;DCLCDTSDWDWO;;;AU)(AU;FA;CCDCLCDTSDWDWO;;;AU)";
+    private const string FileApplied = "S:ARAI(AU;SA;DCLCDTSDWDWO;;;AU)(AU;FA;CCDCLCDTSDWDWO;;;AU)"
+        + "(AU;IDSA;DCLCDTSDWDWO;;;AU)(AU;IDFA;CCDCLCDTSDWDWO;;;AU)";
+    private const string Person = "(AU;SA;FA;;;BA)";
+
+    private static JsonObject LabConfig()
+    {
+        var config = Config();
+        config["roots"]![0]!["sacl"]!["trustee_sids"] = new JsonArray("S-1-5-11");
+        return config;
+    }
+    private static JsonObject Off(string id = "off") => Request("restore",id,LabConfig());
+
+    private void Edit(Action<JsonNode> change)
+    {
+        var path = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(path))!;
+        change(state);
+        _files.WriteAtomic(path,CanonicalJson.ToBytes(state));
+    }
+
+    // Audit is on for the root, the nested folders and one file; a person then removed audit
+    // from the root and turned inheritance off there.
+    private FakeFileApi LaboratoryState(int folders)
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true, Sddl=true };
+        api.Object.Row["sacl"]="S:AI";
+        for (int i=0;i<folders;i++) api.Add(Root+"\\d"+i.ToString("D3"));
+        api.Add(Root+@"\note.txt",true);
+        JsonObject report;
+        do report = Step(api,Request("apply","on",LabConfig()));
+        while (report["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+        Assert.Equal("verified",report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal(folders+2,Records().Count);
+        Edit(state =>
+        {
+            foreach (var (path,record) in state["objects"]!.AsObject())
+            {
+                if (path == Root) continue;
+                var file = path.EndsWith(".txt",StringComparison.Ordinal);
+                record!["previous"]=file ? "S:AI" : "";
+                record["applied"]=file ? FileApplied : NestedApplied;
+                api.Nodes[path].Row["sacl"]=file ? FileCurrent : Ours;
+            }
+        });
+        api.Object.Row["sacl"]="S:PNO_ACCESS_CONTROL";
+        api.Object.Row["sacl_protected"]=true;
+        api.Writes=0;
+        return api;
+    }
+
+    private JsonObject Finish(FakeFileApi api, JsonObject request)
+    {
+        JsonObject report;
+        var calls = 0;
+        do { report = Step(api,request); Assert.True(++calls < 50); }
+        while (report["snapshots"]!.AsArray().Count > 0 && report["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+        return report;
+    }
+
+    private void AssertOff(JsonObject report)
+    {
+        Assert.Equal("ok",report["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal("verified",report["scopes"]![0]!["state"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Empty(Records());
+    }
+
+    private static void AssertNoEntries(FakeFileApi api) =>
+        Assert.All(api.Nodes.Where(p => p.Key != Root), p => Assert.Equal("S:AI",p.Value.Row["sacl"]!.ToString()));
+
+    [Fact]
+    public void ARootChangedByAPersonDoesNotKeepOurEntriesBelowIt()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(300);
+        var root = api.Object.Row.DeepClone();
+
+        var report = Finish(api,Off());
+
+        AssertOff(report);
+        AssertNoEntries(api);
+        Assert.True(JsonNode.DeepEquals(root,api.Object.Row));
+        Assert.Equal(301,api.Writes);
+    }
+
+    [Fact]
+    public void AnOldJournalInConflictFinishesWithAcceptance()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(20);
+        Edit(state =>
+        {
+            state["scan_command"]="blocked";
+            foreach (var (_,record) in state["objects"]!.AsObject()) record!["phase"]="conflict";
+        });
+        var request = Off("accepted");
+        request["accept_after"]="blocked";
+
+        AssertOff(Finish(api,request));
+        AssertNoEntries(api);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ObjectsAnEarlierVersionDroppedOnAcceptanceAreCleaned(bool rootReplaced)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(20);
+        Edit(state =>
+        {
+            var objects = state["objects"]!.AsObject();
+            var accepted = new JsonObject();
+            foreach (var (path,record) in objects)
+                if (path != Root) accepted[path]=record!["object_id"]!.ToString();
+            var root = objects[Root]!.DeepClone();
+            objects.Clear();
+            // The earlier version either finished and reported "ok", or was about to with a replaced root.
+            if (rootReplaced)
+            {
+                root["previous"]="S:PNO_ACCESS_CONTROL";
+                root["applied"]="S:PNO_ACCESS_CONTROL";
+                objects[Root]=root;
+            }
+            else
+            {
+                state["active"]=null;
+                state["masks"]=new JsonObject();
+            }
+            state["restore_sources"]=new JsonObject { [Root]=new JsonObject
+                { ["previous"]="S:AI",["applied"]=Ours,["accepted"]=accepted } };
+        });
+
+        AssertOff(Finish(api,Off()));
+        AssertNoEntries(api);
+    }
+
+    [Fact]
+    public void AReplacedRootRecordUsesTheConfiguredEntries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(3);
+        api.Object.Row["sacl_protected"]=false;
+        api.Object.Row["sacl"]="S:AI" + OurSuccess + OurFailure + Person;
+        Edit(state =>
+        {
+            state["objects"]![Root]!["previous"]=api.Object.Row["sacl"]!.ToString();
+            state["objects"]![Root]!["applied"]=api.Object.Row["sacl"]!.ToString();
+        });
+
+        AssertOff(Finish(api,Off()));
+        Assert.Equal("S:AI"+Person,api.Object.Row["sacl"]!.ToString());
+    }
+
+    [Fact]
+    public void EntriesAPersonAddedAndEntriesThatExistedBeforeStay()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(3);
+        var had = Root+@"\d001";
+        var added = Root+@"\d002";
+        api.Object.Row["sacl_protected"]=false;
+        api.Object.Row["sacl"]=Ours+Person;
+        // This folder already had an entry equal to one of ours, so only the other one is SLI's.
+        Edit(state =>
+        {
+            state["objects"]![had]!["previous"]="S:AI"+OurSuccess;
+            state["objects"]![had]!["applied"]="S:ARAI"+OurSuccess+OurFailure;
+        });
+        api.Nodes[had].Row["sacl"]=Ours+Person;
+        api.Nodes[added].Row["sacl"]="S:AI"+OurSuccess+Person+OurFailure;
+
+        AssertOff(Finish(api,Off()));
+        Assert.Equal("S:AI"+Person,api.Object.Row["sacl"]!.ToString());
+        Assert.Equal("S:AI"+OurSuccess+Person,api.Nodes[had].Row["sacl"]!.ToString());
+        Assert.Equal("S:AI"+Person,api.Nodes[added].Row["sacl"]!.ToString());
+    }
+
+    [Fact]
+    public void NothingIsWrittenWhenAPersonRemovedOurEntries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(5);
+        foreach (var node in api.Nodes.Values.Skip(1)) node.Row["sacl"]="S:AI"+Person;
+
+        AssertOff(Finish(api,Off()));
+        Assert.Equal(0,api.Writes);
+        Assert.All(api.Nodes.Values.Skip(1),node => Assert.Equal("S:AI"+Person,node.Row["sacl"]!.ToString()));
+    }
+
+    [Fact]
+    public void AnObjectThatRefusesTheWriteDoesNotStopTheOthers()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(10);
+        var refused = Root+@"\d003";
+        api.UnwritablePath=refused;
+        var off = Off();
+
+        var first = Step(api,off);
+        Assert.Equal("restore_conflict",first["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.True(first["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(refused,Assert.Single(Records()).Key);
+        Assert.All(api.Nodes.Where(p => p.Key != Root && p.Key != refused),p => Assert.Equal("S:AI",p.Value.Row["sacl"]!.ToString()));
+
+        api.UnwritablePath=null;
+        AssertOff(Finish(api,off));
+        AssertNoEntries(api);
+    }
+
+    [Fact]
+    public void AProtectedNestedFolderLosesOnlyOurEntries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(3);
+        var folder = api.Nodes[Root+@"\d001"];
+        folder.Row["sacl_protected"]=true;
+        folder.Row["sacl"]="S:PAI"+OurSuccess+OurFailure+Person;
+
+        AssertOff(Finish(api,Off()));
+        Assert.Equal("S:PAI"+Person,folder.Row["sacl"]!.ToString());
+        Assert.True(folder.Row["sacl_protected"]!.GetValue<bool>());
+    }
+
+    // An important folder has one mask for both outcomes, so a person's edit merges our pair.
+    private const string Full = "CCDCLCDTSDWDWO";
+    private static string Entry(string flags) => "(AU;" + flags + ";" + Full + ";;;AU)";
+
+    [Fact]
+    public void OurPairMergedByAPersonsEditIsRemovedEverywhere()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(3);
+        api.Object.Row["sacl_protected"]=false;
+        api.Object.Row["sacl"]="S:AI"+Entry("OICISAFA")+Person;
+        Edit(state =>
+        {
+            foreach (var (path,record) in state["objects"]!.AsObject())
+            {
+                var inherit = path.EndsWith(".txt",StringComparison.Ordinal) ? "" : "OICI";
+                record!["previous"]="S:AI";
+                record["applied"]="S:ARAI" + Entry(inherit+"SA") + Entry(inherit+"FA")
+                    + (path == Root ? "" : Entry(inherit+"IDSA") + Entry(inherit+"IDFA"));
+                if (path != Root) api.Nodes[path].Row["sacl"]="S:AI" + Entry(inherit+"SAFA") + Person + Entry(inherit+"IDSAFA");
+            }
+        });
+
+        AssertOff(Finish(api,Off()));
+        Assert.All(api.Nodes.Values,node => Assert.Equal("S:AI"+Person,node.Row["sacl"]!.ToString()));
+    }
+
+    [Fact]
+    public void AnOutcomeThatExistedBeforeStaysWhenItIsMergedWithOurs()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(3);
+        Edit(state =>
+        {
+            foreach (var (path,record) in state["objects"]!.AsObject())
+            {
+                if (path == Root) continue;
+                var inherit = path.EndsWith(".txt",StringComparison.Ordinal) ? "" : "OICI";
+                record!["previous"]="S:AI" + Entry(inherit+"FA");
+                record["applied"]="S:ARAI" + Entry(inherit+"FA") + Entry(inherit+"SA");
+                api.Nodes[path].Row["sacl"]="S:AI" + Entry(inherit+"SAFA");
+            }
+        });
+
+        AssertOff(Finish(api,Off()));
+        Assert.All(api.Nodes.Where(p => p.Key != Root),p => Assert.Equal(
+            "S:AI" + Entry(p.Key.EndsWith(".txt",StringComparison.Ordinal) ? "FA" : "OICIFA"),p.Value.Row["sacl"]!.ToString()));
+    }
+
+    [Fact]
+    public void AMergedInheritedEntryKeepsTheOutcomeTheParentStillGives()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var pair = "S:" + Entry("OICISA") + Entry("OICIFA");
+        var parentKeepsFailure = "S:AI" + Entry("OICIIDFA");
+        Assert.Equal(parentKeepsFailure,NativeFileAuditApi.RemoveInherited(
+            "S:AI" + Entry("OICIIDSAFA"),"S:",pair,parentKeepsFailure,true));
+        Assert.Equal("S:AI" + Entry("IDFA"),NativeFileAuditApi.RemoveInherited(
+            "S:AI" + Entry("IDSAFA"),"S:" + Entry("OICIFA"),pair,"S:AI",false));
+    }
+
+    [Theory]
+    [InlineData("(AU;OICISAFA;FA;;;AU)", "(AU;OICISAFA;FA;;;AU)", 3)]
+    [InlineData("(AU;OICISA;FA;;;AU)" + OurFailure, "(AU;OICISA;FA;;;AU)", 4)]
+    public void APersonsRightsMergedIntoOurEntryKeepTheStateUnfinished(string changed, string left, int writes)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(3);
+        var folder = api.Nodes[Root+@"\d001"];
+        folder.Row["sacl"]="S:AI"+changed;
+
+        foreach (var (id,accept) in new[] { ("off",false), ("accepted",true), ("again",false) })
+        {
+            var request = Off(id);
+            if (accept) request["accept_after"]="off";
+            var report = Step(api,request);
+            // The administrator's confirmation gives the merged entry up; it stays on the folder.
+            var kept = id == "off";
+            Assert.Equal(kept ? "restore_conflict" : "ok",report["scopes"]![0]!["reason_code"]!.ToString());
+            Assert.Equal(kept,report["ownership_remaining"]!.GetValue<bool>());
+            if (kept) Assert.Equal(Root+@"\d001",Assert.Single(Records()).Key); else Assert.Empty(Records());
+            Assert.Equal("S:AI"+left,folder.Row["sacl"]!.ToString());
+        }
+        Assert.Equal(writes,api.Writes);
+        Assert.All(api.Nodes.Where(p => p.Key != Root && p.Value != folder),
+            p => Assert.Equal("S:AI",p.Value.Row["sacl"]!.ToString()));
+
+        folder.Row["sacl"]="S:AI";
+        AssertOff(Finish(api,Off("later")));
+        Assert.Equal(writes,api.Writes);
+    }
+
+    [Fact]
+    public void AWiderEntryThatExistedBeforeSliDoesNotBlock()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string wider = "(AU;OICISA;FA;;;AU)";
+        var api = LaboratoryState(3);
+        var folder = api.Nodes[Root+@"\d001"];
+        Edit(state =>
+        {
+            state["objects"]![Root+@"\d001"]!["previous"]="S:AI"+wider;
+            state["objects"]![Root+@"\d001"]!["applied"]="S:ARAI"+wider+OurSuccess+OurFailure;
+        });
+        folder.Row["sacl"]="S:AI"+wider+OurFailure;
+
+        AssertOff(Finish(api,Off()));
+        Assert.Equal("S:AI"+wider,folder.Row["sacl"]!.ToString());
+    }
+
+    private const int JournalLimit = 8*1024*1024;
+    // A long original list makes the journal reach its size with few objects.
+    private static readonly string Long = "S:" + new string('x',60000);
+    private long JournalLength => new FileInfo(Path.Combine(_dir,"state.json")).Length;
+    private static Dictionary<string,string> Lists(FakeFileApi api) =>
+        api.Nodes.ToDictionary(p => p.Key,p => p.Value.Row["sacl"]!.ToString());
+
+    private FakeFileApi TreeThatDoesNotFit()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        for (int i=0;i<170;i++) api.Add(Root+"\\f"+i.ToString("D3"),true).Row["sacl"]=Long;
+        return api;
+    }
+
+    // Audit is on for the root and enough files to leave exactly "room" bytes below the limit.
+    private FakeFileApi Brim(int room, Action<JsonNode>? change = null)
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        Step(api,Request());
+        Edit(state =>
+        {
+            var objects = state["objects"]!.AsObject();
+            (string Name,JsonObject Record) Add(string original)
+            {
+                var name = Root+"\\f"+objects.Count.ToString("D3");
+                api.Add(name,true).Row["sacl"]="S:old+ours+ID";
+                var record = (JsonObject)objects[Root]!.DeepClone();
+                record["previous"]=original; record["applied"]="S:old+ours+ID";
+                objects[name]=record;
+                return (name,record);
+            }
+            change?.Invoke(state);
+            while (JournalLimit-room-CanonicalJson.ToBytes(state).Length > 61000) Add(Long);
+            var last = Add("S:").Record;
+            last["previous"]="S:"+new string('x',JournalLimit-room-CanonicalJson.ToBytes(state).Length);
+        });
+        Assert.Equal(JournalLimit-room,JournalLength);
+        return api;
+    }
+
+    private static void Unfinished(JsonNode state)
+    {
+        state["completed_at"]=null;
+        state["walks"]!["scope:one"]!["done"]=false;
+        state["walks"]!["scope:one"]!["stack"]=new JsonArray(new JsonArray(Root,0,""));
+    }
+
+    private static JsonObject TwoFolders(string action, string id, string[] configured, params string[] selected)
+    {
+        var all = new Dictionary<string,(string Share,string Path)> { ["scope:one"]=("synthetic",Root), ["scope:two"]=("other",@"C:\other"), ["scope:three"]=("third",@"C:\third") };
+        var config = Config();
+        var template = config["roots"]![0]!;
+        config["roots"] = new JsonArray(configured.Select(scope =>
+        {
+            var root = template.DeepClone();
+            root["collection_scope_id"]=scope; root["share_name"]=all[scope].Share; root["path"]=all[scope].Path;
+            return (JsonNode?)root;
+        }).ToArray());
+        var request = Request(action,id,config);
+        request["command"]!["collection_scope_ids"] = new JsonArray(selected.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
+        return request;
+    }
+
+    private static void AssertLimit(JsonObject report, string scope = "scope:one")
+    {
+        var receipt = Assert.Single(report["scopes"]!.AsArray())!;
+        Assert.Equal(scope,receipt["collection_scope_id"]!.ToString());
+        Assert.Equal("failed",receipt["state"]!.ToString());
+        Assert.Equal("inventory_limit",receipt["reason_code"]!.ToString());
+        Assert.Empty(receipt["required_masks"]!.AsObject());
+        Assert.Empty(receipt["actual_masks"]!.AsObject());
+        Assert.True(report["ownership_remaining"]!.GetValue<bool>());
+        var snapshot = Assert.Single(report["snapshots"]!.AsArray())!;
+        Assert.False(snapshot["has_more"]!.GetValue<bool>());
+        Assert.Equal("partial",snapshot["completeness"]!.ToString());
+    }
+
+    [Fact]
+    public void ATreeThatDoesNotFitEndsWithAReportAndCanBeTurnedOff()
+    {
+        var api = TreeThatDoesNotFit();
+        var original = Lists(api);
+        var manager = new FileAuditManager(_dir,_files,api);
+        JsonObject report;
+        var calls = 0;
+        do { report=Step(api,Request()); Assert.True(++calls < 50); }
+        while (report["scopes"]![0]!["state"]!.ToString() != "failed");
+        AssertLimit(report);
+        var recorded = Records().Count;
+        Assert.InRange(recorded,100,170);
+        Assert.Equal(recorded,api.Writes);
+        Assert.All(api.Nodes.Where(p => !Records().ContainsKey(p.Key)),p => Assert.Equal(original[p.Key],p.Value.Row["sacl"]!.ToString()));
+
+        var opened = 0; api.Opening = _ => opened++;
+        Assert.Null(manager.Reconcile(Policy(Request()),new FakeAudit(),Helpers.Now).Report);
+        Assert.Equal(0,opened);
+
+        AssertOff(Finish(api,Request("restore","off")));
+        Assert.Equal(original,Lists(api));
+    }
+
+    [Fact]
+    public void AnUnfinishedJournalLeftAtTheLimitIsReportedAndTurnedOff()
+    {
+        // As the earlier agent left it: the command is accepted, the walk goes on, no report.
+        var api = Brim(100,Unfinished);
+        var added = api.Add(Root+@"\0new",true);
+        var original = added.Row["sacl"]!.ToString();
+
+        var report = Step(api,Request());
+
+        AssertLimit(report);
+        Assert.Equal(original,added.Row["sacl"]!.ToString());
+        AssertOff(Finish(api,Request("restore","off")));
+        Assert.All(api.Nodes.Values,node => Assert.DoesNotContain("ours",node.Row["sacl"]!.ToString()));
+    }
+
+    [Fact]
+    public void TurningOffAboveTheLimitSurvivesARestart()
+    {
+        var api = Brim(10);
+        var off = Request("restore","off-"+new string('o',100));
+        // The turn runs out of time before its first object, so the journal only grows.
+        var clockReads = 0;
+        var manager = new FileAuditManager(_dir,_files,api,()=>TimeSpan.FromSeconds(clockReads++ == 0 ? 0 : 600));
+        var first = manager.Reconcile(Policy(off),new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal("restore_incomplete",first["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.True(JournalLength > JournalLimit);
+
+        var restarted = new FileAuditManager(_dir,_files,api);
+        Assert.True(JsonNode.DeepEquals(first,restarted.Reconcile(Policy(off),new FakeAudit(),Helpers.Now).Report));
+        restarted.Acknowledge(first);
+        AssertOff(Finish(api,off));
+        Assert.All(api.Nodes.Values,node => Assert.DoesNotContain("ours",node.Row["sacl"]!.ToString()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACrashAroundTheWriteAtTheLimitKeepsTheObject(bool written)
+    {
+        // Room for the intent of one more object and almost nothing else.
+        var api = Brim(300,Unfinished);
+        var added = api.Add(Root+@"\z",true);
+        Action<string> die = _ => throw new OperationCanceledException();
+        if (written) api.Written=die; else api.Writing=die;
+        var manager = new FileAuditManager(_dir,_files,api);
+        Assert.Throws<OperationCanceledException>(() => manager.Reconcile(Policy(Request()),new FakeAudit(),Helpers.Now));
+        Assert.Equal("pending",Records()[Root+@"\z"]!["phase"]!.ToString());
+        api.Writing=null; api.Written=null;
+
+        var off = Request("restore","off-"+new string('o',100));
+        var report = Finish(api,off);
+        // A write that reached the disk can show as a conflict once; the agent's next turn closes it.
+        if (report["scopes"]![0]!["reason_code"]!.ToString() == "restore_conflict") report = Finish(api,off);
+        AssertOff(report);
+        Assert.DoesNotContain("ours",added.Row["sacl"]!.ToString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASecondFolderGetsItsOwnResultAtTheLimit(bool alreadyOn)
+    {
+        var api = TreeThatDoesNotFit();
+        api.Nodes[@"C:\other"] = new FakeFileApi.FakeObject(api,@"C:\other");
+        var other = api.Add(@"C:\other\note",true);
+        var original = Lists(api);
+        var both = new[] {"scope:one","scope:two"};
+        if (alreadyOn)
+            Assert.Equal("verified",Step(api,TwoFolders("apply","first",["scope:two"],"scope:two"))["scopes"]![0]!["state"]!.ToString());
+
+        var request = TwoFolders("apply","both",both,both);
+        var results = new Dictionary<string,string>();
+        var manager = new FileAuditManager(_dir,_files,api);
+        for (int i=0;manager.Reconcile(Policy(request),new FakeAudit(),Helpers.Now).Report is { } report;i++)
+        {
+            Assert.True(i < 50);
+            var receipt = report["scopes"]![0]!;
+            results[receipt["collection_scope_id"]!.ToString()] = receipt["state"]!+"/"+receipt["reason_code"];
+            manager.Acknowledge(report);
+        }
+        Assert.Equal("failed/inventory_limit",results["scope:one"]);
+        // The small folder fits into what is left and gets its own result.
+        Assert.Equal("verified/ok",results["scope:two"]);
+
+        var off = Finish(api,TwoFolders("restore","off-two",both,"scope:two"));
+        Assert.Equal("verified",off["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal(original[@"C:\other\note"],other.Row["sacl"]!.ToString());
+        Assert.DoesNotContain(Records(),p => p.Key.StartsWith(@"C:\other",StringComparison.Ordinal));
+        Assert.NotEmpty(Records());
+
+        AssertOff(Finish(api,TwoFolders("restore","off-one",["scope:one"],"scope:one")));
+        Assert.Equal(original,Lists(api));
+    }
+
+    [Fact]
+    public void TurningOffALargeTreeAtTheLimitIsDoneInOneReportAndAnotherFolderCanBeTurnedOn()
+    {
+        var api = TreeThatDoesNotFit();
+        var original = Lists(api);
+        while (Step(api,Request())["scopes"]![0]!["state"]!.ToString() != "failed") { }
+        var added = new List<FakeFileApi.FakeObject>();
+        for (int i=0;i<2500;i++) added.Add(api.Add(Root+@"\"+i.ToString("D4")+new string('n',220),true));
+
+        var report = Step(api,Request("restore","off"),() => TimeSpan.Zero); // A slow test machine must not cut the turn.
+
+        AssertOff(report);
+        var snapshot = Assert.Single(report["snapshots"]!.AsArray())!;
+        Assert.False(snapshot["has_more"]!.GetValue<bool>());
+        Assert.Equal(Root,Assert.Single(snapshot["objects"]!.AsArray())!["path"]!.ToString());
+        Assert.All(original,p => Assert.Equal(p.Value,api.Nodes[p.Key].Row["sacl"]!.ToString()));
+
+        api.Nodes[@"C:\other"] = new FakeFileApi.FakeObject(api,@"C:\other");
+        api.Add(@"C:\other\note",true);
+        var next = Step(api,TwoFolders("apply","next",["scope:two"],"scope:two"));
+        Assert.Equal("verified",next["scopes"]![0]!["state"]!.ToString());
+    }
+
+    [Fact]
+    public void AfterTheLimitACommandForThreeFoldersIsAnsweredAndEachIsTurnedOffByItself()
+    {
+        var api = TreeThatDoesNotFit();
+        var notes = new List<string>();
+        foreach (var path in new[] {@"C:\other",@"C:\third"})
+        {
+            api.Nodes[path] = new FakeFileApi.FakeObject(api,path);
+            api.Add(path+@"\note",true);
+            notes.Add(path+@"\note");
+        }
+        var original = Lists(api);
+        while (Step(api,Request())["scopes"]![0]!["state"]!.ToString() != "failed") { }
+        var all = new[] {"scope:one","scope:two","scope:three"};
+        var results = new Dictionary<string,string>();
+        var manager = new FileAuditManager(_dir,_files,api);
+        for (int i=0;manager.Reconcile(Policy(TwoFolders("apply","all",all,all)),new FakeAudit(),Helpers.Now).Report is { } report;i++)
+        {
+            Assert.True(i < 50);
+            var receipt = report["scopes"]![0]!;
+            results[receipt["collection_scope_id"]!.ToString()] = receipt["state"]+"/"+receipt["reason_code"];
+            manager.Acknowledge(report);
+        }
+        Assert.Equal(new[] {"failed/inventory_limit","verified/ok","verified/ok"},all.Select(scope => results[scope]));
+        int Kept(string root) => Records().Count(p => p.Key.StartsWith(root+@"\",StringComparison.Ordinal) || p.Key == root);
+        var (two,three) = (Kept(@"C:\other"),Kept(@"C:\third"));
+        Assert.True(two > 0 && three > 0);
+        var applied = Lists(api);
+
+        void Off(string scope) => Assert.Equal("verified",
+            Finish(api,TwoFolders("restore","off-"+scope.Split(':')[1],all,scope))["scopes"]![0]!["state"]!.ToString());
+        Off("scope:one");
+        Assert.Equal((two,three,two+three),(Kept(@"C:\other"),Kept(@"C:\third"),Records().Count));
+        Assert.All(notes,note => Assert.Equal(applied[note],api.Nodes[note].Row["sacl"]!.ToString()));
+        Off("scope:two");
+        Assert.Equal(three,Records().Count);
+        Off("scope:three");
+        Assert.Empty(Records());
+        Assert.Equal(original,Lists(api));
+    }
+
+    private JsonObject Records() => JsonNode.Parse(File.ReadAllBytes(Path.Combine(_dir,"state.json")))!["objects"]!.AsObject();
+
     private readonly string _dir = Helpers.TempDirectory();
     private readonly PhysicalDurableFiles _files = new();
     public void Dispose() => Directory.Delete(_dir,true);
@@ -17,6 +923,244 @@ public sealed class FileAuditManagerTests : IDisposable
     internal static JsonObject Request(string action = "apply", string id = "one", JsonObject? config = null) => new() { ["config"]=config ?? Config(),["command"]=new JsonObject
     { ["contract_id"]="sli.file-audit.audit-command.v1",["command_id"]=id,["action"]=action,["policy_revision"]="1",["collection_scope_ids"]=new JsonArray("scope:one") } };
     private AgentPolicy Policy(JsonObject? request, bool manage = true) => new(1,new CollectionControl("active",60,32,120,10000000,manage,false),new JsonArray(),null,null,null) { FileAuditRequest = request };
+
+    private static readonly string[] Folders = ["a","b","c"];
+    private static string Folder(string name) => @"C:\" + name;
+    private static JsonObject ThreeFolders(string action, string id, params string[] selected)
+    {
+        var config = Config();
+        var roots = config["roots"]!.AsArray();
+        var model = roots[0]!.AsObject();
+        roots.Clear();
+        foreach (var name in Folders)
+        {
+            var root = model.DeepClone().AsObject();
+            root["collection_scope_id"] = "scope:" + name; root["share_name"] = name; root["path"] = Folder(name);
+            roots.Add(root);
+        }
+        var request = Request(action,id,config);
+        request["command"]!["collection_scope_ids"] = new JsonArray((selected.Length == 0 ? Folders : selected)
+            .Select(name => (JsonNode?)JsonValue.Create("scope:" + name)).ToArray());
+        return request;
+    }
+    private FakeFileApi ThreeFolderApi()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        foreach (var name in Folders) api.Nodes[Folder(name)] = new FakeFileApi.FakeObject(api,Folder(name));
+        return api;
+    }
+    // Delivers reports until every named folder has answered or the cycles run out.
+    private Dictionary<string,string> Cycles(FakeFileApi api, JsonObject request, DateTimeOffset now, int count = 4)
+    {
+        var answers = new Dictionary<string,string>();
+        var manager = new FileAuditManager(_dir,_files,api);
+        for (int i=0;i<count;i++)
+        {
+            var report = manager.Reconcile(Policy(request),new FakeAudit(),now).Report;
+            if (report is null) break;
+            foreach (var scope in report["scopes"]!.AsArray())
+                answers[scope!["collection_scope_id"]!.ToString()[6..]] = scope["state"]!.ToString() + "/" + scope["reason_code"]!.ToString().Split(':')[0];
+            manager.Acknowledge(report);
+        }
+        return answers;
+    }
+    private static bool Written(FakeFileApi api, string name) => api.Nodes[Folder(name)].Row["sacl"]!.ToString() != "S:old";
+    private string[] JournalRoots(FakeFileApi api) => api.Journal()["objects"]!.AsObject()
+        .Select(item => item.Value!["root"]!.ToString()).Distinct().Order().ToArray();
+
+    [Fact]
+    public void AFolderThatCannotBeOpenedDoesNotBlockTheOthersAndHealsByItself()
+    {
+        var api = ThreeFolderApi();
+        var apply = ThreeFolders("apply","apply");
+        api.MissingShares.Add("a");
+        var answers = Cycles(api,apply,Helpers.Now);
+        Assert.Equal("verified/ok",answers["b"]);
+        Assert.Equal("verified/ok",answers["c"]);
+        Assert.Equal("failed/share_read_unavailable",answers["a"]);
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c")); Assert.False(Written(api,"a"));
+        // The daily repeat of the healthy folders goes on beside the missing one.
+        Assert.Equal("verified/ok",Cycles(api,apply,Helpers.Now.AddDays(2))["b"]);
+
+        api.MissingShares.Clear();
+        var directory = api.Nodes[Folder("a")];
+        api.Nodes.Remove(Folder("a"));
+        Assert.Equal("failed/directory_open_unavailable",Cycles(api,apply,Helpers.Now.AddDays(2),1)["a"]);
+        api.Nodes[Folder("a")] = directory;
+        Assert.Equal("verified/ok",Cycles(api,apply,Helpers.Now.AddDays(2),1)["a"]);
+        Assert.True(Written(api,"a"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFolderCanBeTurnedOffWhenItsShareOrDirectoryIsGone(bool directoryGone)
+    {
+        var api = ThreeFolderApi();
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        Assert.True(Written(api,"a"));
+        var directory = api.Nodes[Folder("a")];
+        api.MissingShares.Add("a");
+        if (directoryGone) api.Nodes.Remove(Folder("a"));
+
+        var manager = new FileAuditManager(_dir,_files,api);
+        var report = manager.Reconcile(Policy(ThreeFolders("restore","off","a")),new FakeAudit(),Helpers.Now.AddMinutes(1)).Report!;
+
+        Assert.Equal("verified",Assert.Single(report["scopes"]!.AsArray())!["state"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.False(Assert.Single(report["snapshots"]!.AsArray())!["share"]!["complete"]!.GetValue<bool>());
+        if (!directoryGone) Assert.Equal("S:old",directory.Row["sacl"]!.ToString());
+        Assert.Equal(new[] { Folder("b"), Folder("c") },JournalRoots(api));
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnObjectLeftProtectedByTheTurnOffIsNeverReportedAsTurnedOff(bool staysProtected)
+    {
+        var api = ThreeFolderApi();
+        var row = api.Nodes[Folder("a")].Row;
+        row["sacl"] = "S:AI";
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        int writes = 0;
+        api.Written = path =>
+        {
+            if (path != Folder("a")) return;
+            bool closed = ++writes == 1 || staysProtected;
+            row["sacl"] = closed ? "S:PAINO_ACCESS_CONTROL" : "S:AINO_ACCESS_CONTROL";
+            row["sacl_protected"] = closed;
+        };
+        var answers = Cycles(api,ThreeFolders("restore","off","a"),Helpers.Now.AddMinutes(1),1);
+        Assert.Equal("blocked/restore_conflict",answers["a"]);
+        answers = Cycles(api,ThreeFolders("restore","off","a"),Helpers.Now.AddMinutes(2),3);
+        Assert.True(writes > 1);
+        Assert.Equal(!staysProtected,answers["a"].StartsWith("verified/",StringComparison.Ordinal));
+        Assert.Equal(staysProtected,JournalRoots(api).Contains(Folder("a")));
+    }
+
+    private static JsonObject GiveUp(JsonObject request) { request["accept_after"] = "off"; return request; }
+
+    [Fact]
+    public void AnOfflineVolumeIsNotReportedAsTurnedOffAndIsCleanedWhenItReturns()
+    {
+        var api = ThreeFolderApi();
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        api.MissingVolumes.Add(Folder("a"));
+        var off = ThreeFolders("restore","off","a");
+
+        for (int minute=1;minute<=3;minute++)
+            Assert.Equal("blocked/restore_conflict",Cycles(api,off,Helpers.Now.AddMinutes(minute),1)["a"]);
+        Assert.Equal(new[] { Folder("a"), Folder("b"), Folder("c") },JournalRoots(api));
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c"));
+
+        api.MissingVolumes.Clear();
+        Assert.Equal("verified/ok",Cycles(api,off,Helpers.Now.AddMinutes(4),1)["a"]);
+        Assert.False(Written(api,"a"));
+        Assert.Equal(new[] { Folder("b"), Folder("c") },JournalRoots(api));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFolderThatNeverTurnsOffIsAConflictUntilTheAdministratorGivesItUp(bool volumeAbsent)
+    {
+        var api = ThreeFolderApi();
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        if (volumeAbsent) api.MissingVolumes.Add(Folder("a")); else api.DeniedName = "a";
+
+        for (int minute=1;minute<=3;minute++)
+            Assert.Equal("blocked/restore_conflict",Cycles(api,ThreeFolders("restore","off","a"),Helpers.Now.AddMinutes(minute),1)["a"]);
+        Assert.Contains(Folder("a"),JournalRoots(api));
+
+        var report = new FileAuditManager(_dir,_files,api).Reconcile(
+            Policy(GiveUp(ThreeFolders("restore","accepted","a"))),new FakeAudit(),Helpers.Now.AddMinutes(4)).Report!;
+
+        Assert.Equal("verified",Assert.Single(report["scopes"]!.AsArray())!["state"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(new[] { Folder("b"), Folder("c") },JournalRoots(api));
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATurnOffCutByTimeIsNeverAConflictAndGivesUpOnlyWhatItTried(bool giveUp)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(10);
+        api.DeniedName = "d009";
+        var request = giveUp ? GiveUp(Off("accepted")) : Off();
+        var reasons = new List<string>();
+        for (int i=0;i<60 && reasons.LastOrDefault() is not ("ok" or "restore_conflict");i++)
+        {
+            int reads = 0;
+            var report = Step(api,request,() => TimeSpan.FromSeconds(reads++ == 0 ? 0 : 600));
+            reasons.Add(report["scopes"]![0]!["reason_code"]!.ToString());
+            if (i == 0) Assert.True(Records().ContainsKey(Root+@"\d009"));
+        }
+        Assert.DoesNotContain("restore_conflict",reasons.SkipLast(1));
+        Assert.True(reasons.Count > 2);
+        Assert.Equal(giveUp ? "ok" : "restore_conflict",reasons[^1]);
+    }
+
+    [Fact]
+    public void ALongFirstWalkDoesNotStarveTheOthersBesideAFolderThatCannotBeOpened()
+    {
+        var api = ThreeFolderApi();
+        var apply = ThreeFolders("apply","apply");
+        api.MissingShares.Add("c");
+        Assert.Equal(["a"],Cycles(api,apply,Helpers.Now,1).Keys);
+        var later = Helpers.Now.AddDays(2);
+        Assert.Equal(["b"],Cycles(api,apply,later,1).Keys);
+        Assert.Equal(["c"],Cycles(api,apply,later,1).Keys);
+        Assert.Equal(["a"],Cycles(api,apply,later,1).Keys);
+    }
+
+    // Real NTFS: an empty list must leave the object open to inherited auditing.
+    [WindowsAdminFact]
+    [SupportedOSPlatform("windows")]
+    public void TurningAuditOffTwiceDoesNotCloseObjectsToInheritedAuditing()
+    {
+        var parent = Directory.CreateDirectory(Path.Combine(_dir,"audited")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(parent,"nested")).FullName;
+        var file = Path.Combine(nested,"file.txt"); File.WriteAllText(file,"x");
+        var closed = Directory.CreateDirectory(Path.Combine(parent,"closed")).FullName;
+        var api = new NativeFileAuditApi();
+        JsonObject Read(string path) { using var item = api.Open(path,parent); return item.Describe(); }
+        void Write(string path,string sacl) { using var item = api.Open(path,parent); item.SetSacl(sacl); }
+        var aces = new JsonArray(new JsonObject { ["sid"]="S-1-1-0",["flags"]=0x43,["mask"]=0x10000 });
+        Write(closed,"S:PNO_ACCESS_CONTROL");
+        Write(file,"S:AINO_ACCESS_CONTROL");
+        var before = new[] { parent, nested, file, closed }.ToDictionary(path => path, Read);
+
+        for (int cycle=0;cycle<2;cycle++)
+        foreach (var path in new[] { parent, nested, file, closed })
+        {
+            var previous = Read(path)["sacl"]!.ToString();
+            string planned;
+            using (var item = api.Open(path,parent)) planned = item.Plan(aces);
+            Write(path,planned);
+            var child = Read(file).ToJsonString();
+            Write(path,previous);
+            var after = Read(path);
+            Assert.Equal(before[path]["sacl_protected"]!.GetValue<bool>(),after["sacl_protected"]!.GetValue<bool>());
+            Assert.DoesNotContain("(",after["sacl"]!.ToString());
+            // Writing through the handle never reaches the objects below.
+            if (path != file) Assert.Equal(child,Read(file).ToJsonString());
+        }
+
+        // The agent holds the audit privilege only while it holds an object open.
+        using var privilege = api.Open(Directory.CreateDirectory(Path.Combine(_dir,"privilege")).FullName,_dir);
+        var folder = new DirectoryInfo(parent);
+        var security = folder.GetAccessControl(AccessControlSections.Audit);
+        security.AddAuditRule(new FileSystemAuditRule(new SecurityIdentifier("S-1-1-0"),FileSystemRights.Delete,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,PropagationFlags.None,AuditFlags.Success));
+        folder.SetAccessControl(security);
+        Assert.Contains("(",Read(nested)["sacl"]!.ToString());
+        Assert.Contains("(",Read(file)["sacl"]!.ToString());
+        Assert.DoesNotContain("(",Read(closed)["sacl"]!.ToString());
+    }
 
     [Theory]
     [InlineData(false)]
@@ -594,8 +1738,8 @@ public sealed class FileAuditManagerTests : IDisposable
         _files.WriteAtomic(auditPath, journal);
         foreach (var (guid, mask) in masks) windows.Values[guid] = mask;
         api.Object.Row["sacl"] = "S:foreign";
-        Assert.Equal("restore_conflict", Run("restore", 24, 7)["scopes"]![0]!["reason_code"]!.ToString());
         foreach (var pair in before) windows.Values[pair.Key] = pair.Value;
+        Assert.Equal("policy_blocked", Run("restore", 24, 7)["scopes"]![0]!["reason_code"]!.ToString());
         api.Object.Row["sacl"] = api.EmptyReadback;
         var writes = (api.Writes, windows.Writes);
         var healed = Run("restore", 24, 8);
@@ -660,12 +1804,13 @@ public sealed class FileAuditManagerTests : IDisposable
     public void ABlockedUnassignCanFinishWithoutWritingTheRestoredOrAcceptedFolder(bool accept)
     {
         var api = new FakeFileApi(_dir);
-        var audit = new FakeAudit();
+        var audit = new RolledBackAudit();
         var manager = new FileAuditManager(_dir, _files, api);
         manager.Acknowledge(manager.Reconcile(Policy(Request()), audit, Helpers.Now).Report!);
+        audit.Blocked = true;
         api.Object.Row["sacl"] = "S:foreign";
         var blocked = manager.Reconcile(Policy(Request("restore","blocked")), audit, Helpers.Now).Report!;
-        Assert.Equal("restore_conflict", blocked["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal("policy_blocked", blocked["scopes"]![0]!["reason_code"]!.ToString());
         manager.Acknowledge(blocked);
         var retry = Request("restore","retry");
         if (accept) retry["accept_after"] = "blocked";
@@ -713,7 +1858,8 @@ public sealed class FileAuditManagerTests : IDisposable
 
         Assert.Equal("verified", Run("apply", "first")["scopes"]![0]!["state"]!.ToString());
         row["sacl"] = "S:foreign";
-        Assert.Equal("restore_conflict", Run("restore", "foreign")["scopes"]![0]!["reason_code"]!.ToString());
+        Run("apply", "foreign");
+        Assert.Equal("conflict", Records()[@"C:\synthetic"]!["phase"]!.ToString());
         foreach (var pair in original) windows.Values[pair.Key] = pair.Value;
         row["sacl"] = "S:AI";
         if (changed == "mask") windows.Values[FileAuditPolicy.Parse(Config()).RequiredMasks().Keys.First()] = 1;
@@ -751,7 +1897,7 @@ public sealed class FileAuditManagerTests : IDisposable
     [Theory]
     [InlineData("S:AI(AU;SA;FR;;;SY)")]
     [InlineData("S:AI")]
-    public void ForeignRootSaclAfterApplyBlocksRestoreBeforeWriting(string foreign)
+    public void ForeignRootSaclAfterApplyIsKeptAndTurningOffFinishes(string foreign)
     {
         var api = new FakeFileApi(_dir) { GlobalQuery = (true, 0, 0) };
         api.Object.Row["sacl"] = "";
@@ -760,18 +1906,18 @@ public sealed class FileAuditManagerTests : IDisposable
         manager.Acknowledge(manager.Reconcile(Policy(Request()), audit, Helpers.Now).Report!);
         api.Object.Row["sacl"] = foreign;
         var report = manager.Reconcile(Policy(Request("restore", "two")), audit, Helpers.Now).Report!;
-        Assert.Equal("blocked", report["scopes"]![0]!["state"]!.ToString());
-        Assert.Equal("restore_conflict", report["scopes"]![0]!["reason_code"]!.ToString());
-        Assert.True(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal("verified", report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("ok", report["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
         Assert.Equal(foreign, api.Object.Row["sacl"]!.ToString());
         Assert.Equal(1, api.Writes);
     }
 
     [Theory]
-    [InlineData("S:AI", "verified", "ok")]
-    [InlineData("S:AI(AU;SA;FR;;;SY)", "blocked", "restore_conflict")]
-    [InlineData("S:PAI", "blocked", "restore_conflict")]
-    public void InterruptedRestoreRechecksTheRootWithoutRewritingIt(string readback, string state, string reason)
+    [InlineData("S:AI")]
+    [InlineData("S:AI(AU;SA;FR;;;SY)")]
+    [InlineData("S:PAI")]
+    public void InterruptedRestoreRechecksTheRootWithoutRewritingIt(string readback)
     {
         var api = new FakeFileApi(_dir) { EmptyReadback = "S:AI" };
         api.Object.Row["sacl"] = "";
@@ -787,9 +1933,9 @@ public sealed class FileAuditManagerTests : IDisposable
         api.Object.Row["sacl"] = readback;
         var restarted = new FileAuditManager(_dir, _files, api);
         var report = restarted.Reconcile(restore, audit, Helpers.Now).Report!;
-        Assert.Equal(state, report["scopes"]![0]!["state"]!.ToString());
-        Assert.Equal(reason, report["scopes"]![0]!["reason_code"]!.ToString());
-        Assert.Equal(state == "blocked", report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal("verified", report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("ok", report["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
         Assert.Equal(readback, api.Object.Row["sacl"]!.ToString());
         Assert.Equal(2, api.Writes);
     }
@@ -1235,15 +2381,56 @@ public sealed class FileAuditManagerTests : IDisposable
     private sealed class FakeAudit(string state="applied") : IWindowsAudit
     { public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new() { ["windows_audit"]=new JsonObject { ["management_state"]=state } }; }
 
+    // A subcategory journal stays blocked until it is rebased on the live masks.
+    private sealed class RolledBackAudit : IWindowsAudit
+    {
+        public bool Blocked { get; set; }
+        public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
+        {
+            if (policy.FileAuditRebaseMasks is not null) Blocked=false;
+            return new() { ["windows_audit"]=new JsonObject { ["management_state"]=Blocked ? "blocked" : "applied" } };
+        }
+    }
+
     internal sealed class FakeFileApi : IFileAuditApi
     {
         private readonly string _dir;
-        public FakeFileApi(string dir) { _dir=dir; Object = new FakeObject(this); }
+        public FakeFileApi(string dir) { _dir=dir; Object = new FakeObject(this); Nodes[Root]=Object; }
+        public bool Persistent { get; set; }
+        // Real SDDL with Windows-like inheritance, on top of Persistent.
+        public bool Sddl { get; set; }
+        public Dictionary<string,FakeObject> Nodes { get; } = new();
+        public Action<string>? Opening { get; set; }
+        // Around the native write: a throw here is the agent dying at that point.
+        public Action<string>? Writing { get; set; }
+        public Action<string>? Written { get; set; }
+        public FakeObject Add(string path,bool file=false)
+        {
+            var node = Nodes[path] = new FakeObject(this,path);
+            if (file) node.Row["object_type"]="file";
+            Nodes[Path.GetDirectoryName(path)!].Names.Add(Path.GetFileName(path));
+            node.Row["sacl"]=node.ExpectedSacl(Sddl ? "S:" : "S:old");
+            return node;
+        }
         public FakeObject Object { get; }
         public Dictionary<string, FakeObject> AdditionalRoots { get; } = new(StringComparer.OrdinalIgnoreCase);
+        private DateTime _savedAt;
+        private JsonNode? _saved;
+        public JsonNode Journal()
+        {
+            var path = Path.Combine(_dir,"state.json");
+            var stamp = File.GetLastWriteTimeUtc(path);
+            if (_saved == null || stamp != _savedAt || Nodes.Count < 1000)
+            {
+                _saved = JsonNode.Parse(File.ReadAllBytes(path))!;
+                _savedAt = stamp;
+            }
+            return _saved;
+        }
         public int Writes { get; set; }
         public bool ForeignReadback { get; set; }
         public bool FailAfterWrite { get; set; }
+        public string? UnwritablePath { get; set; }
         public string Owner { get; set; } = "ok";
         public (bool Succeeded, int AceCount, uint Status)? GlobalQuery { get; set; }
         public string? GlobalSaclState { get; private set; }
@@ -1294,14 +2481,26 @@ public sealed class FileAuditManagerTests : IDisposable
         public IFileAuditObject Open(string path,string root)
         {
             FailRead("directory");
+            Opening?.Invoke(path);
+            if (!VolumePresent(path)) throw new FileAuditNativeReadException("file_audit_path_unavailable",3);
+            if (Persistent)
+            {
+                if (DeniedName != null && path.EndsWith(DeniedName,StringComparison.Ordinal)) throw new UnauthorizedAccessException();
+                return Nodes.TryGetValue(path,out var node) ? node : throw new FileAuditNativeReadException("file_audit_path_unavailable",3);
+            }
             if (path == root) return AdditionalRoots.GetValueOrDefault(path, Object);
             if (Tree != null) return new FakeObject(this,path);
             if (RejectChildren || DeniedName != null && path.EndsWith(DeniedName,StringComparison.Ordinal)) throw new AgentException("file_audit_reparse_point");
             var child=new FakeObject(this); child.Row["object_type"]="file"; child.Row["sacl"]=ChildSacl; child.Row["dacl"]=ChildDacl ?? Object.Row["dacl"]!.ToString();
             return child;
         }
+        public HashSet<string> MissingShares { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> MissingVolumes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool VolumePresent(string path) => !MissingVolumes.Any(volume => FileAuditPolicy.InRoot(path,volume));
         public JsonObject Share(string name,string root)
         {
+            if (!VolumePresent(root)) throw new FileAuditNativeReadException("file_audit_share_unavailable",2310);
+            if (MissingShares.Contains(name)) throw new FileAuditNativeReadException("file_audit_share_unavailable",2310);
             if (FailedRead == "share_path_mismatch") throw new AgentException("file_audit_share_root_mismatch");
             FailRead("share");
             return new() { ["name"]=name,["path"]=root,["dacl"]="D:(A;;FA;;;SY)",["complete"]=true };
@@ -1321,24 +2520,83 @@ public sealed class FileAuditManagerTests : IDisposable
                 api.FailRead("acl");
                 return (JsonObject)Row.DeepClone();
             }
-            public string Plan(JsonArray aces) => Row["sacl"]!.ToString() is "S:foreign" or "S:foreign-plus" ? "S:foreign-plus" : "S:exact-inheritance";
-            public string ExpectedSacl(string value) => value == "S:old" ? value : "S:exact-inheritance";
+            public List<string> Names { get; } = [];
+#pragma warning disable CA1416 // The SDDL mode, like the agent, runs on Windows only.
+            private bool Directory => Row["object_type"]!.ToString() == "directory";
+            private static List<CommonAce> Aces(string value) =>
+                new RawSecurityDescriptor(value).SystemAcl?.Cast<CommonAce>().ToList() ?? [];
+            private static string Sacl(IEnumerable<CommonAce> entries)
+            {
+                var acl = new RawAcl(GenericAcl.AclRevision,0);
+                foreach (var ace in entries) acl.InsertAce(acl.Count,ace);
+                return new RawSecurityDescriptor(ControlFlags.SystemAclPresent | ControlFlags.SystemAclAutoInherited
+                    | ControlFlags.SelfRelative,null,null,acl,null).GetSddlForm(AccessControlSections.Audit);
+            }
+            private static CommonAce Ace(AceFlags flags,int mask,SecurityIdentifier sid) =>
+                new(flags,AceQualifier.SystemAudit,mask,sid,false,null);
+            private string Inherit(string value)
+            {
+                var entries = Aces(value).Where(a => !a.IsInherited).ToList();
+                if (!Row["sacl_protected"]!.GetValue<bool>() && api.Nodes.GetValueOrDefault(Path.GetDirectoryName(auditPath)!) is { } parent)
+                    entries.AddRange(Aces(parent.Row["sacl"]!.ToString())
+                        .Where(a => (a.AceFlags & (Directory ? AceFlags.ContainerInherit : AceFlags.ObjectInherit)) != 0)
+                        .Select(a => Ace((Directory ? a.AceFlags & ~AceFlags.InheritOnly
+                            : a.AceFlags & ~(AceFlags.ContainerInherit | AceFlags.ObjectInherit | AceFlags.InheritOnly))
+                            | AceFlags.Inherited,a.AccessMask,a.SecurityIdentifier)));
+                var result = Sacl(entries);
+                return Row["sacl_protected"]!.GetValue<bool>() ? "S:P" + result[2..] : result;
+            }
+            private string PlanSddl(JsonArray aces)
+            {
+                var entries = Aces(Row["sacl"]!.ToString());
+                foreach (var spec in aces.OfType<JsonObject>())
+                {
+                    var sid = new SecurityIdentifier(spec["sid"]!.ToString());
+                    var flags = spec["flags"]!.GetValue<int>(); var mask = spec["mask"]!.GetValue<int>();
+                    if (!Directory) flags &= ~3;
+                    if (!entries.Any(a => ((int)a.AceFlags & flags) == flags && (a.AccessMask & mask) == mask && a.SecurityIdentifier.Equals(sid)))
+                        entries.Add(Ace((AceFlags)flags,mask,sid));
+                }
+                return Inherit(Sacl(entries));
+            }
+            public string WithoutInherited(string current,string previous,string applied) =>
+                api.Sddl ? NativeFileAuditApi.RemoveInherited(current,previous,applied,ExpectedSacl(current),Directory)
+                : InheritedFrom(previous,applied) ? ExpectedSacl(current) : current;
+#pragma warning restore CA1416
+            public string WithoutOwned(string current,string previous,string applied) =>
+                api.Sddl && OperatingSystem.IsWindows() ? NativeFileAuditApi.RemoveOwned(current,previous,applied,ExpectedSacl,Directory)
+                : WithoutInherited(current,previous,applied);
+            public bool MergedIntoOther(string current,string previous,string applied) =>
+                api.Sddl && OperatingSystem.IsWindows() && NativeFileAuditApi.HoldsMergedRights(current,previous,applied,Directory);
+            public string Plan(JsonArray aces) => api.Sddl ? PlanSddl(aces) : api.Persistent ? ExpectedSacl("S:old+ours") : Row["sacl"]!.ToString() is "S:foreign" or "S:foreign-plus" ? "S:foreign-plus" : "S:exact-inheritance";
+            public string ExpectedSacl(string value)
+            {
+                if (api.Sddl) return Inherit(value);
+                if (!api.Persistent) return value == "S:old" ? value : "S:exact-inheritance";
+                var parent = api.Nodes.GetValueOrDefault(Path.GetDirectoryName(auditPath)!);
+                return value.Replace("+ID","") + (parent?.Row["sacl"]!.ToString().Contains('+') == true ? "+ID" : "");
+            }
             public void SetSacl(string value)
             {
-                var state = JsonNode.Parse(File.ReadAllBytes(Path.Combine(api._dir,"state.json")))!;
+                var state = api.Journal();
                 Assert.Contains(state["objects"]![auditPath]!["phase"]!.ToString(),new[] {"pending","restoring"});
-                api.Writes++; Row["sacl"]=api.ForeignReadback ? "S:foreign" : value == "" ? api.EmptyReadback : value;
+                if (auditPath == api.UnwritablePath) throw new FileAuditNativeReadException("file_audit_sacl_write_failed",5);
+                api.Writing?.Invoke(auditPath);
+                api.Writes++; Row["sacl"]=api.Persistent ? ExpectedSacl(value) : api.ForeignReadback ? "S:foreign" : value == "" ? api.EmptyReadback : value;
                 if (api.ChangeDacl) Row["dacl"]="D:foreign";
                 if (api.FailAfterWrite) { api.FailAfterWrite=false; throw new IOException("private-native-error"); }
+                api.Written?.Invoke(auditPath);
             }
             public long? LastWriteTime { get; set; }
             public int Enumerations { get; private set; }
             public IEnumerable<string> Children()
             {
                 Enumerations++;
+                if (api.Persistent) return Names;
                 return Row["object_type"]!.ToString() == "directory" ? api.Tree?.Invoke(auditPath) ?? api.ChildNames : [];
             }
-            public bool InheritedFrom(string previous,string applied) => false;
+            public bool InheritedFrom(string previous,string applied) =>
+                api.Persistent && applied.Contains("+ours") && Row["sacl"]!.ToString().Contains("+ID");
             public void Dispose() { }
         }
     }

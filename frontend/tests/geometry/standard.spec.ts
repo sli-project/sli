@@ -1383,7 +1383,7 @@ for (const locale of ['en', 'ru']) {
     const save = page.getByRole('button', { name: ru ? 'Сохранить' : 'Save', exact: true });
     const end = page.getByRole('textbox', { name: ru ? 'Конец' : 'End time' });
     await expect(end).toBeEnabled();
-    await expect(page.getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
+    await expect(page.locator('#main').getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
     await expect(save).toHaveCount(0);
     const measure = () => page.locator('.sli-ds-form__rows').evaluate(form => {
       const box = (element: Element) => element.getBoundingClientRect();

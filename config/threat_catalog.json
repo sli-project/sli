@@ -26,8 +26,8 @@
     "gap": {},
     "verification": {
       "date": "2026-12-18",
-      "en": "Seen daily on LAB-DC01.",
-      "ru": "Ежедневно на LAB-DC01."
+      "en": "Seen daily on a lab domain controller.",
+      "ru": "Ежедневно на контроллере домена в лаборатории."
     }
   },
   {

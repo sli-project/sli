@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Data;
 using System.Text.Json.Nodes;
 using Npgsql;
@@ -12,6 +13,18 @@ internal interface IDetectionSql
 {
     Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args);
     Task Execute(string query,CancellationToken ct,params (string,object?)[] args);
+    // The leading rows of a backlog that one pass accepts; Cut says that more is waiting.
+    async Task<(List<JsonObject> Rows,bool Cut)> Page(string query,CancellationToken ct,params (string,object?)[] args)
+    {
+        var rows=await Rows(query,ct,args);int taken=0;long size=0;
+        while(taken<rows.Count&&DetectionPage.Admits(taken,size+=CanonicalJson.Length(rows[taken])))taken++;
+        return (rows.GetRange(0,taken),taken<rows.Count);
+    }
+}
+internal static class DetectionPage
+{
+    // At least one row, so that one oversized event can never stop a source.
+    internal static bool Admits(int taken,long size)=>taken==0||taken<10000&&size<=16777216;
 }
 internal sealed class DetectionSql(NpgsqlConnection db,NpgsqlTransaction tx,DetectionDiagnostics? diagnostics=null):IDetectionSql
 {
@@ -19,12 +32,22 @@ internal sealed class DetectionSql(NpgsqlConnection db,NpgsqlTransaction tx,Dete
     {
         SemanticWork.Query(db,query);var cmd=new NpgsqlCommand(query,db,tx){CommandTimeout=0};foreach(var (key,value) in args){if(value is null)cmd.Parameters.AddWithValue(key,NpgsqlDbType.Array|NpgsqlDbType.Bigint,DBNull.Value);else if(value is JsonNode n)cmd.Parameters.AddWithValue(key,NpgsqlDbType.Jsonb,CanonicalJson.Serialize(n));else cmd.Parameters.AddWithValue(key,value);}return cmd;
     }
-    public async Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args)
+    public async Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args) =>
+        (await Read(query,false,ct,args)).Rows;
+    public async Task<(List<JsonObject> Rows,bool Cut)> Page(string query,CancellationToken ct,params (string,object?)[] args)
+    {
+        var page=await Read(query,true,ct,args);
+        // Migration 754 cuts the page in the database; older schemas leave the setting empty.
+        var database=await Rows("select coalesce(current_setting('sli.t109_page_cut',true),'')='1' as cut",ct);
+        return (page.Rows,page.Cut||database[0].Flag("cut"));
+    }
+    private async Task<(List<JsonObject> Rows,bool Cut)> Read(string query,bool page,CancellationToken ct,(string,object?)[] args)
     {
         diagnostics?.Query(query);await using var cmd=Command(query,db,tx,args);await using var reader=await cmd.ExecuteReaderAsync(ct);var result=new List<JsonObject>();long bytes=0;
-        while(await reader.ReadAsync(ct)){D.Require(result.Count<10001,"detection_reader_bound");var row=new JsonObject();for(int i=0;i<reader.FieldCount;i++){
+        while(await reader.ReadAsync(ct)){D.Require(page||result.Count<10001,"detection_reader_bound");var row=new JsonObject();for(int i=0;i<reader.FieldCount;i++){
             if(await reader.IsDBNullAsync(i,ct)){row[reader.GetName(i)]=null;continue;}object v=reader.GetValue(i);row[reader.GetName(i)]=reader.GetDataTypeName(i) is "jsonb" or "json"?JsonNode.Parse((string)v):v switch{DateTime t=>JsonValue.Create(D.Stamp(new(t))),long l=>JsonValue.Create(l),int n=>JsonValue.Create(n),bool b=>JsonValue.Create(b),string s=>JsonValue.Create(s),_=>throw new DetectionFailure("detection_reader_type")};
-        }bytes+=CanonicalJson.Length(row);D.Require(bytes<=33554432,"detection_reader_bound");result.Add(row);}return result;
+        }bytes+=CanonicalJson.Length(row);if(page&&!DetectionPage.Admits(result.Count,bytes))return (result,true);
+            D.Require(page||bytes<=33554432,"detection_reader_bound");result.Add(row);}return (result,false);
     }
     public async Task Execute(string query,CancellationToken ct,params (string,object?)[] args){diagnostics?.Query(query);await using var cmd=Command(query,db,tx,args);await cmd.ExecuteNonQueryAsync(ct);}
 }
@@ -46,13 +69,15 @@ public sealed class IdentityAttackProducer
 }
 public sealed class AttackPrecursorProducer
 {
-    internal Task<int> RunAsync(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)=>DetectionProducer.RunPrecursors(sql,source,now,ct);
+    internal Task<int> RunAsync(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct,Action? moreWork=null)=>DetectionProducer.RunPrecursors(sql,source,now,ct,moreWork);
 }
 public sealed partial class DetectionProducer(IdentityAttackProducer identities,AttackPrecursorProducer precursors)
 {
     internal SemanticWork? Work { get; init; }
     internal Func<NpgsqlConnection, Task>? PublishFresh { get; init; }
     internal PasswordProducerRuntime? Runtime { get; init; }
+    // A source committed a cut page: its next pass must not wait for the poll.
+    internal Action? MoreWork { get; init; }
     public Task<DetectionBatch> RunOnceAsync(NpgsqlConnection db,CancellationToken ct,JsonArray? discovered=null,bool refreshImport=true) =>
         RunOnceAsync(db,ct,discovered,refreshImport,live:null);
 
@@ -115,6 +140,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 return passwordJobs;
             }
             int jobs = 0;
+            bool more = false;
             await using (var tx = await connection.BeginTransactionAsync(ct))
             {
                 var sql = new DetectionSql(connection, tx, sourceDiagnostics);
@@ -125,10 +151,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     ct, ("key", key))).Single();
                 if (lease["acquired"]!.GetValue<bool>())
                     jobs = identity ? await identities.RunAsync(sql, source, DateTimeOffset.UtcNow, ct, skipFreshKerberos: HasLiveKerberos(source, identity))
-                        : await precursors.RunAsync(sql, source, DateTimeOffset.UtcNow, ct);
+                        : await precursors.RunAsync(sql, source, DateTimeOffset.UtcNow, ct, () => more = true);
                 sourceDiagnostics.Step = "source_commit";
                 await tx.CommitAsync(ct);
             }
+            if (more) MoreWork?.Invoke();
             // The source pass committed; the failure belongs to the password rules, not to that commit.
             if (passwordFailure is not null) { sourceDiagnostics.Step = "password_threshold"; System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(passwordFailure); }
             return jobs + passwordJobs;
@@ -713,9 +740,9 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         }
     }
     internal static IReadOnlyList<DetectionRow> FileRows(PasswordScope scope,IEnumerable<JsonObject> rows,string host)=>rows.Select(row=>new DetectionRow(new(scope with{CollectionScopeId=D.Text(row["collection_scope_id"])},"file_audit_observation",D.Text(row["native_id"]),D.Text(row["sha256"])),D.Time(row["occurred_at_utc"]),Host:host,Record:row["document"]!.AsObject())).ToArray();
-    internal static async Task<int> RunPrecursors(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)
+    internal static async Task<int> RunPrecursors(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct,Action? moreWork=null)
     {
-        var scope=PasswordScope.Read(source["scope"]);var policies=await sql.Rows("select public.read_t109_policy() as policy",ct);var policy=PrecursorPolicy.Read(policies.Single()["policy"]);var rows=await sql.Rows("select * from public.read_t109_native(@scope::jsonb)",ct,("scope",scope.Document));D.Require(rows.Count<=10000&&rows.Sum(r=>(long)CanonicalJson.Length(r))<=16777216,"t109_source_window_truncated");
+        var scope=PasswordScope.Read(source["scope"]);var policies=await sql.Rows("select public.read_t109_policy() as policy",ct);var policy=PrecursorPolicy.Read(policies.Single()["policy"]);var (rows,cut)=await sql.Page("select * from public.read_t109_native(@scope::jsonb)",ct,("scope",scope.Document));
         IReadOnlyList<JsonObject> signals;
         var pendingStops = new HashSet<string>(StringComparer.Ordinal);
         if(scope.PluginId=="sli.file-audit"){
@@ -730,6 +757,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             var events = DetectionNative.ParseEvents(scope, rows).Where(row => !WindowsOwnTasks.Match(row)).ToArray();
             var native = await ExcludeAgentUpdateStops(sql, scope, events,
                 now, policy, context?["agent"]?["collection_policy"], pendingStops, ct);
+            native = await ExcludeOwnFolderAudit(sql, scope, native, ct);
             var detected = AttackPrecursors.DetectEvents(native,now,policy,services).ToList();
             foreach (var row in native.Where(r => r.EventId == 5156 && r.At <= now && scope.PluginId == "sli.windows.ad-dc"))
             {
@@ -745,9 +773,12 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             }
         }
         int jobs = 0;
-        foreach (var original in signals)
+        // Operations are chained in event order, whatever the order of the rows.
+        var chains = SaclChains(signals);
+        foreach (var original in signals.OrderBy(s => s.Text("rule_id") == DcAuditEvents.Sacl
+            ? D.Time(s["occurred_at_utc"]) : DateTimeOffset.MinValue))
         {
-            var item = await BindEpisode(sql, original, ct);
+            var item = await BindEpisode(sql, original, ct, chains.GetValueOrDefault(original));
             if (!await Admit(sql, AttackPrecursors.PolicyDefinition(item), ct)) continue;
             await VerifyPrecursors(sql, item, source, now, ct);
             if (item.Text("rule_id") is DcAuditEvents.BackupKey or DcAuditEvents.Laps)
@@ -765,7 +796,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             jobs += await Enqueue(sql, item, ct);
         }
         string kind=scope.PluginId=="sli.file-audit"?"file_audit_observation":scope.PluginId=="sli.workstations"?"workstation_observation":"core_event";
-        foreach(var id in rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal))await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) values(@key,@native,@scope::jsonb,@kind) on conflict do nothing",ct,("key",D.Hash(scope.Document)),("native",id),("scope",scope.Document),("kind",kind));return jobs;
+        // One statement for the page: a row at a time costs thousands of round trips.
+        var read=rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal).ToArray();
+        if(read.Length>0)await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) select @key,native_id,@scope::jsonb,@kind from unnest(@natives) as native_id on conflict do nothing",ct,("key",D.Hash(scope.Document)),("natives",read),("scope",scope.Document),("kind",kind));
+        // A page of nothing but stops still awaiting the agent's report is not progress.
+        if(cut&&rows.Count>pendingStops.Count)moreWork?.Invoke();return jobs;
     }
 
     private static async Task<IReadOnlyList<DetectionRow>> ExcludeAgentUpdateStops(IDetectionSql sql, PasswordScope scope,
@@ -805,9 +840,33 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         }
         return rows.Where(row => !excluded.Contains(row.Ref.NativeId)).ToArray();
     }
-    internal static async Task<JsonObject> BindEpisode(IDetectionSql sql,JsonObject original,CancellationToken ct)
+    // SLI writing its own folder audit list is not an attack. The events stay in the
+    // journal; they give no signal, so detector and publication cannot disagree.
+    private static async Task<IReadOnlyList<DetectionRow>> ExcludeOwnFolderAudit(IDetectionSql sql, PasswordScope scope,
+        IReadOnlyList<DetectionRow> rows, CancellationToken ct)
     {
-        string rule=D.Text(original["rule_id"]);if(rule is not ("qw.mass-file-read" or "qw.file-ransom-fast" or "qw.agent-silenced"))return original;
+        var changes = rows.Where(row => scope.PluginId == "sli.windows.ad-dc" && row.EventId == 4907
+            && row.Ref.Kind == "core_event").ToDictionary(row => long.Parse(row.Ref.NativeId, CultureInfo.InvariantCulture));
+        if (changes.Count == 0) return rows;
+        var installed = (await sql.Rows("""
+            select to_regprocedure('public.folder_audit_own752(bigint[])') is not null as available,
+                   to_regprocedure('public.folder_audit_legacy_own756(bigint[])') is not null as legacy
+            """, ct)).Single();
+        if (!installed.Flag("available")) return rows;
+        var own = (await sql.Rows("select * from public.folder_audit_own752(@ids)", ct, ("ids", changes.Keys.ToArray())))
+            .Where(command => changes.TryGetValue(command.Number("event_id"), out var row)
+                && FolderAuditOwn.Ours(command.Text("action")!, row.Get("OldSd"), row.Get("NewSd"),
+                    command["sacl"], command.Flag("important")))
+            .Select(command => command.Number("event_id").ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
+        // Events an older release stored without the descriptors; the database tells which are ours.
+        if (installed.Flag("legacy"))
+            own.UnionWith((await sql.Rows("select event_id from public.folder_audit_legacy_own756(@ids)", ct, ("ids", changes.Keys.ToArray())))
+                .Select(row => row.Number("event_id").ToString(CultureInfo.InvariantCulture)));
+        return rows.Where(row => !own.Contains(row.Ref.NativeId)).ToArray();
+    }
+    internal static async Task<JsonObject> BindEpisode(IDetectionSql sql,JsonObject original,CancellationToken ct,(DateTimeOffset First,DateTimeOffset Last)? chain=null)
+    {
+        string rule=D.Text(original["rule_id"]);if(rule==DcAuditEvents.Sacl)return await BindSaclOperation(sql,original,chain,ct);if(rule is not ("qw.mass-file-read" or "qw.file-ransom-fast" or "qw.agent-silenced"))return original;
         var item=(JsonObject)original.DeepClone();var context=item["attack_context"]!;var policy=PrecursorPolicy.Read(context["policy"]);var execution=DetectionSignal.Execution(item);if(rule=="qw.mass-file-read")execution["scope"]!["collection_scope_id"]="";string key=D.Hash(new JsonArray(execution,JsonValue.Create(D.Text(item["entity_key"]))));var first=D.Time(context["first"]);var last=D.Time(context["last"]);int seconds=rule=="qw.file-ransom-fast"?policy.FastSeconds:policy.ReadSeconds;
         await sql.Execute("select pg_advisory_xact_lock(hashtextextended(@key,0))",ct,("key",key));var rows=await sql.Rows("select episode_key,anchor_ref from public.semantic_t109_episodes where execution_key=@key and first_seen<=@end and last_seen>=@start order by first_seen,episode_key for update",ct,("key",key),("end",last.AddSeconds(seconds)),("start",first.AddSeconds(-seconds)));D.Require(rows.Count<=1,"t109_late_episode_bridge");
         var anchor=rows.Count==0?item["evidence_refs"]![0]!.DeepClone():rows[0]["anchor_ref"]!.DeepClone();string episode=rows.Count==0?D.Text(item["episode_key"]):D.Text(rows[0]["episode_key"]);
@@ -815,6 +874,58 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             var refs=item["evidence_refs"]!.AsArray().Select(DetectionRef.Read).Append(DetectionRef.Read(anchor)).Distinct().OrderBy(r=>!JsonNode.DeepEquals(r.Document,anchor)).ThenBy(r=>r.SortKey,StringComparer.Ordinal).ToArray();D.Require(refs.Length<=256,"t109_evidence_window_too_large");item["evidence_refs"]=D.Array(refs,r=>r.Document);item["attack_context"]!["anchor_ref"]=anchor.DeepClone();
         }
         var reference=DetectionRef.Read(item["evidence_refs"]![0]);await sql.Execute("insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,first_seen,last_seen,anchor_ref) values(@key,@episode,@scope::jsonb,@kind,@first,@last,@anchor::jsonb) on conflict(execution_key,episode_key) do update set first_seen=least(semantic_t109_episodes.first_seen,excluded.first_seen),last_seen=greatest(semantic_t109_episodes.last_seen,excluded.last_seen)",ct,("key",key),("episode",episode),("scope",reference.Scope.Document),("kind",reference.Kind),("first",first),("last",last),("anchor",anchor));item["episode_key"]=episode;return item;
+    }
+    // An event joins the operation it is within the gap of, also from a later batch.
+    // The span of the operation each SACL signal of this batch belongs to, so that a
+    // batch read before the events that link it to a known operation still joins it.
+    private static Dictionary<JsonObject, (DateTimeOffset First, DateTimeOffset Last)?> SaclChains(IEnumerable<JsonObject> signals)
+    {
+        var spans = new Dictionary<JsonObject, (DateTimeOffset First, DateTimeOffset Last)?>(ReferenceEqualityComparer.Instance);
+        foreach (var account in signals.Where(s => s.Text("rule_id") == DcAuditEvents.Sacl).GroupBy(s => s.Text("entity_key")))
+        {
+            var chain = new List<JsonObject>();
+            DateTimeOffset first = default, last = default;
+            foreach (var signal in account.OrderBy(s => D.Time(s["occurred_at_utc"])))
+            {
+                var at = D.Time(signal["occurred_at_utc"]);
+                if (chain.Count > 0 && (at - last).TotalSeconds > DcAuditEvents.OperationGapSeconds)
+                {
+                    foreach (var item in chain) spans[item] = (first, last);
+                    chain.Clear();
+                }
+                if (chain.Count == 0) first = at;
+                last = at;
+                chain.Add(signal);
+            }
+            foreach (var item in chain) spans[item] = (first, last);
+        }
+        return spans;
+    }
+
+    private static async Task<JsonObject> BindSaclOperation(IDetectionSql sql, JsonObject original,
+        (DateTimeOffset First, DateTimeOffset Last)? chain, CancellationToken ct)
+    {
+        var item = (JsonObject)original.DeepClone();
+        var at = D.Time(item["occurred_at_utc"]);
+        var reference = DetectionRef.Read(item["evidence_refs"]![0]);
+        string key = D.Hash(new JsonArray(DcAuditEvents.Sacl, D.Text(item["entity_key"])));
+        await sql.Execute("select pg_advisory_xact_lock(hashtextextended(@key,0))", ct, ("key", key));
+        var near = await sql.Rows("""
+            select episode_key,anchor_ref from public.semantic_t109_episodes
+            where execution_key=@key and first_seen<=@end and last_seen>=@start
+            order by first_seen,episode_key limit 1 for update
+            """, ct, ("key", key), ("end", (chain?.Last ?? at).AddSeconds(DcAuditEvents.OperationGapSeconds)),
+            ("start", (chain?.First ?? at).AddSeconds(-DcAuditEvents.OperationGapSeconds)));
+        if (near.Count == 1) item["episode_key"] = D.Text(near[0]["episode_key"]);
+        await sql.Execute("""
+            insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,first_seen,last_seen,anchor_ref)
+            values(@key,@episode,@scope::jsonb,@kind,@at,@at,@anchor::jsonb)
+            on conflict(execution_key,episode_key) do update set
+                first_seen=least(semantic_t109_episodes.first_seen,excluded.first_seen),
+                last_seen=greatest(semantic_t109_episodes.last_seen,excluded.last_seen)
+            """, ct, ("key", key), ("episode", D.Text(item["episode_key"])), ("scope", reference.Scope.Document),
+            ("kind", reference.Kind), ("at", at), ("anchor", reference.Document));
+        return item;
     }
     internal static async Task VerifyPrecursors(IDetectionSql sql,JsonObject signal,JsonObject source,DateTimeOffset now,CancellationToken ct)
     {

@@ -140,6 +140,8 @@ public sealed class AccountRevocationReportingTests
     sealed class Database : ISemanticDatabase, ISemanticSession
     {
         public JsonArray Anchors = [], Enables = [], Activity = [], Sessions = [];
+        // Large inputs are generated as they are read, so only one copy of each row is held.
+        public IEnumerable<JsonNode>? ManyAnchors, ManyActivity;
         public readonly List<(string Sql,object?[] Args)> Calls = [];
         public int Opens; public bool Installed = true, Relation = true; public string? AccountingError;
         public Task<ISemanticSession> OpenAsync(bool write,CancellationToken ct) { Assert.False(write); Opens++; return Task.FromResult<ISemanticSession>(this); }
@@ -147,7 +149,7 @@ public sealed class AccountRevocationReportingTests
         {
             Calls.Add((sql,values));
             Assert.DoesNotContain("statement_timeout",sql);
-            if (sql.Contains("with short_events")) return Task.FromResult(new JsonArray((((int[])values[1]!)[0] switch {4725=>Anchors,4722=>Enables,4624=>Activity,_=>throw new InvalidOperationException()}).Select(e=>(JsonNode?)ReportingShortEventFixture.Stored(e!)).ToArray()));
+            if (sql.Contains("with short_events")) return Task.FromResult(new JsonArray((((int[])values[1]!)[0] switch {4725=>ManyAnchors??Anchors,4722=>Enables,4624=>ManyActivity??Activity,_=>throw new InvalidOperationException()}).Select(e=>(JsonNode?)ReportingShortEventFixture.Stored(e!)).ToArray()));
             if (sql.Contains("read_plugin_states")) return Task.FromResult(new JsonArray(new JsonObject { ["installed"]=Installed }));
             if (sql.Contains("to_regclass")) return Task.FromResult(new JsonArray(new JsonObject { ["relation"]=Relation?"radius_vpn_session_rows_v1":null }));
             if (sql.Contains("session.*,alias")) { if(AccountingError is not null) throw new PostgresException("synthetic","ERROR","ERROR",AccountingError); return Task.FromResult((JsonArray)Sessions.DeepClone()); }
@@ -226,9 +228,9 @@ public sealed class AccountRevocationReportingTests
     [Fact]
     public async Task SourceAndOutputTruncationRemainExplicit()
     {
-        var db = new Database { Anchors=new JsonArray(Enumerable.Range(0,10001).Select(_=>(JsonNode)Event(1,4725,0)).ToArray()),Activity=[Event(2,4624,5)] };
+        var db = new Database { ManyAnchors=Enumerable.Range(0,10001).Select(_=>(JsonNode)Event(1,4725,0)),Activity=[Event(2,4624,5)] };
         var raw = await Read(db); Assert.True(raw["coverage"]!["source_truncated"]!.GetValue<bool>()); Assert.Equal("partial",Text(Assert.Single(Rows(raw))!,"quality"));
-        db=new Database { Anchors=[Event(1,4725,0),Event(2,4726,1)],Activity=new JsonArray(Enumerable.Range(3,10000).Select(i=>(JsonNode)Event(i,4624,5)).ToArray()) };
+        db=new Database { Anchors=[Event(1,4725,0),Event(2,4726,1)],ManyActivity=Enumerable.Range(3,10000).Select(i=>(JsonNode)Event(i,4624,5)) };
         raw=await Read(db); Assert.True(raw["coverage"]!["rows_truncated"]!.GetValue<bool>()); Assert.False(raw["coverage"]!["source_truncated"]!.GetValue<bool>()); Assert.Equal(10000,raw["filtered_count"]!.GetValue<int>());
     }
     static QueryCollection Query(params string[] pairs) => new(pairs.Chunk(2).ToDictionary(p=>p[0],p=>new StringValues(p[1])));
