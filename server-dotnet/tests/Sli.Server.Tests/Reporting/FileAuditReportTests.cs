@@ -2,6 +2,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Sli.Server.Access;
 using Sli.Server.Reporting.V2;
 using Npgsql;
+using Sli.Server.Agents.ClientControl;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Cryptography;
 using Xunit;
 using System.Globalization;
 using System.Net;
@@ -143,61 +147,642 @@ public sealed partial class FileAuditReportTests
     public async Task A_folder_that_is_not_verified_does_not_block_turning_folders_off(string order)
     {
         var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C");
+        await audit.Change("apply", "C");
+        await audit.Report("C");
+        await audit.Change("apply", "A");
+        if (order != "old_agent") { await audit.Report("C"); await audit.Report("A", "failed"); }
+        await audit.Change("apply", "B");
+        if (order != "old_agent") { await audit.Report("C"); await audit.Report("A", "failed"); }
+
+        var (first, second) = order == "unanswered_first" ? ("B", "A") : ("A", "B");
+        var kept = order == "unanswered_first" ? "A" : "B";
+        await audit.TurnOff(first);
+        var state = await audit.Stored();
+        Assert.True(state["may_own_audit"]!.GetValue<bool>());
+        Assert.Equal("verified", state["permissions_retained"]![audit.Scope("C")]!["state"]!.ToString());
+        bool answered = order == "unanswered_first";
+        Assert.Equal(answered ? "failed" : "pending", state["permissions_retained"]![audit.Scope(kept)]!["state"]!.ToString());
+        var rows = await audit.Rows();
+        Assert.Equal("error", rows[kept]["audit_state"]!.ToString());
+        Assert.Equal(answered ? "inventory_limit" : null, rows[kept]["audit_reason"]?.ToString());
+        Assert.True(rows[kept]["audit_can_restore"]!.GetValue<bool>());
+        Assert.Equal("enabled", rows["C"]["audit_state"]!.ToString());
+        Assert.True((await audit.Answer()).Events);
+
+        await audit.TurnOff(second);
+        Assert.True((await audit.Stored())["may_own_audit"]!.GetValue<bool>());
+        Assert.Equal("enabled", (await audit.Rows())["C"]["audit_state"]!.ToString());
+        Assert.True((await audit.Answer()).Events);
+
+        await audit.TurnOff("C");
+        Assert.False((await audit.Stored())["may_own_audit"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData("T1144", "pending")]
+    [InlineData("T1144", "failed")]
+    [InlineData("T1145", "pending")]
+    [InlineData("T1145", "failed")]
+    public async Task Turning_one_folder_off_keeps_the_audit_of_the_others_through_check_ins(string first, string third)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "T1133", "T1145", "T1144");
+        await audit.ThreeFolders(third);
+        var second = first == "T1144" ? "T1145" : "T1144";
+
+        await audit.TurnOff(first);
+        Assert.True((await audit.Module())!["enabled"]!.GetValue<bool>());
+        var rows = await audit.Rows();
+        Assert.Equal("enabled", rows["T1133"]["audit_state"]!.ToString());
+        Assert.Equal("error", rows[second]["audit_state"]!.ToString());
+        Assert.Equal(second == "T1145" || third == "failed" ? "inventory_limit" : null, rows[second]["audit_reason"]?.ToString());
+        foreach (var name in new[] { "T1133", second })
+        {
+            Assert.True(rows[name]["audit_can_restore"]!.GetValue<bool>());
+            Assert.NotNull(rows[name]["audit_revision"]);
+        }
+        Assert.True((await audit.Answer()).Events);
+
+        await audit.TurnOff(second);
+        Assert.Equal("enabled", (await audit.Rows())["T1133"]["audit_state"]!.ToString());
+        Assert.True((await audit.Answer()).Events);
+
+        await audit.TurnOff("T1133");
+        Assert.False((await audit.Stored())["may_own_audit"]!.GetValue<bool>());
+        Assert.Null(await audit.Module());
+    }
+
+    [Fact]
+    public async Task A_module_already_switched_off_by_a_check_in_can_be_recovered()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "T1133", "T1145", "T1144");
+        await audit.BrokenState();
+
+        var rows = await audit.Rows();
+        foreach (var name in new[] { "T1133", "T1145" })
+        {
+            Assert.Equal("error", rows[name]["audit_state"]!.ToString());
+            Assert.True(rows[name]["audit_can_restore"]!.GetValue<bool>());
+            Assert.NotNull(rows[name]["audit_revision"]);
+        }
+        Assert.Equal("inventory_limit", rows["T1145"]["audit_reason"]?.ToString());
+        Assert.Null(rows["T1133"]["audit_reason"]);
+        // Turning a folder on again must keep the others.
+        Assert.Equal(new[] { "T1133", "T1145", "T1144" }, await audit.RootsAfterRolledBack("apply", "T1144"));
+
+        await audit.TurnOff("T1145");
+        Assert.True((await audit.Module())!["enabled"]!.GetValue<bool>());
+        Assert.Equal("enabled", (await audit.Rows())["T1133"]["audit_state"]!.ToString());
+        Assert.True((await audit.Answer()).Events);
+
+        await audit.TurnOff("T1133");
+        Assert.False((await audit.Stored())["may_own_audit"]!.GetValue<bool>());
+        Assert.Null(await audit.Module());
+    }
+
+    [Fact]
+    public async Task A_module_switched_off_while_applying_can_still_be_turned_off_folder_by_folder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "T1133", "T1145");
+        await audit.Change("apply", "T1133");
+        await audit.Report("T1133");
+        await audit.Change("apply", "T1145");
+        await audit.Report("T1133");
+        await audit.Report("T1145", "failed");
+        await audit.Consent(false);
+        await audit.CheckIn();
+        Assert.False((await audit.Module())!["enabled"]!.GetValue<bool>());
+        var refused = await Assert.ThrowsAsync<AgentControlException>(() => audit.Change("restore", "T1145"));
+        Assert.Equal("file_audit_management_disabled", refused.Message);
+        await audit.Consent(true);
+        await audit.CheckIn();
+        Assert.False((await audit.Module())!["enabled"]!.GetValue<bool>());
+
+        refused = await Assert.ThrowsAsync<AgentControlException>(() => audit.Change("apply", "T1145"));
+        Assert.Equal("file_audit_restore_required", refused.Message);
+        Assert.All((await audit.Rows()).Values, row => Assert.Equal("error", row["audit_state"]!.ToString()));
+
+        await audit.Change("restore", "T1145");
+        Assert.Equal(new[] { "T1133", "T1145" }, (await audit.Stored())["request"]!["config"]!["roots"]!.AsArray()
+            .Select(root => root!["share_name"]!.ToString()));
+        await audit.Report("T1145");
+        Assert.True((await audit.Module())!["enabled"]!.GetValue<bool>());
+        Assert.Equal("enabled", (await audit.Rows())["T1133"]["audit_state"]!.ToString());
+        Assert.True((await audit.Answer()).Events);
+    }
+
+    [Fact]
+    public async Task Recovery_needs_rights_to_every_folder_of_the_switched_off_assignment()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "T1133", "T1145", "T1144");
+        await audit.BrokenState();
+        var scopes = JsonSerializer.Serialize(new { mode = "restricted",
+            clauses = new[] { new { collection_scope_ids = new[] { audit.Scope("T1145") } } } });
+        var limited = new CapabilityComposer().Compose(Facts("audit-state") with { Role = "admin", IsOwner = false,
+            DirectCapabilities = [ReportFixture.J($$"""{"capability_key":"file-audit.audit.manage","effect":"allow","scope_json":{{scopes}}}""")] });
+
+        var refused = await Assert.ThrowsAsync<AgentControlException>(() => audit.Change("restore", "T1145", limited));
+        Assert.Equal("file_audit_request_denied", refused.Message);
+        Assert.False((await audit.Module())!["enabled"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task One_audited_folder_keeps_events_flowing_beside_failed_neighbours()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C", "D");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B", "failed");
+        await audit.Change("apply", "C");
+        await audit.Report("A");
+        await audit.Report("B", "failed");
+        // Not before the last folder has answered.
+        Assert.False((await audit.Answer()).Events);
+        Assert.False((await audit.Deliver("A")).Accepted);
+        Assert.Equal("applying", (await audit.Rows())["A"]["audit_state"]!.ToString());
+
+        await audit.Report("C", "blocked", "policy_blocked");
+        var answer = await audit.Answer();
+        Assert.True(answer.Events);
+        Assert.True(answer.Activity);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+        var rows = await audit.Rows();
+        Assert.Equal("enabled", rows["A"]["audit_state"]!.ToString());
+        Assert.Equal("error", rows["B"]["audit_state"]!.ToString());
+        Assert.Equal("error", rows["C"]["audit_state"]!.ToString());
+
+        await audit.TurnOff("C");
+        answer = await audit.Answer();
+        Assert.True(answer.Events);
+        Assert.True(answer.Activity);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+
+        await audit.Change("apply", "D");
+        await audit.Report("A");
+        await audit.Report("B", "failed");
+        await audit.Report("D");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("D"));
+    }
+
+    [Theory]
+    [InlineData("failed", "restore_conflict")]
+    [InlineData("partial", "restore_incomplete")]
+    [InlineData("blocked", "restore_conflict")]
+    public async Task A_failing_turn_off_does_not_stop_the_events_of_the_other_folders(string state, string reason)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Change("restore", "B");
+        // Not before the turn-off has answered.
+        Assert.False((await audit.Answer()).Events);
+        Assert.False((await audit.Deliver("A")).Accepted);
+
+        await audit.Report("B", state, reason);
+        var answer = await audit.Answer();
+        Assert.True(answer.Events);
+        Assert.True(answer.Activity);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+        var rows = await audit.Rows();
+        Assert.Equal("enabled", rows["A"]["audit_state"]!.ToString());
+        Assert.Equal("error", rows["B"]["audit_state"]!.ToString());
+        Assert.True(rows["B"]["audit_can_restore"]!.GetValue<bool>());
+        // The turn-off can be asked for again, and the agent's later success finishes it.
+        await audit.Change("restore", "B");
+        await audit.Report("B");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal([audit.Scope("A")], (await audit.Module())!["config"]!["roots"]!.AsArray()
+            .Select(root => root!["collection_scope_id"]!.ToString()));
+        Assert.Equal((true, true), await audit.Deliver("A"));
+    }
+
+    [Fact]
+    public async Task Accepting_the_current_state_of_a_turn_off_keeps_the_other_folders_audited()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Change("apply", "C");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Report("C");
+        await audit.Change("restore", "C");
+        await audit.Report("C", "blocked", "restore_conflict");
+
+        CapabilityDecisionSet Rights(params string[] names)
+        {
+            var scopes = JsonSerializer.Serialize(new { mode = "restricted",
+                clauses = new[] { new { collection_scope_ids = names.Select(audit.Scope).ToArray() } } });
+            return new CapabilityDecisionSet(false, new HashSet<string>(), new HashSet<string>(),
+                [new CapabilityPolicy("file-audit.audit.manage", "allow", true, false, ReportFixture.J(scopes))],
+                new Dictionary<string, JsonElement>());
+        }
+        var refused = await Assert.ThrowsAsync<AgentControlException>(() => audit.AcceptCurrent(Rights("A", "C")));
+        Assert.Equal("file_audit_request_denied", refused.Message);
+
+        // The rights to all three folders are enough.
+        await audit.AcceptCurrent(Rights("A", "B", "C"));
+        var module = (await audit.Module())!;
+        Assert.True(module["enabled"]!.GetValue<bool>());
+        Assert.Equal([audit.Scope("A"), audit.Scope("B")], module["config"]!["roots"]!.AsArray()
+            .Select(root => root!["collection_scope_id"]!.ToString()));
+        await audit.Report("C");
+        var answer = await audit.Answer();
+        Assert.True(answer.Events);
+        Assert.True(answer.Activity);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+        Assert.Equal((true, true), await audit.Deliver("B"));
+    }
+
+    [Fact]
+    public async Task Accepting_the_current_state_of_the_only_folder_leaves_the_assignment_as_it_was()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("restore", "A");
+        await audit.Report("A", "blocked", "restore_conflict");
+        var before = (await audit.Module())?.ToJsonString();
+
+        await audit.AcceptCurrent(quiet: false);
+
+        Assert.Equal(before, (await audit.Module())?.ToJsonString());
+        Assert.Equal("pending", (await audit.Stored())["state"]!.ToString());
+    }
+
+    // The agent reports a permanent failure as a conflict; the administrator's confirmation ends the turn-off.
+    [Fact]
+    public async Task A_turn_off_that_fails_for_good_frees_the_other_folders_after_accepting()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C", "D");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Change("apply", "C");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Report("C");
+        await audit.Change("restore", "A");
+        await audit.Report("A", "blocked", "restore_conflict");
+        Assert.Equal((true, true), await audit.Deliver("C"));
+        await Assert.ThrowsAsync<AgentControlException>(() => audit.Change("restore", "B"));
+
+        await audit.AcceptCurrent();
+        await audit.Report("A");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("C"));
+
+        await audit.TurnOff("B");
+        Assert.Equal((true, true), await audit.Deliver("C"));
+        await audit.Change("apply", "D");
+        await audit.Report("C");
+        await audit.Report("D");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("C"));
+        Assert.Equal((true, true), await audit.Deliver("D"));
+    }
+
+    [Fact]
+    public async Task A_single_folder_at_the_journal_limit_delivers_its_events()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A");
+        await audit.Change("apply", "A");
+        await audit.Report("A", "failed");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+    }
+
+    [Fact]
+    public async Task Without_an_audited_folder_no_events_are_asked_for_or_accepted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B");
+        await audit.Change("apply", "A");
+        await audit.Report("A", "blocked", "policy_blocked");
+        await audit.Change("apply", "B");
+        await audit.Report("A", "blocked", "policy_blocked");
+        Assert.False((await audit.Answer()).Events);
+        await audit.Report("B", "partial", "coverage_incomplete");
+        Assert.False((await audit.Answer()).Events);
+        Assert.False((await audit.Deliver("A")).Accepted);
+    }
+
+    [Fact]
+    public async Task A_vanished_share_is_shown_as_an_error_and_can_be_turned_off_while_the_others_work()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Change("apply", "C");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Report("C", "failed", "share_read_unavailable");
+        Assert.Equal((true, true), await audit.Deliver("A"));
+
+        await audit.Catalog("A", "B");
+        var row = (await audit.Rows())["C"];
+        Assert.Equal("error", row["audit_state"]!.ToString());
+        Assert.Equal("share_read_unavailable", row["audit_reason"]!.ToString());
+        Assert.True(row["audit_can_restore"]!.GetValue<bool>());
+        Assert.NotNull(row["audit_revision"]);
+
+        // The share is gone, so the agent turns the folder off without reading it.
+        await audit.Change("restore", "C");
+        await audit.Report("C", share: false);
+        var rows = await audit.Rows();
+        Assert.Equal("enabled", rows["A"]["audit_state"]!.ToString());
+        Assert.Equal("enabled", rows["B"]["audit_state"]!.ToString());
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+    }
+
+    // Agent 18.12 answers one missing folder by blocking all of them.
+    [Fact]
+    public async Task An_old_agent_that_blocks_every_folder_recovers_by_turning_the_missing_one_off()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C");
+        await audit.Change("apply", "A");
+        await audit.Change("apply", "B");
+        await audit.Change("apply", "C");
+        foreach (var name in new[] { "A", "B", "C" }) await audit.Report(name, "blocked", "policy_blocked");
+        Assert.False((await audit.Answer()).Events);
+
+        await audit.Catalog("A", "B");
+        await audit.TurnOff("C");
+        Assert.True((await audit.Module())!["enabled"]!.GetValue<bool>());
+        Assert.False((await audit.Answer()).Events);
+        var rows = await audit.Rows();
+        Assert.Equal("error", rows["A"]["audit_state"]!.ToString());
+        Assert.Equal("policy_blocked", rows["B"]["audit_reason"]!.ToString());
+
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Report("B");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+    }
+
+    // Events are taken only after the agent has confirmed audit for the current command.
+    [Fact]
+    public async Task Migration_755_asks_for_a_confirmed_folder_instead_of_all_of_them_and_rolls_back()
+    {
+        var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: 754);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        var agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
-        var host = Guid.Parse("22222222-2222-4222-8222-222222222222");
-        var source = host.ToString("D");
         await PostCollectionPostgres.Sql(owner, """
-            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,rights_probe)
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,assigned_modules,file_audit)
             values('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',
-                repeat('a',64),'fs.example.test','domain_controller',1,'{"manage_windows_audit":true}','{"windows_product_type":"LanmanNT"}');
-            insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
-            select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now(),
-                '[{"Name":"A","Path":"C:\\A"},{"Name":"B","Path":"C:\\B"},{"Name":"C","Path":"C:\\C"}]'::jsonb
-            from public.sli_agents;
+                repeat('a',64),'fs.example.test','domain_controller',5,'{"manage_windows_audit":true}',
+                '[{"module_id":"sli.file-audit","enabled":true,"config":{"source_kind":"server","policy_revision":"5",
+                    "roots":[{"collection_scope_id":"kept"},{"collection_scope_id":"other"}]}}]',
+                '{"state":"verified","may_own_audit":true,"permissions_restore_scopes":["gone"],
+                    "request":{"command":{"action":"restore","policy_revision":"5","collection_scope_ids":["gone"]},
+                        "config":{"source_kind":"server","policy_revision":"5",
+                            "roots":[{"collection_scope_id":"kept"},{"collection_scope_id":"other"},{"collection_scope_id":"gone"}]}}}');
             """, ct);
-        string Scope(string name) => FileAuditCatalog.ScopeId(source, name, @"C:\" + name);
-        string a = Scope("A"), b = Scope("B"), c = Scope("C");
+        async Task<string> Function()
+        {
+            await using var command = new NpgsqlCommand("""
+                select pg_get_functiondef(oid)||proowner::regrole::text||proacl::text from pg_proc
+                where oid='public.file_permissions_allowed405(uuid,text,text,boolean)'::regprocedure
+                """, owner);
+            return (string)(await command.ExecuteScalarAsync(ct))!;
+        }
+        // Answers as unverified/verified.
+        async Task<string> Answer(string audit)
+        {
+            await using var command = new NpgsqlCommand("""
+                update public.sli_agents set file_audit=file_audit||@audit;
+                select public.file_permissions_allowed405(id,null,null,false)::text||'/'||
+                    public.file_permissions_allowed405(id,null,null,true)::text from public.sli_agents
+                """, owner);
+            command.Parameters.AddWithValue("audit", NpgsqlTypes.NpgsqlDbType.Jsonb, audit);
+            return (string)(await command.ExecuteScalarAsync(ct))!;
+        }
+        async Task<string[]> Answers()
+        {
+            const string verified = """{"state":"verified"}""", limit = """{"state":"failed","reason_code":"inventory_limit"}""",
+                failed = """{"state":"failed","reason_code":"share_read_unavailable"}""";
+            var answers = new List<string>();
+            foreach (var (state, kept, other, gone) in new (string, string, string?, string?)[] {
+                ("verified", verified, verified, "verified"), ("verified", verified, failed, "verified"),
+                ("verified", limit, """{"state":"pending"}""", "verified"), ("verified", failed, failed, "verified"),
+                ("failed", verified, verified, "failed"), ("pending", verified, verified, null),
+                ("verified", verified, null, "verified"), ("verified", verified, "{}", "verified"),
+                ("verified", verified, "\"verified\"", "verified") })
+            {
+                var retained = "\"kept\":" + kept + (other is null ? "" : ",\"other\":" + other);
+                var receipts = gone is null ? "" : "\"gone\":{\"state\":\"" + gone + "\"}";
+                answers.Add(await Answer("{\"state\":\"" + state + "\",\"scopes\":{" + receipts
+                    + "},\"permissions_retained\":{" + retained + "}}"));
+            }
+            return [.. answers];
+        }
+        var before = await Function();
+        Assert.Equal(["true/true", "false/false", "false/false", "false/false", "true/false", "true/false",
+            "false/false", "false/false", "false/false"], await Answers());
+        var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/755_file_audit_restore_keeps_others.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(["true/true", "true/true", "true/true", "true/false", "true/true", "true/false",
+            "false/false", "false/false", "false/false"], await Answers());
 
-        var definition = new ReportDefinitionRegistry().Get("file-audit.audit-state");
-        var reader = new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(fixture)));
-        await using var web = await ReportFixture.Start(Facts("audit-state"), definition, nativeReader: reader);
-        await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
-        var control = new FileAuditControlService(new AgentControlAudit());
-        var ingest = new FileAuditIngestService(null!);
-        var principal = new Principal("session", 1, "admin");
-        var access = new CapabilityDecisionSet(true, new HashSet<string>(), new HashSet<string>(), [],
-            new Dictionary<string, System.Text.Json.JsonElement>());
-        var identity = new AgentIdentity(agent, host, new string('a', 64), "active");
-        long revision = 1;
-        var clock = DateTimeOffset.UtcNow;
+        // Apply: every folder has answered and one is audited.
+        await PostCollectionPostgres.Sql(owner, """
+            update public.sli_agents set assigned_modules=jsonb_set(assigned_modules,'{0,config,roots}',
+                    file_audit#>'{request,config,roots}'),
+                file_audit=jsonb_set(jsonb_set(file_audit,'{request,command,action}','"apply"'),
+                    '{request,command,collection_scope_ids}','["kept","other","gone"]')
+                    ||'{"permissions_scopes":["kept","other","gone"]}'::jsonb
+            """, ct);
+        string Apply(string state, string kept, string? gone)
+        {
+            var scopes = new JsonObject { ["kept"] = new JsonObject { ["state"] = kept },
+                ["other"] = new JsonObject { ["state"] = "blocked" } };
+            if (gone is not null) scopes["gone"] = new JsonObject { ["state"] = gone };
+            return new JsonObject { ["state"] = state, ["scopes"] = scopes }.ToJsonString();
+        }
+        Assert.Equal("true/false", await Answer(Apply("pending", "verified", null)));
+        Assert.Equal("true/false", await Answer(Apply("blocked", "verified", null)));
+        Assert.Equal("true/false", await Answer(Apply("blocked", "partial", "failed")));
+        Assert.Equal("true/true", await Answer(Apply("failed", "verified", "failed")));
 
-        async Task Change(string action, string scope)
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(before, await Function());
+    }
+
+    // Commands, agent reports, check-ins and packets in the order production runs them.
+    private sealed class FolderAudit : IAsyncDisposable
+    {
+        private static readonly Guid Agent = Guid.Parse("11111111-1111-4111-8111-111111111111");
+        private static readonly Guid Host = Guid.Parse("22222222-2222-4222-8222-222222222222");
+        private readonly SqlPostgresFixture fixture = new();
+        private readonly FileAuditControlService control = new(new AgentControlAudit());
+        private readonly FileAuditIngestService ingest = new(null!);
+        private readonly AgentClientControlService client = new(new AgentControlAudit(), TimeProvider.System);
+        private readonly AgentIdentity identity = new(Agent, Host, new string('a', 64), "active");
+        private readonly ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        private readonly CancellationToken ct;
+        private NpgsqlConnection owner = null!, db = null!;
+        private ReportFixture.Host web = null!;
+        private DateTimeOffset clock = DateTimeOffset.UtcNow;
+        private int sequence;
+
+        private FolderAudit(CancellationToken ct) => this.ct = ct;
+
+        public static async Task<FolderAudit> Start(CancellationToken ct, params string[] names)
+        {
+            var audit = new FolderAudit(ct);
+            await audit.fixture.StartAsync(ct);
+            audit.owner = await audit.fixture.Pg.OpenAsync(ct);
+            await PostCollectionPostgres.Sql(audit.owner, $$"""
+                insert into servers(id,domain_id,hostname,fqdn,role) values(900101,1,'{{Host}}','fs.example.test','file_server');
+                insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy,rights_probe)
+                values('{{Agent}}','{{Host}}',repeat('a',64),'fs.example.test','domain_controller',1,
+                    '{"manage_windows_audit":true}','{"windows_product_type":"LanmanNT"}');
+                insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
+                select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now(),'[]'::jsonb from public.sli_agents;
+                """, ct);
+            await audit.Catalog(names);
+            var admin = Facts("audit-state") with { Role = "admin" };
+            admin = admin with { DirectCapabilities = [
+                ..admin.DirectCapabilities,
+                ReportFixture.J("""{"capability_key":"access.manage","effect":"allow","scope_json":{"kind":"all"}}"""),
+                ReportFixture.J("""{"capability_key":"file-audit.audit.manage","effect":"allow","scope_json":{"kind":"all"}}"""),
+            ] };
+            audit.web = await ReportFixture.Start(admin, new ReportDefinitionRegistry().Get("file-audit.audit-state"),
+                nativeReader: new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(audit.fixture))));
+            audit.db = await audit.fixture.Pg.OpenAsync(ct, "adlog_user");
+            return audit;
+        }
+
+        public string Scope(string name) => FileAuditCatalog.ScopeId(Host.ToString("D"), name, @"C:\" + name);
+
+        // The shares the server currently publishes.
+        public Task Catalog(params string[] names) => PostCollectionPostgres.Sql(owner,
+            $$"""update public.sli_file_audit_smb_catalog set cached_shares='{{JsonSerializer.Serialize(
+                names.Select(name => new { Name = name, Path = @"C:\" + name }))}}'::jsonb""", ct);
+
+        private async Task<string> Text(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, owner);
+            return (string)(await command.ExecuteScalarAsync(ct))!;
+        }
+        private async Task<long> Revision() => long.Parse(
+            await Text("select policy_revision::text from public.sli_agents"), CultureInfo.InvariantCulture);
+        public async Task<JsonObject> Stored() =>
+            JsonNode.Parse(await Text("select file_audit::text from public.sli_agents"))!.AsObject();
+        public async Task<JsonObject?> Module() =>
+            JsonNode.Parse(await Text("select assigned_modules::text from public.sli_agents"))!.AsArray()
+                .OfType<JsonObject>().SingleOrDefault(module => module["module_id"]!.ToString() == "sli.file-audit");
+        public Task Consent(bool value) => PostCollectionPostgres.Sql(owner,
+            $$"""update public.sli_agents set collection_policy='{"manage_windows_audit":{{(value ? "true" : "false")}}}'""", ct);
+
+        public async Task<JsonObject> CheckIn()
         {
             await using var tx = await db.BeginTransactionAsync(ct);
-            await control.ChangeResources(db, tx, new JsonObject { ["agent_id"] = agent.ToString("D"),
-                ["source_instance_id"] = source, ["expected_revision"] = revision, ["action"] = action,
-                ["collection_scope_ids"] = new JsonArray(scope) }, principal, access, ct);
+            await using var locked = new NpgsqlCommand("select id from public.sli_agents for no key update", db, tx);
+            await locked.ExecuteScalarAsync(ct);
+            var result = await client.CheckInAsync(db, tx, identity, ct);
             await tx.CommitAsync(ct);
-            revision++;
+            return result;
         }
-        async Task<JsonObject> Stored()
+        // What the agent is told: whether to collect events, and as activity.
+        public async Task<(bool Events, bool Activity)> Answer()
         {
-            await using var command = new NpgsqlCommand("select file_audit::text from public.sli_agents", owner);
-            return JsonNode.Parse((string)(await command.ExecuteScalarAsync(ct))!)!.AsObject();
+            var result = await CheckIn();
+            var module = result["assigned_modules"]!.AsArray().OfType<JsonObject>()
+                .SingleOrDefault(item => item["module_id"]?.ToString() == "sli.file-audit");
+            return (module?["enabled"]?.GetValue<bool>() == true, result["file_audit_activity"]?.GetValue<bool>() == true);
         }
+        // A check-in after a command or a report must not touch the assignment.
+        private async Task QuietCheckIn()
+        {
+            long before = await Revision();
+            var module = (await Module())?.ToJsonString();
+            await CheckIn();
+            Assert.Equal(before, await Revision());
+            Assert.Equal(module, (await Module())?.ToJsonString());
+        }
+
+        private async Task Queue(NpgsqlTransaction tx, string action, string name, CapabilityDecisionSet? access) =>
+            await control.ChangeResources(db, tx, new JsonObject { ["agent_id"] = Agent.ToString("D"),
+                ["source_instance_id"] = Host.ToString("D"), ["expected_revision"] = await Revision(), ["action"] = action,
+                ["collection_scope_ids"] = new JsonArray(Scope(name)) }, new Principal("session", 1, "admin"),
+                access ?? new CapabilityDecisionSet(true, new HashSet<string>(), new HashSet<string>(), [],
+                    new Dictionary<string, JsonElement>()), ct);
+
+        public async Task Change(string action, string name, CapabilityDecisionSet? access = null)
+        {
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            {
+                await Queue(tx, action, name, access);
+                await tx.CommitAsync(ct);
+            }
+            await QuietCheckIn();
+        }
+
+        public async Task AcceptCurrent(CapabilityDecisionSet? access = null, bool quiet = true)
+        {
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            {
+                await control.AcceptCurrent(db, tx, new JsonObject { ["action"] = "accept_current", ["agent_id"] = Agent.ToString("D"),
+                    ["expected_revision"] = await Revision(), ["confirm"] = true,
+                    ["command_id"] = (await Stored())["request"]!["command"]!["command_id"]!.DeepClone() },
+                    new Principal("session", 1, "admin"), access ?? new CapabilityDecisionSet(true, new HashSet<string>(),
+                        new HashSet<string>(), [], new Dictionary<string, JsonElement>()), ct);
+                await tx.CommitAsync(ct);
+            }
+            if (quiet) await QuietCheckIn();
+        }
+
+        public async Task<string[]> RootsAfterRolledBack(string action, string name)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            await Queue(tx, action, name, null);
+            await using var read = new NpgsqlCommand("select file_audit#>>'{request,config,roots}' from public.sli_agents", db, tx);
+            var roots = JsonNode.Parse((string)(await read.ExecuteScalarAsync(ct))!)!.AsArray();
+            await tx.RollbackAsync(ct);
+            return roots.Select(root => root!["share_name"]!.ToString()).ToArray();
+        }
+
         // One agent report per folder, as the agent sends them.
-        async Task Report(string scope, string state = "verified")
+        public async Task Report(string name, string state = "verified", string reason = "inventory_limit", bool share = true)
         {
+            string scope = Scope(name);
             var request = (await Stored())["request"]!;
             var command = request["command"]!;
             var config = FileAuditPolicy.Parse(request["config"]!.AsObject());
             var root = config.Value["roots"]!.AsArray().Single(x => x!["collection_scope_id"]!.ToString() == scope)!;
             var one = config.Value.DeepClone().AsObject();
             one["roots"] = new JsonArray(root.DeepClone());
-            var masks = state != "verified" ? new JsonObject() : new JsonObject(FileAuditPolicy.Parse(one).RequiredMasks()
+            var masks = state == "failed" ? new JsonObject() : new JsonObject(FileAuditPolicy.Parse(one).RequiredMasks()
                 .Select(x => KeyValuePair.Create(x.Key, (JsonNode?)JsonValue.Create(x.Value))));
             string id = command["command_id"]!.ToString(), action = command["action"]!.ToString();
             var observed = Iso8601.Format(clock = clock.AddSeconds(1));
@@ -208,7 +793,7 @@ public sealed partial class FileAuditReportTests
                 ["scan_id"] = AuthAudit.Uuid5(id + scope + observed).ToString(), ["page_number"] = 0, ["has_more"] = false,
                 ["completeness"] = state == "verified" ? "complete" : "partial", ["unread_objects"] = 0,
                 ["share"] = new JsonObject { ["name"] = root["share_name"]!.DeepClone(), ["path"] = root["path"]!.DeepClone(),
-                    ["dacl"] = "", ["complete"] = true },
+                    ["dacl"] = "", ["complete"] = share },
                 ["local_groups"] = new JsonObject { ["complete"] = true, ["groups"] = new JsonArray() },
                 ["objects"] = new JsonArray(new JsonObject { ["path"] = root["path"]!.DeepClone(), ["object_id"] = "fixture",
                     ["object_type"] = "directory", ["owner_sid"] = "S-1-5-18", ["dacl"] = "", ["sacl"] = "",
@@ -223,60 +808,119 @@ public sealed partial class FileAuditReportTests
                 ["policy_revision"] = command["policy_revision"]!.DeepClone(), ["observed_at_utc"] = observed,
                 ["ownership_remaining"] = action == "apply", ["snapshots"] = new JsonArray(snapshot),
                 ["scopes"] = new JsonArray(new JsonObject { ["collection_scope_id"] = scope, ["state"] = state,
-                    ["reason_code"] = state == "verified" ? "ok" : "inventory_limit",
+                    ["reason_code"] = state == "verified" ? "ok" : reason,
                     ["required_masks"] = masks, ["actual_masks"] = masks.DeepClone() }),
             };
-            await using var tx = await db.BeginTransactionAsync(ct);
-            Assert.Equal("accepted", (await ingest.Ingest(db, tx, identity, report, ct, () => new MemoryStream()))["status"]!.ToString());
-            await tx.CommitAsync(ct);
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            {
+                Assert.Equal("accepted", (await ingest.Ingest(db, tx, identity, report, ct, () => new MemoryStream()))["status"]!.ToString());
+                await tx.CommitAsync(ct);
+            }
+            await QuietCheckIn();
         }
-        async Task<Dictionary<string, JsonObject>> Rows()
+
+        public async Task TurnOff(string name)
+        {
+            await Change("restore", name);
+            await Report(name);
+        }
+
+        // One signed permissions change from the folder, through intake and import.
+        public async Task<(bool Accepted, bool Imported)> Deliver(string name)
+        {
+            var (sample, packet, _) = AgentFileAuditValidatorTests.ActionPacket("permissions", 4670);
+            var at = DateTimeOffset.UtcNow.AddSeconds(-30);
+            at = at.AddTicks(-(at.Ticks % TimeSpan.TicksPerSecond));
+            string revision = (await Module())!["config"]!["policy_revision"]!.ToString();
+            var action = packet["records"]![0]!["payload"]!.DeepClone().AsObject();
+            int number = sequence + 1;
+            action["record_id"] = number;
+            action["computer_name"] = Host.ToString("D");
+            action["collection_scope_id"] = Scope(name);
+            action["path"] = @"C:\" + name + @"\item.txt";
+            foreach (var field in new[] { "time_created", "first_seen_utc", "last_seen_utc" }) action[field] = Iso8601.Format(at);
+            action["minute_utc"] = Iso8601.Format(at.AddSeconds(-at.Second));
+            var context = packet["context"]!.DeepClone().AsObject();
+            context["policy_revision"] = revision;
+            var generation = Host.ToString("D");
+            Cursor Position(int record) => record == 0 ? Cursor.Start("bookmark") : new Cursor("bookmark", new JsonObject {
+                ["record_id"] = record, ["bookmark"] = $"synthetic-{record}", ["generation"] = generation }.ToJsonString());
+            var body = CollectionPacket.Make(Host.ToString("D"), "Security", generation,
+                new JsonObject { ["after_record_id"] = number == 1 ? null : JsonValue.Create(number - 1), ["last_record_id"] = number },
+                [new PacketRecord("file_action", number, action)], "not_proven", context, at);
+            var signed = Packets.Make(new EcdsaPacketSigner(key), Agent.ToString("D"), number,
+                new Sample("sli.file-audit", Host.ToString("D"), sample.Channel, generation,
+                    Position(number - 1), Position(number), body, PolicyRevision: revision, LostCount: 0), at);
+            using var certificate = new CertificateRequest("CN=synthetic", key, HashAlgorithmName.SHA256)
+                .CreateSelfSigned(at.AddDays(-1), at.AddDays(1));
+            var time = TimeProvider.System;
+            var service = new AgentPacketService(time, new AgentInboxLimits(10000, 100000000, 10000, 100000000, 10000, 100000000, 1000000000),
+                new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, time));
+            JsonObject receipt;
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            {
+                await using var locked = new NpgsqlCommand("select id from public.sli_agents for no key update", db, tx);
+                await locked.ExecuteScalarAsync(ct);
+                receipt = await service.ReceiveAsync(db, tx, identity, certificate, signed.ToJson(), ct);
+                await tx.CommitAsync(ct);
+            }
+            if (!Receipt.IsDeliveryProof(signed.Envelope, receipt)) return (false, false);
+            sequence = number;
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            {
+                await AgentPolicyAssignments.MarkDisabledAsync(db, tx, 100, ct);
+                var step = await FileAuditInboxConsumer.ProcessNextAsync(db, tx, null, ct);
+                await tx.CommitAsync(ct);
+                Assert.True(step.Imported, step.PendingReason);
+                return (true, step.Imported);
+            }
+        }
+
+        // The laboratory case: the first folder verified, the second at the journal limit, the third as given.
+        public async Task ThreeFolders(string third)
+        {
+            await Change("apply", "T1133");
+            await Report("T1133");
+            await Change("apply", "T1145");
+            await Report("T1133");
+            await Report("T1145", "failed");
+            await Change("apply", "T1144");
+            await Report("T1133");
+            await Report("T1145", "failed");
+            if (third != "pending") await Report("T1144", third);
+        }
+
+        // What the laboratory was left with: restore verified, module off under a newer revision.
+        public async Task BrokenState()
+        {
+            await ThreeFolders("failed");
+            await TurnOff("T1144");
+            await PostCollectionPostgres.Sql(owner, """
+                update public.sli_agents set policy_revision=policy_revision+1,
+                    assigned_modules=jsonb_set(jsonb_set(assigned_modules,'{0,enabled}','false'),
+                        '{0,config,policy_revision}',to_jsonb((policy_revision+1)::text))
+                """, ct);
+            var state = await Stored();
+            Assert.Equal("restore", state["request"]!["command"]!["action"]!.ToString());
+            Assert.Equal("verified", state["state"]!.ToString());
+        }
+
+        public async Task<Dictionary<string, JsonObject>> Rows()
         {
             using var response = await web.Client.GetAsync("/api/v2/reports/file-audit.audit-state/data?source_kind=server", ct);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             return (await ReportFixture.Body(response))["items"]!.AsArray().OfType<JsonObject>()
                 .ToDictionary(row => row["share_name"]!.ToString());
         }
-        async Task<bool> EventsAccepted()
+
+        public async ValueTask DisposeAsync()
         {
-            await using var tx = await db.BeginTransactionAsync(ct);
-            return await AgentPolicyAssignments.FilePermissionsAllowedAsync(db, tx, agent, null, true, ct);
+            key.Dispose();
+            if (db is not null) await db.DisposeAsync();
+            if (web is not null) await web.DisposeAsync();
+            if (owner is not null) await owner.DisposeAsync();
+            await fixture.DisposeAsync();
         }
-        async Task TurnOff(string scope)
-        {
-            await Change("restore", scope);
-            await Report(scope);
-        }
-
-        await Change("apply", c);
-        await Report(c);
-        await Change("apply", a);
-        if (order != "old_agent") { await Report(c); await Report(a, "failed"); }
-        await Change("apply", b);
-        if (order != "old_agent") { await Report(c); await Report(a, "failed"); }
-
-        var (first, second) = order == "unanswered_first" ? (b, a) : (a, b);
-        var (kept, keptName) = order == "unanswered_first" ? (a, "A") : (b, "B");
-        await TurnOff(first);
-        var state = await Stored();
-        Assert.True(state["may_own_audit"]!.GetValue<bool>());
-        Assert.Equal("verified", state["permissions_retained"]![c]!["state"]!.ToString());
-        bool answered = order == "unanswered_first";
-        Assert.Equal(answered ? "failed" : "pending", state["permissions_retained"]![kept]!["state"]!.ToString());
-        var rows = await Rows();
-        Assert.Equal("error", rows[keptName]["audit_state"]!.ToString());
-        Assert.Equal(answered ? "inventory_limit" : null, rows[keptName]["audit_reason"]?.ToString());
-        Assert.True(rows[keptName]["audit_can_restore"]!.GetValue<bool>());
-        Assert.Equal("enabled", rows["C"]["audit_state"]!.ToString());
-        Assert.False(await EventsAccepted());
-
-        await TurnOff(second);
-        Assert.True((await Stored())["may_own_audit"]!.GetValue<bool>());
-        Assert.Equal("enabled", (await Rows())["C"]["audit_state"]!.ToString());
-        Assert.True(await EventsAccepted());
-
-        await TurnOff(c);
-        Assert.False((await Stored())["may_own_audit"]!.GetValue<bool>());
     }
 
     [Fact]
