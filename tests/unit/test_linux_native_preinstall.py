@@ -285,21 +285,15 @@ def test_postinst_stages_fresh_install_instead_of_starting_database():
 
 
 @pytest.mark.parametrize('has_directory', [True, False])
-def test_cleanup_waits_for_the_seal_of_an_interrupted_upgrade(debian_tree, has_directory):
+def test_cleanup_requires_recovery_seal(debian_tree, has_directory):
     recovery = debian_tree / 'var/lib/sli/recovery'
     runtimes = debian_tree / 'opt/sli/runtimes'
     recovery.mkdir(parents=True)
     runtimes.mkdir(parents=True)
-    unsealed = recovery / 'new'
-    marker = unsealed / 'native_upgrade.py'
     if has_directory:
-        unsealed.mkdir()
-        marker.write_text('# partial recovery copy\n')
-    pre.cleanup_recovery('new', recovery=recovery, runtimes=runtimes)
-    if has_directory:
-        assert marker.read_text() == '# partial recovery copy\n'
-    else:
-        assert not unsealed.exists()
+        (recovery / 'new').mkdir()
+    with pytest.raises(FileNotFoundError):
+        pre.cleanup_recovery('new', recovery=recovery, runtimes=runtimes)
 
 
 @pytest.mark.parametrize('case', ['broken_json', 'wrong_release'])
