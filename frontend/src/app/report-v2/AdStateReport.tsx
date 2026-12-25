@@ -37,7 +37,7 @@ const group = (row: Row) => row.qualification === "failed" || row.qualification 
   ? row.qualification : "not_evaluated";
 const outcome = (row: Row) => row.qualification === "failed" ? copy("deviation") : row.qualification === "passed" ? copy("passed")
   : row.qualification === "policy_not_defined" ? copy("no_requirement") : copy("filter.not_evaluated");
-const label = (row: Row) => row.control_id === "dc.sysvol" || row.control_id === "dc.netlogon"
+const label = (row: Row) => row.control_id === "dc.sysvol" || row.control_id === "dc.netlogon" || row.control_id === "dc.dns"
   ? t(`reports.v2.ad.infrastructure.controls.${row.control_id}.label`) : text(row.label) ?? EMPTY_VALUE;
 const objectName = (row: Row) => {
   const name = text(row.entity_type === "password_policy" ? row.domain_name : row.entity_name);

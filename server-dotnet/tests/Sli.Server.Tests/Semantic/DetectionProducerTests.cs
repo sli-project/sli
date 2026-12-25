@@ -148,7 +148,7 @@ public class DetectionProducerTests
             ct.ThrowIfCancellationRequested();Queries.Add(query);var p=args.ToDictionary(a=>a.Item1,a=>a.Item2);
             if(query.Contains("insert into public.semantic_qw_signals",StringComparison.Ordinal))Signals.TryAdd((string)p["id"]!,(JsonObject)((JsonObject)p["document"]!).DeepClone());
             else if(query.Contains("insert into public.semantic_risk_evaluation_jobs",StringComparison.Ordinal))Jobs.TryAdd(Convert.ToHexString((byte[])p["identity"]!),(Guid)p["job"]!);
-            else if(query.Contains("insert into public.semantic_t109_seen",StringComparison.Ordinal))Seen.Add((string)p["native"]!);
+            else if(query.Contains("insert into public.semantic_t109_seen",StringComparison.Ordinal))Seen.UnionWith((string[])p["natives"]!);
             else if(query.Contains("insert into public.semantic_t109_episodes",StringComparison.Ordinal)){
                 var row=Episodes.SingleOrDefault(r=>D.Text(r["key"])==(string)p["key"]!&&D.Text(r["episode"])==(string)p["episode"]!);if(row==null)Episodes.Add(new(){["key"]=(string)p["key"]!,["episode"]=(string)p["episode"]!,["first"]=D.Stamp((DateTimeOffset)p["first"]!),["last"]=D.Stamp((DateTimeOffset)p["last"]!),["anchor"]=((JsonNode)p["anchor"]!).DeepClone()});else{row["first"]=D.Stamp(new[]{D.Time(row["first"]),(DateTimeOffset)p["first"]!}.Min());row["last"]=D.Stamp(new[]{D.Time(row["last"]),(DateTimeOffset)p["last"]!}.Max());}
             }return Task.CompletedTask;

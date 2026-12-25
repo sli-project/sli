@@ -8797,6 +8797,7 @@
       {
         "key": "latest_change_at",
         "label": "Последнее изменение",
+        "label_en": "Last change",
         "kind": "datetime",
         "path": "latest_change_at",
         "field_categories": []
@@ -8804,6 +8805,7 @@
       {
         "key": "top_fact_rule",
         "label": "Выявленное правило",
+        "label_en": "Detected rule",
         "kind": "text",
         "path": "top_fact.rule",
         "field_categories": []
@@ -8811,6 +8813,7 @@
       {
         "key": "top_fact_severity",
         "label": "Важность",
+        "label_en": "Severity",
         "kind": "text",
         "path": "top_fact.severity",
         "field_categories": []
@@ -8818,6 +8821,7 @@
       {
         "key": "top_fact_paths",
         "label": "Разных путей",
+        "label_en": "Distinct paths",
         "kind": "number",
         "path": "top_fact.paths",
         "field_categories": []
@@ -8825,6 +8829,7 @@
       {
         "key": "top_fact_kind",
         "label": "Тип события",
+        "label_en": "Event type",
         "kind": "text",
         "path": "top_fact.kind",
         "field_categories": []
@@ -8832,6 +8837,7 @@
       {
         "key": "share_label",
         "label": "Шара",
+        "label_en": "Share",
         "kind": "text",
         "path": "share_label",
         "field_categories": []
@@ -8839,6 +8845,7 @@
       {
         "key": "path",
         "label": "Объект",
+        "label_en": "Object",
         "kind": "text",
         "path": "path",
         "field_categories": []
@@ -8846,6 +8853,7 @@
       {
         "key": "actions",
         "label": "Действий",
+        "label_en": "Actions",
         "kind": "number",
         "path": "actions",
         "field_categories": []
@@ -8853,6 +8861,7 @@
       {
         "key": "completeness",
         "label": "Снимок",
+        "label_en": "Snapshot",
         "kind": "state",
         "path": "completeness",
         "labels": {
@@ -8860,11 +8869,17 @@
           "partial": "Неполный",
           "failed": "Ошибка"
         },
+        "labels_en": {
+          "complete": "Complete",
+          "partial": "Partial",
+          "failed": "Error"
+        },
         "field_categories": []
       },
       {
         "key": "observed_at",
         "label": "Время",
+        "label_en": "Time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -8872,6 +8887,7 @@
       {
         "key": "source_name",
         "label": "Сервер",
+        "label_en": "Server",
         "kind": "text",
         "path": "source_name",
         "field_categories": []
@@ -8879,6 +8895,7 @@
       {
         "key": "share_name",
         "label": "Ресурс",
+        "label_en": "Resource",
         "kind": "text",
         "path": "share_name",
         "field_categories": []
@@ -8886,6 +8903,7 @@
       {
         "key": "permission_changes",
         "label": "Сохранённые события 4670",
+        "label_en": "Retained 4670 events",
         "kind": "number",
         "path": "permission_changes",
         "field_categories": []
@@ -8893,6 +8911,7 @@
       {
         "key": "permission_change_groups",
         "label": "Сохранённые группы 4670",
+        "label_en": "Retained 4670 groups",
         "kind": "number",
         "path": "permission_change_groups",
         "field_categories": []
@@ -8900,6 +8919,7 @@
       {
         "key": "permission_change_count_min",
         "label": "Событий в окне: минимум",
+        "label_en": "Events in window: minimum",
         "kind": "number",
         "path": "permission_change_count_min",
         "field_categories": []
@@ -8907,6 +8927,7 @@
       {
         "key": "permission_change_count_max",
         "label": "Событий в окне: максимум",
+        "label_en": "Events in window: maximum",
         "kind": "number",
         "path": "permission_change_count_max",
         "field_categories": []
@@ -8914,6 +8935,7 @@
       {
         "key": "permission_change_boundary_groups",
         "label": "Группы на границе окна",
+        "label_en": "Groups on window boundary",
         "kind": "number",
         "path": "permission_change_boundary_groups",
         "field_categories": []
@@ -8921,6 +8943,7 @@
       {
         "key": "first_permission_change",
         "label": "Первое наблюдение группы",
+        "label_en": "First group observation",
         "kind": "datetime",
         "path": "first_permission_change",
         "field_categories": []
@@ -8928,6 +8951,7 @@
       {
         "key": "last_permission_change",
         "label": "Последнее наблюдение группы",
+        "label_en": "Last group observation",
         "kind": "datetime",
         "path": "last_permission_change",
         "field_categories": []
@@ -8969,6 +8993,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -8976,6 +9001,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -8983,6 +9009,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -8990,6 +9017,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -8997,6 +9025,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -9004,6 +9033,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -9018,11 +9048,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -9349,6 +9392,7 @@
       {
         "key": "journal",
         "label": "Журнал",
+        "label_en": "Log",
         "kind": "text",
         "path": "journal",
         "field_categories": []
@@ -9356,6 +9400,7 @@
       {
         "key": "event_code",
         "label": "Код события",
+        "label_en": "Event ID",
         "kind": "number",
         "path": "event_code",
         "field_categories": []
@@ -9363,6 +9408,7 @@
       {
         "key": "outcome",
         "label": "Результат",
+        "label_en": "Outcome",
         "kind": "text",
         "path": "outcome",
         "field_categories": [],
@@ -9371,11 +9417,18 @@
           "failed": "Ошибка",
           "failure": "Ошибка",
           "denied": "Отказ"
+        },
+        "labels_en": {
+          "success": "Success",
+          "failed": "Error",
+          "failure": "Error",
+          "denied": "Denied"
         }
       },
       {
         "key": "observed_at",
         "label": "Время",
+        "label_en": "Time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -9383,6 +9436,7 @@
       {
         "key": "employee",
         "label": "Сотрудник",
+        "label_en": "Employee",
         "kind": "text",
         "path": "employee",
         "field_categories": []
@@ -9390,6 +9444,7 @@
       {
         "key": "client_ip",
         "label": "Клиент",
+        "label_en": "Client",
         "kind": "text",
         "path": "client_ip",
         "field_categories": []
@@ -9397,6 +9452,7 @@
       {
         "key": "path",
         "label": "Объект",
+        "label_en": "Object",
         "kind": "text",
         "path": "path",
         "field_categories": []
@@ -9404,6 +9460,7 @@
       {
         "key": "operation",
         "label": "Действие",
+        "label_en": "Action",
         "kind": "text",
         "path": "operation",
         "labels": {
@@ -9419,11 +9476,25 @@
           "access_check": "Проверка доступа",
           "unknown": "Неизвестно"
         },
+        "labels_en": {
+          "read": "Read",
+          "write": "Write",
+          "delete": "Delete",
+          "rename": "Rename",
+          "delete_right": "Delete access requested",
+          "permissions": "Permissions",
+          "share_change": "Share settings",
+          "audit_change": "Audit",
+          "access_denied": "Access denied",
+          "access_check": "Access check",
+          "unknown": "Unknown"
+        },
         "field_categories": []
       },
       {
         "key": "record_unit",
         "label": "Единица записи",
+        "label_en": "Record unit",
         "kind": "text",
         "path": "record_unit",
         "field_categories": [],
@@ -9433,11 +9504,19 @@
           "saved_event_group": "Сохранённая группа",
           "observed_object": "Объект",
           "file_burst": "Массовая операция"
+        },
+        "labels_en": {
+          "action_group": "Action group",
+          "normalized_action": "Action",
+          "saved_event_group": "Retained group",
+          "observed_object": "Object",
+          "file_burst": "Mass operation"
         }
       },
       {
         "key": "count",
         "label": "Событий",
+        "label_en": "Events",
         "kind": "number",
         "path": "count",
         "field_categories": []
@@ -9445,6 +9524,7 @@
       {
         "key": "first_seen_utc",
         "label": "Первое наблюдение группы",
+        "label_en": "First group observation",
         "kind": "datetime",
         "path": "first_seen_utc",
         "field_categories": []
@@ -9452,6 +9532,7 @@
       {
         "key": "last_seen_utc",
         "label": "Последнее наблюдение группы",
+        "label_en": "Last group observation",
         "kind": "datetime",
         "path": "last_seen_utc",
         "field_categories": []
@@ -9459,6 +9540,7 @@
       {
         "key": "aggregate_boundary",
         "label": "Граница периода",
+        "label_en": "Period boundary",
         "kind": "text",
         "path": "aggregate.boundary",
         "field_categories": [],
@@ -9466,11 +9548,17 @@
           "inside": "В периоде",
           "crosses": "На границе периода",
           "outside": "Вне периода"
+        },
+        "labels_en": {
+          "inside": "In period",
+          "crosses": "Crosses period boundary",
+          "outside": "Outside period"
         }
       },
       {
         "key": "aggregate_count_min",
         "label": "Событий в окне: минимум",
+        "label_en": "Events in window: minimum",
         "kind": "number",
         "path": "aggregate.count_min",
         "field_categories": []
@@ -9478,6 +9566,7 @@
       {
         "key": "aggregate_count_max",
         "label": "Событий в окне: максимум",
+        "label_en": "Events in window: maximum",
         "kind": "number",
         "path": "aggregate.count_max",
         "field_categories": []
@@ -9503,6 +9592,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -9510,6 +9600,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -9517,6 +9608,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -9524,6 +9616,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -9531,6 +9624,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -9538,6 +9632,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -9552,11 +9647,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -9841,6 +9949,7 @@
       {
         "key": "observation_count",
         "label": "Событий",
+        "label_en": "Events",
         "kind": "number",
         "path": "observation_count",
         "field_categories": []
@@ -9848,6 +9957,7 @@
       {
         "key": "threshold",
         "label": "Минимум объектов",
+        "label_en": "Minimum objects",
         "kind": "number",
         "path": "details.threshold",
         "field_categories": []
@@ -9855,6 +9965,7 @@
       {
         "key": "window_seconds",
         "label": "Окно, с",
+        "label_en": "Window, s",
         "kind": "number",
         "path": "details.window_seconds",
         "field_categories": []
@@ -9862,6 +9973,7 @@
       {
         "key": "employee",
         "label": "Сотрудник",
+        "label_en": "Employee",
         "kind": "text",
         "path": "employee",
         "field_categories": []
@@ -9869,6 +9981,7 @@
       {
         "key": "share_label",
         "label": "Шара",
+        "label_en": "Share",
         "kind": "text",
         "path": "share_label",
         "field_categories": []
@@ -9876,6 +9989,7 @@
       {
         "key": "operation",
         "label": "Действие",
+        "label_en": "Action",
         "kind": "text",
         "path": "operation",
         "labels": {
@@ -9890,11 +10004,24 @@
           "access_check": "Проверка доступа",
           "unknown": "Неизвестно"
         },
+        "labels_en": {
+          "read": "Read",
+          "write": "Write",
+          "delete": "Delete",
+          "rename": "Rename",
+          "delete_right": "Delete access requested",
+          "permissions": "Permissions",
+          "share_change": "Share settings",
+          "audit_change": "Audit",
+          "access_check": "Access check",
+          "unknown": "Unknown"
+        },
         "field_categories": []
       },
       {
         "key": "window_start",
         "label": "Начало окна",
+        "label_en": "Window start",
         "kind": "datetime",
         "path": "details.window_start",
         "field_categories": []
@@ -9902,6 +10029,7 @@
       {
         "key": "window_end",
         "label": "Конец окна",
+        "label_en": "Window end",
         "kind": "datetime",
         "path": "details.window_end",
         "field_categories": []
@@ -9909,6 +10037,7 @@
       {
         "key": "distinct_files",
         "label": "Разных файлов",
+        "label_en": "Distinct files",
         "kind": "number",
         "path": "details.distinct_files",
         "field_categories": []
@@ -9916,6 +10045,7 @@
       {
         "key": "files_per_minute",
         "label": "Файлов/мин",
+        "label_en": "Files/min",
         "kind": "number",
         "path": "files_per_minute",
         "field_categories": []
@@ -9941,6 +10071,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -9948,6 +10079,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -9955,6 +10087,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -9962,6 +10095,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -9969,6 +10103,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -9976,6 +10111,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -9990,11 +10126,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -10304,6 +10453,7 @@
       {
         "key": "observed_at",
         "label": "Время",
+        "label_en": "Time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -10311,6 +10461,7 @@
       {
         "key": "employee",
         "label": "Сотрудник",
+        "label_en": "Employee",
         "kind": "text",
         "path": "employee",
         "field_categories": []
@@ -10318,6 +10469,7 @@
       {
         "key": "path",
         "label": "Объект",
+        "label_en": "Object",
         "kind": "text",
         "path": "path",
         "field_categories": []
@@ -10325,6 +10477,7 @@
       {
         "key": "operation",
         "label": "Действие",
+        "label_en": "Action",
         "kind": "text",
         "path": "operation",
         "labels": {
@@ -10339,11 +10492,24 @@
           "access_check": "Проверка доступа",
           "unknown": "Неизвестно"
         },
+        "labels_en": {
+          "read": "Read",
+          "write": "Write",
+          "delete": "Delete",
+          "rename": "Rename",
+          "delete_right": "Delete access requested",
+          "permissions": "Permissions",
+          "share_change": "Share settings",
+          "audit_change": "Audit",
+          "access_check": "Access check",
+          "unknown": "Unknown"
+        },
         "field_categories": []
       },
       {
         "key": "correlation_state",
         "label": "Сопоставление",
+        "label_en": "Correlation",
         "kind": "state",
         "path": "correlation_state",
         "labels": {
@@ -10352,11 +10518,18 @@
           "partial": "Неполное",
           "ambiguous": "Неоднозначно"
         },
+        "labels_en": {
+          "not_attempted": "Not attempted",
+          "complete": "Correlated",
+          "partial": "Partial",
+          "ambiguous": "Ambiguous"
+        },
         "field_categories": []
       },
       {
         "key": "record_unit",
         "label": "Единица записи",
+        "label_en": "Record unit",
         "kind": "text",
         "path": "record_unit",
         "field_categories": [],
@@ -10366,11 +10539,19 @@
           "saved_event_group": "Сохранённая группа",
           "observed_object": "Объект",
           "file_burst": "Массовая операция"
+        },
+        "labels_en": {
+          "action_group": "Action group",
+          "normalized_action": "Action",
+          "saved_event_group": "Retained group",
+          "observed_object": "Object",
+          "file_burst": "Mass operation"
         }
       },
       {
         "key": "count",
         "label": "Событий в сохранённой группе",
+        "label_en": "Events in retained group",
         "kind": "number",
         "path": "count",
         "field_categories": []
@@ -10378,6 +10559,7 @@
       {
         "key": "first_seen_utc",
         "label": "Первое наблюдение группы",
+        "label_en": "First group observation",
         "kind": "datetime",
         "path": "first_seen_utc",
         "field_categories": []
@@ -10385,6 +10567,7 @@
       {
         "key": "last_seen_utc",
         "label": "Последнее наблюдение группы",
+        "label_en": "Last group observation",
         "kind": "datetime",
         "path": "last_seen_utc",
         "field_categories": []
@@ -10392,6 +10575,7 @@
       {
         "key": "aggregate_boundary",
         "label": "Граница периода",
+        "label_en": "Period boundary",
         "kind": "text",
         "path": "aggregate.boundary",
         "field_categories": [],
@@ -10399,11 +10583,17 @@
           "inside": "В периоде",
           "crosses": "На границе периода",
           "outside": "Вне периода"
+        },
+        "labels_en": {
+          "inside": "In period",
+          "crosses": "Crosses period boundary",
+          "outside": "Outside period"
         }
       },
       {
         "key": "aggregate_count_min",
         "label": "Событий в окне: минимум",
+        "label_en": "Events in window: minimum",
         "kind": "number",
         "path": "aggregate.count_min",
         "field_categories": []
@@ -10411,6 +10601,7 @@
       {
         "key": "aggregate_count_max",
         "label": "Событий в окне: максимум",
+        "label_en": "Events in window: maximum",
         "kind": "number",
         "path": "aggregate.count_max",
         "field_categories": []
@@ -10436,6 +10627,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -10443,6 +10635,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -10450,6 +10643,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -10457,6 +10651,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -10464,6 +10659,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -10471,6 +10667,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -10485,11 +10682,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -10782,6 +10992,7 @@
       {
         "key": "source_name",
         "label": "Сервер",
+        "label_en": "Server",
         "kind": "text",
         "path": "source_name",
         "field_categories": []
@@ -10789,6 +11000,7 @@
       {
         "key": "share_name",
         "label": "Ресурс",
+        "label_en": "Resource",
         "kind": "text",
         "path": "share_name",
         "field_categories": []
@@ -10796,6 +11008,7 @@
       {
         "key": "outcome",
         "label": "Результат",
+        "label_en": "Outcome",
         "kind": "text",
         "path": "outcome",
         "field_categories": [],
@@ -10804,11 +11017,18 @@
           "failed": "Ошибка",
           "failure": "Ошибка",
           "denied": "Отказ"
+        },
+        "labels_en": {
+          "success": "Success",
+          "failed": "Error",
+          "failure": "Error",
+          "denied": "Denied"
         }
       },
       {
         "key": "journal",
         "label": "Журнал",
+        "label_en": "Log",
         "kind": "text",
         "path": "journal",
         "field_categories": []
@@ -10816,6 +11036,7 @@
       {
         "key": "event_code",
         "label": "Код события",
+        "label_en": "Event ID",
         "kind": "number",
         "path": "event_code",
         "field_categories": []
@@ -10823,6 +11044,7 @@
       {
         "key": "observed_at",
         "label": "Время",
+        "label_en": "Time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -10830,6 +11052,7 @@
       {
         "key": "employee",
         "label": "Сотрудник",
+        "label_en": "Employee",
         "kind": "text",
         "path": "employee",
         "field_categories": []
@@ -10837,6 +11060,7 @@
       {
         "key": "client_ip",
         "label": "Клиент",
+        "label_en": "Client",
         "kind": "text",
         "path": "client_ip",
         "field_categories": []
@@ -10844,6 +11068,7 @@
       {
         "key": "path",
         "label": "Объект",
+        "label_en": "Object",
         "kind": "text",
         "path": "path",
         "field_categories": []
@@ -10851,6 +11076,7 @@
       {
         "key": "denial_layer",
         "label": "Уровень",
+        "label_en": "Layer",
         "kind": "text",
         "path": "denial_layer",
         "labels": {
@@ -10858,11 +11084,17 @@
           "ntfs": "NTFS",
           "unknown": "Неизвестно"
         },
+        "labels_en": {
+          "smb": "SMB",
+          "ntfs": "NTFS",
+          "unknown": "Unknown"
+        },
         "field_categories": []
       },
       {
         "key": "access_mask",
         "label": "Право",
+        "label_en": "Right",
         "kind": "code",
         "path": "access_mask",
         "field_categories": []
@@ -10888,6 +11120,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -10895,6 +11128,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -10902,6 +11136,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -10909,6 +11144,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -10916,6 +11152,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -10923,6 +11160,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -10937,11 +11175,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -11234,6 +11485,7 @@
       {
         "key": "source_name",
         "label": "Сервер",
+        "label_en": "Server",
         "kind": "text",
         "path": "source_name",
         "field_categories": []
@@ -11241,6 +11493,7 @@
       {
         "key": "share_name",
         "label": "Ресурс",
+        "label_en": "Resource",
         "kind": "text",
         "path": "share_name",
         "field_categories": []
@@ -11248,6 +11501,7 @@
       {
         "key": "schedule_timezone",
         "label": "Часовой пояс расписания",
+        "label_en": "Schedule time zone",
         "kind": "text",
         "path": "schedule_timezone",
         "field_categories": []
@@ -11255,6 +11509,7 @@
       {
         "key": "local_time",
         "label": "Местное время",
+        "label_en": "Local time",
         "kind": "text",
         "path": "details.local_time",
         "field_categories": []
@@ -11262,6 +11517,7 @@
       {
         "key": "observed_at",
         "label": "Время",
+        "label_en": "Time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -11269,6 +11525,7 @@
       {
         "key": "employee",
         "label": "Сотрудник",
+        "label_en": "Employee",
         "kind": "text",
         "path": "employee",
         "field_categories": []
@@ -11276,6 +11533,7 @@
       {
         "key": "path",
         "label": "Объект",
+        "label_en": "Object",
         "kind": "text",
         "path": "path",
         "field_categories": []
@@ -11283,6 +11541,7 @@
       {
         "key": "operation",
         "label": "Действие",
+        "label_en": "Action",
         "kind": "text",
         "path": "operation",
         "labels": {
@@ -11296,6 +11555,18 @@
           "audit_change": "Аудит",
           "access_check": "Проверка доступа",
           "unknown": "Неизвестно"
+        },
+        "labels_en": {
+          "read": "Read",
+          "write": "Write",
+          "delete": "Delete",
+          "rename": "Rename",
+          "delete_right": "Delete access requested",
+          "permissions": "Permissions",
+          "share_change": "Share settings",
+          "audit_change": "Audit",
+          "access_check": "Access check",
+          "unknown": "Unknown"
         },
         "field_categories": []
       }
@@ -11320,6 +11591,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -11327,6 +11599,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -11334,6 +11607,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -11341,6 +11615,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -11348,6 +11623,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -11355,6 +11631,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -11369,11 +11646,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -11681,6 +11971,7 @@
       {
         "key": "path",
         "label": "Объект",
+        "label_en": "Object",
         "kind": "text",
         "path": "path",
         "field_categories": []
@@ -11688,6 +11979,7 @@
       {
         "key": "employee",
         "label": "Сотрудник",
+        "label_en": "Employee",
         "kind": "text",
         "path": "employee",
         "field_categories": []
@@ -11695,6 +11987,7 @@
       {
         "key": "rule_code",
         "label": "Причина проверки",
+        "label_en": "Review reason",
         "kind": "text",
         "path": "rule_code",
         "labels": {
@@ -11703,11 +11996,18 @@
           "file-audit.disabled-account-rights": "Учётка отключена",
           "file-audit.acl-review": "Требуется проверка"
         },
+        "labels_en": {
+          "file-audit.broad-write": "Broad group",
+          "file-audit.direct-user-rights": "Direct assignment",
+          "file-audit.disabled-account-rights": "Disabled account",
+          "file-audit.acl-review": "Review required"
+        },
         "field_categories": []
       },
       {
         "key": "share_mask",
         "label": "SMB",
+        "label_en": "SMB",
         "kind": "code",
         "path": "details.share_mask",
         "field_categories": []
@@ -11715,6 +12015,7 @@
       {
         "key": "ntfs_mask",
         "label": "NTFS",
+        "label_en": "NTFS",
         "kind": "code",
         "path": "details.ntfs_mask",
         "field_categories": []
@@ -11722,6 +12023,7 @@
       {
         "key": "source_name",
         "label": "Сервер",
+        "label_en": "Server",
         "kind": "text",
         "path": "source_name",
         "field_categories": []
@@ -11729,6 +12031,7 @@
       {
         "key": "share_name",
         "label": "Ресурс",
+        "label_en": "Resource",
         "kind": "text",
         "path": "share_name",
         "field_categories": []
@@ -11736,6 +12039,7 @@
       {
         "key": "object_type",
         "label": "Тип объекта",
+        "label_en": "Object type",
         "kind": "text",
         "path": "object_type",
         "field_categories": [],
@@ -11743,11 +12047,17 @@
           "directory": "Папка",
           "file": "Файл",
           "share": "Шара"
+        },
+        "labels_en": {
+          "directory": "Folder",
+          "file": "File",
+          "share": "Share"
         }
       },
       {
         "key": "owner_sid",
         "label": "Владелец (SID)",
+        "label_en": "Owner (SID)",
         "kind": "text",
         "path": "owner_sid",
         "field_categories": []
@@ -11755,6 +12065,7 @@
       {
         "key": "snapshot_id",
         "label": "Идентификатор снимка",
+        "label_en": "Snapshot ID",
         "kind": "text",
         "path": "snapshot_id",
         "field_categories": []
@@ -11762,6 +12073,7 @@
       {
         "key": "observed_at",
         "label": "Время снимка",
+        "label_en": "Snapshot time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -11769,6 +12081,7 @@
       {
         "key": "completeness",
         "label": "Полнота страницы снимка",
+        "label_en": "Snapshot page completeness",
         "kind": "text",
         "path": "completeness",
         "field_categories": [],
@@ -11776,11 +12089,17 @@
           "complete": "Полный",
           "partial": "Неполный",
           "failed": "Ошибка"
+        },
+        "labels_en": {
+          "complete": "Complete",
+          "partial": "Partial",
+          "failed": "Error"
         }
       },
       {
         "key": "record_unit",
         "label": "Единица записи",
+        "label_en": "Record unit",
         "kind": "text",
         "path": "record_unit",
         "field_categories": [],
@@ -11790,6 +12109,13 @@
           "saved_event_group": "Сохранённая группа",
           "observed_object": "Объект",
           "file_burst": "Массовая операция"
+        },
+        "labels_en": {
+          "action_group": "Action group",
+          "normalized_action": "Action",
+          "saved_event_group": "Retained group",
+          "observed_object": "Object",
+          "file_burst": "Mass operation"
         }
       }
     ],
@@ -11810,6 +12136,7 @@
           {
             "key": "share_label",
             "label": "Шара",
+            "label_en": "Share",
             "kind": "text",
             "path": "share_label",
             "field_categories": []
@@ -11817,6 +12144,7 @@
           {
             "key": "subject_sid",
             "label": "Группа",
+            "label_en": "Group",
             "kind": "text",
             "path": "subject_sid",
             "field_categories": []
@@ -11824,6 +12152,7 @@
           {
             "key": "smb_mask",
             "label": "SMB",
+            "label_en": "SMB",
             "kind": "code",
             "path": "smb_mask",
             "field_categories": []
@@ -11831,6 +12160,7 @@
           {
             "key": "ntfs_mask",
             "label": "NTFS",
+            "label_en": "NTFS",
             "kind": "code",
             "path": "ntfs_mask",
             "field_categories": []
@@ -11838,6 +12168,7 @@
           {
             "key": "observed_at",
             "label": "Снимок",
+            "label_en": "Snapshot",
             "kind": "datetime",
             "path": "observed_at",
             "field_categories": []
@@ -11871,6 +12202,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -11878,6 +12210,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -11885,6 +12218,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -11892,6 +12226,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -11899,6 +12234,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -11906,6 +12242,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -11920,11 +12257,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []
@@ -12214,6 +12564,7 @@
       {
         "key": "share_label",
         "label": "Шара",
+        "label_en": "Share",
         "kind": "text",
         "path": "share_label",
         "field_categories": []
@@ -12221,6 +12572,7 @@
       {
         "key": "folders_with_read_audit",
         "label": "Папки с аудитом чтения",
+        "label_en": "Folders with read auditing",
         "kind": "number",
         "path": "folders_with_read_audit",
         "field_categories": []
@@ -12228,6 +12580,7 @@
       {
         "key": "delivery_state",
         "label": "Последний пакет",
+        "label_en": "Latest packet",
         "kind": "state",
         "path": "delivery_state",
         "labels": {
@@ -12236,11 +12589,18 @@
           "pending_import": "Ожидает импорта",
           "imported": "Импортирован"
         },
+        "labels_en": {
+          "unknown": "Unknown",
+          "not_received": "Not received",
+          "pending_import": "Pending import",
+          "imported": "Imported"
+        },
         "field_categories": []
       },
       {
         "key": "delivery_received_at",
         "label": "Последний приём пакета",
+        "label_en": "Latest packet received",
         "kind": "datetime",
         "path": "delivery_received_at",
         "field_categories": []
@@ -12248,6 +12608,7 @@
       {
         "key": "delivery_imported_at",
         "label": "Импорт принятого пакета",
+        "label_en": "Received packet imported",
         "kind": "datetime",
         "path": "delivery_imported_at",
         "field_categories": []
@@ -12255,6 +12616,7 @@
       {
         "key": "delivery_record_id",
         "label": "Принятый RecordID",
+        "label_en": "Received RecordID",
         "kind": "number",
         "path": "delivery_record_id",
         "field_categories": []
@@ -12262,6 +12624,7 @@
       {
         "key": "unread_objects",
         "label": "Не прочитано",
+        "label_en": "Unread objects",
         "kind": "number",
         "path": "unread_objects",
         "field_categories": []
@@ -12269,6 +12632,7 @@
       {
         "key": "audit_state",
         "label": "Аудит",
+        "label_en": "Audit",
         "kind": "state",
         "path": "audit_state",
         "labels": {
@@ -12278,11 +12642,19 @@
           "blocked": "Заблокировано",
           "failed": "Ошибка"
         },
+        "labels_en": {
+          "pending": "Pending",
+          "verified": "Verified",
+          "partial": "Partial",
+          "blocked": "Blocked",
+          "failed": "Error"
+        },
         "field_categories": []
       },
       {
         "key": "observed_at",
         "label": "Время",
+        "label_en": "Time",
         "kind": "datetime",
         "path": "observed_at",
         "field_categories": []
@@ -12308,6 +12680,7 @@
         {
           "key": "reference",
           "label": "Ссылка",
+          "label_en": "Reference",
           "kind": "code",
           "path": "reference",
           "field_categories": []
@@ -12315,6 +12688,7 @@
         {
           "key": "event_id",
           "label": "Событие",
+          "label_en": "Event",
           "kind": "number",
           "path": "event_id",
           "field_categories": []
@@ -12322,6 +12696,7 @@
         {
           "key": "record_id",
           "label": "Запись",
+          "label_en": "Write",
           "kind": "number",
           "path": "record_id",
           "field_categories": []
@@ -12329,6 +12704,7 @@
         {
           "key": "generation",
           "label": "Поколение",
+          "label_en": "Generation",
           "kind": "code",
           "path": "generation",
           "field_categories": []
@@ -12336,6 +12712,7 @@
         {
           "key": "path",
           "label": "Объект",
+          "label_en": "Object",
           "kind": "text",
           "path": "path",
           "field_categories": []
@@ -12343,6 +12720,7 @@
         {
           "key": "operation",
           "label": "Действие",
+          "label_en": "Action",
           "kind": "text",
           "path": "operation",
           "labels": {
@@ -12357,11 +12735,24 @@
             "access_check": "Проверка доступа",
             "unknown": "Неизвестно"
           },
+          "labels_en": {
+            "read": "Read",
+            "write": "Write",
+            "delete": "Delete",
+            "rename": "Rename",
+            "delete_right": "Delete access requested",
+            "permissions": "Permissions",
+            "share_change": "Share settings",
+            "audit_change": "Audit",
+            "access_check": "Access check",
+            "unknown": "Unknown"
+          },
           "field_categories": []
         },
         {
           "key": "payload_sha256",
           "label": "SHA-256",
+          "label_en": "SHA-256",
           "kind": "code",
           "path": "payload_sha256",
           "field_categories": []

@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { localeRuntime, setLocale } from "../../i18n";
 import { en } from "../../i18n/en";
 import { ru } from "../../i18n/ru";
+import { formatNumber } from "../../shared/format";
 import { buildChartOption, type ChartSpec } from "../../design-system/Chart";
 import { ProblemsTrend } from "./ProblemsTrend";
 
@@ -133,4 +134,56 @@ it("computes controller packet age from setup checked_at_utc under opposite brow
       severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>
   </QueryClientProvider>);
   expect(screen.getByText("DC-01").closest("tr")!.textContent).toContain("—");
+});
+
+it.each(["ru", "en"] as const)("pluralizes event counts for top objects in %s", (locale) => {
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale(locale);
+  const counts = { critical: 0, high: 1, medium: 0, low: 0 };
+  const from = "2026-11-21T00:00:00Z";
+  const top_objects = [
+    { name: "obj-1", events: 1, count: 1, severity: "high" as const },
+    { name: "obj-2", events: 2, count: 1, severity: "high" as const },
+    { name: "obj-5", events: 5, count: 1, severity: "high" as const },
+    { name: "obj-many", events: 221381, count: 1, severity: "high" as const },
+  ];
+  render(<ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T01:00:00Z",
+    kinds: [], open_by_severity: counts, top_objects,
+    items: [{ at: from, kinds: {}, new_by_severity: counts, new_by_kind: {}, ...counts }],
+  }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
+    severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>);
+
+  const sub = (name: string) => screen.getByRole("button", { name: new RegExp(name) }).querySelector(".sli-ds-top-row__sub")!.textContent!;
+  if (locale === "ru") {
+    expect(sub("obj-1")).toContain(`${formatNumber(1)} событие`);
+    expect(sub("obj-2")).toContain(`${formatNumber(2)} события`);
+    expect(sub("obj-5")).toContain(`${formatNumber(5)} событий`);
+    expect(sub("obj-many")).toContain(`${formatNumber(221381)} событие`);
+  } else {
+    expect(sub("obj-1")).toContain(`${formatNumber(1)} event`);
+    expect(sub("obj-1")).not.toContain("events");
+    expect(sub("obj-2")).toContain(`${formatNumber(2)} events`);
+    expect(sub("obj-5")).toContain(`${formatNumber(5)} events`);
+    expect(sub("obj-many")).toContain(`${formatNumber(221381)} events`);
+  }
+});
+
+it("fills severity bars relative to the highest open count", () => {
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale("ru");
+  const from = "2026-11-21T00:00:00Z";
+  const open_by_severity = { critical: 2, high: 9, medium: 0, low: 1 };
+  const { container } = render(<ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T01:00:00Z",
+    kinds: [], open_by_severity,
+    items: [{ at: from, kinds: {}, new_by_severity: open_by_severity, new_by_kind: {}, ...open_by_severity }],
+  }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
+    severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>);
+
+  const barWidth = (sev: string) => {
+    const fill = container.querySelector<HTMLElement>(`.sli-ds-sev-row[data-sev="${sev}"] .sli-ds-sev-row__bar-track > span`);
+    return fill ? parseFloat(fill.style.width) : NaN;
+  };
+  expect(barWidth("high")).toBe(100);
+  expect(barWidth("medium")).toBe(0);
+  expect(barWidth("critical")).toBeGreaterThan(barWidth("low"));
 });

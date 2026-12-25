@@ -89,13 +89,38 @@ public static class FileAuditInboxConsumer
         }
         // Keep the verified raw journal-clear receipt and inbox evidence without creating a file action.
         if(!config.Workstation && body["context"]?["read_error"]?.GetValue<string>()=="file_audit_journal_gap"
-            && rows.Count==1 && rows[0]?["event_id"]?.GetValue<int>()==1102) return;
+            && rows.Count==1 && rows[0]?["event_id"]?.GetValue<int>()==1102) {
+            await ForgetRulesBlockedAsync(db,tx,packet,envelope,ct);
+            return;
+        }
         if(body["records"]!.AsArray().Any(r=>r?["format"]?.GetValue<string>()!="file_action"))
             throw new FileAuditPending("agent_packet_attestation_invalid");
         await using var write=new NpgsqlCommand("select public.write_file_actions389(@packet,@rows)",db,tx) { CommandTimeout=0 };
         write.Parameters.AddWithValue("packet",packet);
         write.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,rows.ToJsonString());
         await write.ExecuteNonQueryAsync(ct);
+        await ForgetRulesBlockedAsync(db,tx,packet,envelope,ct);
+    }
+
+    // A packet the rules did not answer for, such as a quiet server's, still ends the block once
+    // no other packet of the generation waits to be imported.
+    private static async Task ForgetRulesBlockedAsync(NpgsqlConnection db,NpgsqlTransaction tx,Guid packet,Envelope envelope,CancellationToken ct)
+    {
+        await using var command=new NpgsqlCommand("""
+            update public.sli_agents set file_audit=file_audit-'rules_blocked_since'
+            where id=@agent and file_audit ? 'rules_blocked_since' and not exists(
+                select 1 from public.sli_agent_packet_inbox i
+                where md5(i.envelope->>'agent_id')=md5(@agent_text) and i.envelope->>'agent_id'=@agent_text
+                  and i.envelope->>'module_id'='sli.file-audit'
+                  and md5(i.envelope->>'generation')=md5(@generation) and i.envelope->>'generation'=@generation
+                  and i.imported_at is null and i.module_disabled_at is null and i.packet_id<>@packet
+                  and not exists(select 1 from public.sli_agent_packet_quarantine q where q.packet_id=i.packet_id))
+            """,db,tx);
+        command.Parameters.AddWithValue("agent",Guid.Parse(envelope.AgentId));
+        command.Parameters.AddWithValue("agent_text",envelope.AgentId);
+        command.Parameters.AddWithValue("generation",envelope.Generation);
+        command.Parameters.AddWithValue("packet",packet);
+        await command.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task ImportActivityAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid packet,
@@ -151,13 +176,17 @@ public static class FileAuditInboxConsumer
         var calendar = actionRows.Length == 0 ? null : await InstallationSettings.ReadWorkingTimeAsync(db, tx, ct);
         var ruleResults = new Dictionary<string,JsonNode>(StringComparer.Ordinal);
         var seconds = policy.Number("mass_operation_seconds");
+        // Any hour of the packet that the rules could not count marks the agent.
+        bool? blocked = null;
         foreach (var hour in actionRows.GroupBy(row => AgentAdDcUtc.Parse(Text(row["observed_at"])).UtcTicks / TimeSpan.TicksPerHour))
         {
             var first = hour.Min(row => AgentAdDcUtc.Parse(Text(row["observed_at"])));
             var last = hour.Max(row => AgentAdDcUtc.Parse(Text(row["observed_at"])));
             var context = (await Run("select sli_plugin_file_audit.rule_context(@agent,@packet,@start,@end)::text",
                 ("start", first.AddSeconds(-seconds)), ("end", last)))!;
-            if (!context["complete"]!.GetValue<bool>())
+            bool incomplete = !context["complete"]!.GetValue<bool>();
+            blocked = blocked is true || incomplete;
+            if (incomplete)
             {
                 LogFileRuleEvaluation(0,0,"incomplete_coverage");
                 continue;
@@ -182,6 +211,19 @@ public static class FileAuditInboxConsumer
                 : evaluation.MissingKinds ? "incomplete_coverage"
                 : evaluation.DistinctFiles < policy.Number("mass_operation_files") ? "below_threshold" : "outside_window", crawls.Values);
         }
+        // System status reports rules that cannot count since the first such answer.
+        if (blocked is true)
+            await Run("""
+                update public.sli_agents set file_audit=jsonb_set(file_audit,'{rules_blocked_since}',
+                    to_jsonb(to_char(clock_timestamp() at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+                where id=@agent and not file_audit ? 'rules_blocked_since'
+                """);
+        else if (blocked is false)
+            await Run("""
+                update public.sli_agents set file_audit=file_audit-'rules_blocked_since'
+                where id=@agent and file_audit ? 'rules_blocked_since'
+                """);
+        else await ForgetRulesBlockedAsync(db, tx, packet, envelope, ct);
         if (ruleResults.Count != 0)
             await Run("select sli_plugin_file_audit.publish_rules(@agent,@packet,null,@results)",
                 ("results", new JsonArray(ruleResults.Values.ToArray())));

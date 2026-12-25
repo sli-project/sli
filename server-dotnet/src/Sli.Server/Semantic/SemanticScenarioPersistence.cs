@@ -199,13 +199,16 @@ internal sealed partial class SemanticProduction
         var result = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding0, ct, job)).SingleOrDefault();
         if (result is null || result.Text("evaluation_mode") != "enabled" || result.Text("conclusion_state") != "observed" || result.Text("scenario_id") != sid.ToString() || !result.Flag("policy_admitted")) throw new InvalidOperationException("finding_requires_enabled_observed_result");
         bool passwordThreshold = p.PasswordThresholdFacts is not null;
+        // An operation can hold thousands of objects. Each job verifies and links its own
+        // event; the earlier ones were verified and linked by their jobs.
+        bool saclOperation = p.Policy.Source == "qw_signal" && p.Policy.Selector == Detections.DcAuditEvents.Sacl;
         string? findingFirst = scenario.Text("first_seen_utc"), findingLast = scenario.Text("last_seen_utc");
         if (!passwordThreshold)
         {
             await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding3, ct, sid);
             var contributions = await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding4, ct, sid);
             if (contributions.Count == 0 || contributions.Any(x => !x.Flag("admitted") || x.Text("lifecycle_status") is not ("shadow" or "enabled") || string.IsNullOrEmpty(x.Text("policy_sha256")) || x.Text("policy_sha256") != x.Text("definition_sha256"))) throw new InvalidOperationException("finding_contributions_not_admitted");
-            await VerifyNative(session, await ScenarioNative(session, sid, ct, p.TaskProof), ct, p.TaskProof);
+            await VerifyNative(session, saclOperation ? p.Native : await ScenarioNative(session, sid, ct, p.TaskProof), ct, p.TaskProof);
         }
         string fingerprint = "semantic:" + scenario.Text("scenario_key"), rule = "semantic." + scenario.Text("scenario_kind"); var strict = scenario["strict_keys_json"]!.AsObject(); string? actor = strict.Text("actor") ?? strict.Text("session_principal"), target = strict.Text("target_entity") ?? strict.Text("container_entity"), source = strict.Text("source_host") ?? strict.Text("source_ip");
         if (p.WorkstationFacts is { } workstation)
@@ -283,7 +286,7 @@ internal sealed partial class SemanticProduction
         }
         else
         {
-            var native = await ScenarioNative(session, sid, ct, p.TaskProof); await VerifyNative(session, native, ct, p.TaskProof);
+            var native = saclOperation ? p.Native : await ScenarioNative(session, sid, ct, p.TaskProof); await VerifyNative(session, native, ct, p.TaskProof);
             foreach (var reference in native)
             {
                 var scope = reference!["scope"]!;
@@ -320,6 +323,9 @@ internal sealed partial class SemanticProduction
             };
             await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding10, ct, id, type, pair.Value!.ToString(), pair.Key, id, type, pair.Value.ToString(), pair.Key);
         }
+        if (saclOperation && (await session.QueryAsync(
+            "select to_regprocedure('public.folder_audit_objects752(bigint)') is not null as available", ct)).Single().Flag("available"))
+            await NameOperationTarget(session, id, ct);
         var evidence = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding11, ct, id, id)).Single()!;
         if (evidence.Number("count") <= 0) throw new InvalidOperationException("finding_without_exact_evidence");
         int findingEvidenceCount = disabledAttempts ?? (int)evidence.Number("count");
@@ -386,6 +392,20 @@ internal sealed partial class SemanticProduction
         }
         await RecordFindingIdentitySupersessions(session, sid, id, ct);
         return created.Count > 0;
+    }
+
+    // The problem of an SACL operation is named after one of its objects, whatever job came first.
+    private static async Task NameOperationTarget(ISemanticSession session, long finding, CancellationToken ct)
+    {
+        var first = (await session.QueryAsync("select public.folder_audit_objects752($1)->>'first' as first", ct, finding))
+            .Single().Text("first");
+        if (first is null) return;
+        await session.QueryAsync("update public.findings set target=$2 where id=$1 and target is distinct from $2", ct, finding, first);
+        await session.QueryAsync("""
+            insert into public.finding_entities(finding_id,entity_type,display_name,entity_role)
+            select $1,'object',$2,'target_entity' where not exists(select 1 from public.finding_entities
+                where finding_id=$1 and entity_role='target_entity' and display_name=$2)
+            """, ct, finding, first);
     }
 
     private static async Task<string?> CampaignFingerprint(ISemanticSession session, Guid job, CancellationToken ct)

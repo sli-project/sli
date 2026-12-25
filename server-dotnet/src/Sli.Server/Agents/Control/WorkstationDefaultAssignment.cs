@@ -45,6 +45,21 @@ internal static class WorkstationDefaultAssignment
         check.Parameters.AddWithValue("actor", Actor);
         check.Parameters.AddWithValue("agent", agent["id"]!.ToString());
         if (await check.ExecuteScalarAsync(ct) is not true) return false;
+        // A new revision would disable accepted packets not imported yet (MarkDisabledAsync), so wait for the
+        // consumer. A packet that a later one of the stream overtook is stuck and does not hold the change back.
+        // "offset 0" keeps the later-packet probe a per-row walk of the (received_at,packet_id) index.
+        await using var pending = new NpgsqlCommand("""
+            select exists(select 1 from sli_agent_packet_inbox i
+                where i.imported_at is null and i.module_disabled_at is null
+                    and i.envelope->>'agent_id'=@agent and i.envelope->>'module_id'='sli.workstations'
+                    and not exists(select 1 from sli_agent_packet_quarantine q where q.packet_id=i.packet_id)
+                    and not exists(select 1 from sli_agent_packet_inbox later
+                        where (later.received_at,later.packet_id)>(i.received_at,i.packet_id) and later.imported_at is not null
+                            and later.envelope->>'agent_id'=@agent and later.envelope->>'module_id'='sli.workstations'
+                        offset 0))
+            """, db, tx);
+        pending.Parameters.AddWithValue("agent", agent["id"]!.ToString());
+        if (await pending.ExecuteScalarAsync(ct) is true) return false;
         await new AgentModuleAssignmentService(audit).AssignAsync(db, tx, JsonSerializer.SerializeToElement(new
         {
             agent_id = agent["id"], expected_revision = agent["policy_revision"], module_id = WorkstationsModule.ModuleId,

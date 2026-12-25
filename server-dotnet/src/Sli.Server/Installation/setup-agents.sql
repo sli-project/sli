@@ -33,6 +33,7 @@ select a.id::text, a.host_id::text, a.instance_name, a.status, a.last_seen,
            and a.file_audit #>> '{request,config,source_kind}' is distinct from 'workstation'
            and jsonb_path_exists(a.file_audit, '$.scopes.* ? (@.state == "blocked" && (@.reason_code == "restore_conflict" || @.reason_code == "policy_blocked"))')
            as file_audit_blocked,
+       a.file_audit->>'rules_blocked_since' as file_rules_blocked_since,
        a.windows_audit, a.rights_probe->'eventlog_diagnostics' as eventlog_diagnostics,
        a.rights_probe->'dc_audit_client_v1' as dc_audit_client_v1,
        dc.id as server_id,dc.hostname as canonical_host_name,a.rights_probe ? 'identity_conflict' as identity_conflict,
