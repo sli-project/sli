@@ -80,11 +80,27 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private FileAuditModule? _fileModule;
     private readonly Dictionary<string, (DateTimeOffset At, string Policy)> _lastNpsCapture = new();
     private (string Policy, DateTimeOffset At, string State)? _accountingRead;
+    private string? _pendingArchive;
     public int IntervalSeconds { get; private set; } = 60;
     public bool ContinueImmediately { get; private set; }
+    public string? ReplacedRegistration { get; private set; }
+    public int ReplacedRegistrationPackets { get; private set; }
+    internal void ClearReplacedRegistration()
+    {
+        ReplacedRegistration = null;
+        ReplacedRegistrationPackets = 0;
+    }
 
     public static IDurableFiles CreateFiles() => new PhysicalDurableFiles(OperatingSystem.IsWindows() ? new WindowsDirectorySecurity(includeAdministrators: true) : null);
     public static HostIdentityStore CreateIdentityStore(AgentOptions options) => new(options.StateDir, CreateFiles(),
+        OperatingSystem.IsWindows() ? new DpapiKeyProtector() : new RestrictedFileKeyProtector());
+    internal static string ReenrollmentDirectory(AgentOptions options)
+    {
+        var state = Path.TrimEndingDirectorySeparator(options.StateDir);
+        var parent = Path.GetDirectoryName(state) ?? state;
+        return Path.Combine(parent, "reenroll-" + Path.GetFileName(state));
+    }
+    public static HostIdentityStore CreateReenrollmentStore(AgentOptions options) => new(ReenrollmentDirectory(options), CreateFiles(),
         OperatingSystem.IsWindows() ? new DpapiKeyProtector() : new RestrictedFileKeyProtector());
 
     internal string? MigrateServerCaFromBundle(Func<string, ServerCaPin, bool> persist)
@@ -160,8 +176,20 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 || server.AbsolutePath != "/" || server.Query.Length > 0 || server.Fragment.Length > 0) return Finish("agent_config_invalid", false, 0, true);
             LockState();
             var store = CreateIdentityStore(_options);
-            // A restart may have interrupted the archive after some of its files had moved.
+            void ClearAcceptedBootstrap()
+            {
+                try { ClearBootstrap(); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                { error ??= "agent_bootstrap_cleanup_failed"; }
+            }
+            // A restart may have interrupted the archive or promotion after some files had moved.
             if (Directory.Exists(ReenrollmentStage)) ArchiveIdentity(store);
+            if (HasFinishedReenrollment())
+            {
+                PromoteReenrollment(store);
+                ClearAcceptedBootstrap();
+            }
+            else _pendingArchive = null;
             var attemptedEnrollment = false;
             AgentIdentity? identity;
             try { store.Prepare(_options.HostId); identity = store.Load(); }
@@ -185,29 +213,36 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 identity = await EnrollAsync(bootstrap, replacingIdentity: false).ConfigureAwait(false);
                 if (identity is null) return Finish("agent_enrollment_pending", false, 0, false);
             }
-            void ClearAcceptedBootstrap()
-            {
-                try { ClearBootstrap(); }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-                { error ??= "agent_bootstrap_cleanup_failed"; }
-            }
 
             async Task<AgentIdentity?> EnrollAsync(string raw, bool replacingIdentity)
             {
                 var input = EnrollmentInput.Parse(raw, clock.GetUtcNow());
                 using var bootstrapHttp = NewHttp(null, ReadNextServerCa());
                 attemptedEnrollment = true;
+                var target = store;
                 if (replacingIdentity)
                 {
-                    ArchiveIdentity(store);
-                    store.Prepare(_options.HostId);
+                    target = CreateReenrollmentStore(_options);
+                    _files.EnsureDirectory(ReenrollmentState);
+                    try { target.Prepare(_options.HostId); }
+                    catch (AgentException exception) when (exception.Code == "agent_identity_invalid")
+                    {
+                        DeleteReenrollmentFiles();
+                        target.Prepare(_options.HostId);
+                    }
                 }
-                var enrollment = new Enrollment(store, bootstrapHttp, clock);
+                var enrollment = new Enrollment(target, bootstrapHttp, clock);
                 var issued = input.ComputerEntityId is { } entity
                     ? await enrollment.EnrollGroupAsync(input.Token, entity, cancellationToken, _options.InstanceName).ConfigureAwait(false)
                     : await enrollment.EnrollAsync(input.Token, cancellationToken, _options.InstanceName).ConfigureAwait(false);
+                if (issued is null) return null;
+                if (replacingIdentity)
+                {
+                    try { PromoteReenrollment(store); }
+                    catch { issued.Dispose(); throw; }
+                }
                 // The token has been used and enrollment has durably saved the certificate.
-                if (issued is not null) ClearAcceptedBootstrap();
+                ClearAcceptedBootstrap();
                 return issued;
             }
 
@@ -239,23 +274,66 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     identityClock).ConfigureAwait(false);
             }
 
-            JsonObject assignment;
+            JsonObject? assignment = null;
+            async Task<bool> CertificateRefusedAsync()
+            {
+                try
+                {
+                    using var probe = NewHttp(null, ReadNextServerCa());
+                    await probe.GetIdentityAsync(_fileAuditCatalog is not null, cancellationToken, null,
+                        clock.GetUtcNow()).ConfigureAwait(false);
+                    return false;
+                }
+                catch (TransportException probeError) when (probeError.HttpStatus == 401) { }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+                _http?.Dispose();
+                _http = null;
+                error = null;
+                transportError = null;
+                try
+                {
+                    assignment = await CheckInAsync(store.Load()!).ConfigureAwait(false);
+                    return false;
+                }
+                catch (TransportException retryError) when (retryError.HttpStatus is null
+                    && retryError.Code is "agent_transport_failed" or "agent_tls_handshake_failed")
+                {
+                    return true;
+                }
+            }
+
             try { assignment = await CheckInAsync(identity).ConfigureAwait(false); }
             catch (AgentException exception) when (!attemptedEnrollment && (exception.Code is "agent_certificate_expired"
                 or "agent_tls_client_key_unusable" or "agent_tls_client_rejected"
-                || exception is TransportException { HttpStatus: 401, Code: "agent_certificate_rejected" or "agent_mtls_required" }))
+                || exception is TransportException { HttpStatus: 401, Code: "agent_certificate_rejected" or "agent_mtls_required" }
+                || exception is TransportException { HttpStatus: null, Code: "agent_transport_failed" or "agent_tls_handshake_failed" }))
             {
                 var bootstrap = ReadBootstrap();
                 if (bootstrap is null) throw;
-                error = null;
-                transportError = null;
-                identity = await EnrollAsync(bootstrap, replacingIdentity: true).ConfigureAwait(false);
-                if (identity is null) return Finish("agent_enrollment_pending", false, 0, false);
-                OpenQueue();
-                assignment = await CheckInAsync(identity).ConfigureAwait(false);
+                if (exception is TransportException { HttpStatus: null, Code: "agent_transport_failed" or "agent_tls_handshake_failed" }
+                    && !await CertificateRefusedAsync().ConfigureAwait(false))
+                {
+                    if (assignment is null) throw;
+                }
+                else
+                {
+                    error = null;
+                    transportError = null;
+                    identity = await EnrollAsync(bootstrap, replacingIdentity: true).ConfigureAwait(false);
+                    if (identity is null) return Finish("agent_enrollment_pending", false, 0, false);
+                    OpenQueue();
+                    assignment = await CheckInAsync(identity).ConfigureAwait(false);
+                }
             }
             // A locally valid certificate may belong to an earlier server. Keep the token until check-in succeeds.
-            if (!attemptedEnrollment) ClearAcceptedBootstrap();
+            if (!attemptedEnrollment)
+            {
+                ClearAcceptedBootstrap();
+                DeleteReenrollmentState();
+            }
             var http = _http!;
             if (assignment["agent_removal"] is not null) throw new AgentException("agent_removal_requires_admin");
             bool trustChanged = false;
@@ -1057,6 +1135,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
 
     private string ReenrollmentStage => Path.Combine(StateParent, "previous-pending-" + Path.GetFileName(StateDirectory));
 
+    private string ReenrollmentState => ReenrollmentDirectory(_options);
+
+    private string ReenrollmentArchivedMarker => Path.Combine(ReenrollmentState, "archived");
+
     private string QueuePath => Path.Combine(_options.StateDir, "queue");
 
     private void LockState()
@@ -1097,7 +1179,52 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         catch (DirectoryNotFoundException) when (!Directory.Exists(QueuePath)) { }
         store.ArchiveIdentity(stage);
         var utc = clock.GetUtcNow().UtcDateTime.ToString("yyyyMMdd'T'HHmmssfffffff'Z'", CultureInfo.InvariantCulture);
-        Directory.Move(stage, Path.Combine(StateParent, $"previous-{utc}-{Guid.NewGuid():N}"));
+        var archive = Path.Combine(StateParent, $"previous-{utc}-{Guid.NewGuid():N}");
+        Directory.Move(stage, archive);
+        _pendingArchive = archive;
+    }
+
+    private bool HasFinishedReenrollment() =>
+        File.Exists(Path.Combine(ReenrollmentState, "identity.json"))
+        || File.Exists(ReenrollmentArchivedMarker);
+
+    private bool HasStateToArchive() =>
+        Directory.Exists(ReenrollmentStage)
+        || Directory.Exists(QueuePath)
+        || File.Exists(Path.Combine(_options.StateDir, "identity.json"))
+        || File.Exists(Path.Combine(_options.StateDir, "identity-key.json"))
+        || File.Exists(Path.Combine(_options.StateDir, "host.json"));
+
+    private void DeleteReenrollmentFiles()
+    {
+        if (!Directory.Exists(ReenrollmentState)) return;
+        foreach (var file in Directory.EnumerateFiles(ReenrollmentState)) _files.Delete(file);
+    }
+
+    private void DeleteReenrollmentState()
+    {
+        if (!Directory.Exists(ReenrollmentState)) return;
+        try { Directory.Delete(ReenrollmentState, recursive: true); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+    }
+
+    private void PromoteReenrollment(HostIdentityStore store)
+    {
+        var marker = ReenrollmentArchivedMarker;
+        if (!File.Exists(marker))
+        {
+            if (HasStateToArchive()) ArchiveIdentity(store);
+            _files.WriteAtomic(marker, "1"u8.ToArray());
+        }
+        CreateReenrollmentStore(_options).PromoteIdentity(_options.StateDir);
+        Directory.Delete(ReenrollmentState, recursive: true);
+        if (_pendingArchive is { } archived)
+        {
+            var queue = Path.Combine(archived, "queue");
+            ReplacedRegistrationPackets = Directory.Exists(queue) ? Directory.EnumerateFiles(queue, "*.packet").Count() : 0;
+            ReplacedRegistration = Path.GetFileName(archived);
+            _pendingArchive = null;
+        }
     }
 
     private string? ReadBootstrap()

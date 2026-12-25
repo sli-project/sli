@@ -30,6 +30,12 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
                 logger.LogError("agent cycle failed: {Type}", exception.GetType().Name);
                 status = new CycleStatus("agent_cycle_failed", false, 0, 0, true);
             }
+            if (runtime.ReplacedRegistration is { } replaced)
+            {
+                logger.LogWarning("agent registered with a new server; the previous registration and {Count} unsent packets are kept in {Directory}",
+                    runtime.ReplacedRegistrationPackets, replaced);
+                runtime.ClearReplacedRegistration();
+            }
             failures = status.DeliveryFailed ? Math.Min(failures + 1, 10) : 0;
             var snapshotErrorLoggedSeparately = false;
             if (status.SnapshotFailures is { } snapshots)
