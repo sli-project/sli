@@ -344,8 +344,11 @@ it("keeps an explicitly assigned workstation from opening a stale DC plan", asyn
   window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
   mount();
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
-  expect(drawer.getByText(t("agents.auditWhy.role.workstation"))).toBeTruthy();
+  expect(drawer.getByRole("region", { name: t("agents.windowsAudit") })).toBeTruthy();
+  await waitFor(() => expect(state.workstationAuditPlan).toHaveBeenCalled());
+  expect(state.dcAuditPlan).not.toHaveBeenCalled();
   expect(drawer.queryByRole("button", { name: t("agents.auditPlan.preview") })).toBeNull();
+  expect(drawer.queryByText(t("agents.auditWhat"))).toBeNull();
 });
 
 it.each(["workstation", "nps"] as const)("routes the %s action to its audit profile without changing legacy policy", async (role) => {
@@ -359,7 +362,12 @@ it.each(["workstation", "nps"] as const)("routes the %s action to its audit prof
   await user.click(drawer.getByRole("button", { name: t("agents.actionsFor", { host: agent.host_name! }) }));
   expect(screen.queryByRole("menuitem", { name: t("agents.auditEnable") })).toBeNull();
   await user.click(await screen.findByRole("menuitem", { name: t("agents.windowsAudit") }));
-  expect(await drawer.findByRole("heading", { name: t(workstation ? "agents.workstationAudit.title" : "agents.npsAudit.title") })).toBeTruthy();
+  if (workstation) {
+    expect(await drawer.findByRole("region", { name: t("agents.windowsAudit") })).toBeTruthy();
+    await waitFor(() => expect(state.workstationAuditPlan).toHaveBeenCalled());
+  } else {
+    expect(await drawer.findByRole("heading", { name: t("agents.npsAudit.title") })).toBeTruthy();
+  }
   expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
   expect(state.action).not.toHaveBeenCalled();
   if (workstation) expect(state.firewallAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, action: "inspect", groups: [] });

@@ -18,7 +18,7 @@ import { AgentAuditTable } from "./agent-audit-table";
 import { WorkstationAuditPlanControls } from "./workstation-audit-plan";
 import { CertificateAuthorityStatus } from "./certificate-authority-status";
 import { AgentNpsAudit } from "./agent-nps-audit";
-import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
+import { auditGroupPolicyStatus } from "./agent-windows-audit";
 import { FirewallAuditPlanControls } from "./firewall-audit-plan";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
@@ -271,7 +271,6 @@ function AgentsContent() {
   const [registrationView, setRegistrationView] = useState<"installer" | "settings">("installer");
   // Returning from a card in a new tab may refresh access while the installer waits.
   const registrationOpen = consoleSession === (registrationView === "installer" ? installerSession : sessionKey);
-  const [auditSaved, setAuditSaved] = useState<{ id: string; at: string }>();
   const filterParam = params.get("filter");
   const filter: AgentFilter = filterParam === "silent" || filterParam === "auditOff" || filterParam === "disabled" ? filterParam : "all";
   const listSearch = () => {
@@ -290,15 +289,10 @@ function AgentsContent() {
     else void router.navigate({ to: "/agents", search: listSearch(), replace: true, resetScroll: false });
   };
   const action = useMutation({ mutationFn: ({ kind, body }: { kind: "modules" | "disable" | "revoke" | "rights-probe" | "policy" | "remove" | "role"; body: Record<string, unknown> }) => api.agentAction(kind, body),
-    onSuccess: async (_, { kind, body }) => {
-      const policy = body.collection_policy;
-      if (kind === "policy" && typeof body.agent_id === "string" && policy && typeof policy === "object" && "manage_windows_audit" in policy) {
-        setAuditSaved({ id: body.agent_id, at: new Date().toISOString() });
-      }
+    onSuccess: async () => {
       void client.invalidateQueries({ queryKey: ["setup-status"] });
       await client.invalidateQueries({ queryKey: ["admin-agents"] });
     } });
-  const changePolicy = (kind: "modules" | "policy", body: Record<string, unknown>) => action.mutate({ kind, body });
   const actionError = action.error;
   const actionErrorMessage = actionError instanceof Error ? actionError.message : "";
   const workstationProfileError = actionError instanceof ApiResponseError && actionError.code === "workstation_journal_profile_unsupported";
@@ -595,10 +589,13 @@ function AgentsContent() {
             void client.invalidateQueries({ queryKey: ["setup-status"] });
             await client.invalidateQueries({ queryKey: ["admin-agents"] });
           }}/> : null}
-        {auditRole === "workstation" ? <p>{t(workstationAudit ? "agents.auditWhy.role.workstation" : "agents.auditWhy.role.workstationDisabled")}</p> : null}
         {workstationAudit && selected.status === "active" && (access?.platform_owner || access?.capabilities.includes("access.manage"))
-          ? <WorkstationAuditPlanControls key={`workstation-audit:${sessionKey}:${selected.id}:${selected.policy_revision}`} sessionKey={sessionKey} agent={selected} timeZone={timeZone}
-            onSaved={() => client.invalidateQueries({ queryKey: ["admin-agents"] })}/>
+          ? <WorkstationAuditPlanControls key={`workstation-audit:${sessionKey}:${selected.id}`} sessionKey={sessionKey} agent={selected}
+            canManage={Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))} busy={action.isPending} timeZone={timeZone}
+            onSaved={async () => {
+              void client.invalidateQueries({ queryKey: ["setup-status"] });
+              await client.invalidateQueries({ queryKey: ["admin-agents"] });
+            }}/>
           : null}
         {!selected.dc_role_confirmation && (dcAudit || workstationAudit || (auditRole === "workstation" || auditRole === "domain_controller")
           && (selected.firewall_audit_plan_v1 || selected.firewall_audit_restore_incompatible
@@ -622,11 +619,8 @@ function AgentsContent() {
             sessionKey={sessionKey} agentId={selected.id} revision={selected.policy_revision} timeZone={timeZone}/> : null}
         {npsAudit ? <AgentNpsAudit key={selected.id} agent={selected} timeZone={timeZone}
           onSaved={async () => { await client.invalidateQueries({ queryKey: ["admin-agents"] }); }}/> : null}
-        {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit
+        {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit || auditRole === "workstation" && !workstationAudit
           ? <p>{t("agents.auditWhy.role.unassigned")}</p> : null}
-        {workstationAudit ? <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
-          diagnosticsOnly busy={action.isPending} timeZone={timeZone} applying={selectedApplying}
-          savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/> : null}
       </section> : null}
       {activeCardTab === "history" ? <AgentHistory key={selected.id} agent={selected} timeZone={timeZone}/> : null}
       </TabPanel></Tabs>

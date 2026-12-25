@@ -46,6 +46,7 @@ export type WorkstationAuditInput = {
   groups: string[];
   command_line: boolean | null;
   restore: boolean;
+  remove_groups?: string[];
 };
 
 export type WorkstationSysmonChange = "probe" | "subscribe" | "stop";
@@ -89,6 +90,7 @@ export type WorkstationAuditPlan = {
     }>;
   }>;
   active_groups: string[];
+  supports_group_removal?: boolean;
   command_line: boolean;
   resulting_groups: string[];
   resulting_command_line: boolean;
