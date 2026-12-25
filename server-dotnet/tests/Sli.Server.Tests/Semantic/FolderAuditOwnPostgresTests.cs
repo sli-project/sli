@@ -25,7 +25,7 @@ using Xunit;
 namespace Sli.Server.Tests.Semantic;
 
 [Collection("Semantic producer environment")]
-public sealed class FolderAuditOwnPostgresTests
+public sealed partial class FolderAuditOwnPostgresTests
 {
     private const string Agent = @"C:\Program Files\SLI\AgentNet\SliAgent.exe";
     private const string Tool = @"C:\Windows\System32\icacls.exe";
@@ -37,7 +37,7 @@ public sealed class FolderAuditOwnPostgresTests
     private const string Child = "S:AI(AU;OICIIDSA;DCLCDTSDWDWO;;;AU)(AU;OICIIDFA;CCDCLCDTSDWDWO;;;AU)";
     private const string Foreign = "(AU;SA;FA;;;WD)";
 
-    private sealed record Change(string Object, DateTimeOffset At, string Old = Empty, string New = Set,
+    private sealed record Change(string Object, DateTimeOffset At, string? Old = Empty, string? New = Set,
         string Sid = System18, string Process = Agent, string Type = "File");
 
     [Theory]
@@ -348,7 +348,7 @@ public sealed class FolderAuditOwnPostgresTests
 
     private static string Migration753 => MigrationDirectory.Read(753).Single(m => m.Version == 753).Path;
 
-    private sealed class Lab : IAsyncDisposable
+    private sealed partial class Lab : IAsyncDisposable
     {
         private static readonly Guid Dc = ShortEventAdmissionPostgresTests.Agent;
         private static readonly Guid Second = Guid.Parse("22222222-2222-4222-8222-222222222222");
@@ -385,7 +385,7 @@ public sealed class FolderAuditOwnPostgresTests
             return lab;
         }
 
-        private Task Sql(string sql) => PostCollectionPostgres.Sql(owner, sql, ct);
+        internal Task Sql(string sql) => PostCollectionPostgres.Sql(owner, sql, ct);
         internal async Task<object?> Scalar(string sql)
         {
             await using var command = new NpgsqlCommand(sql, owner);
@@ -528,8 +528,8 @@ public sealed class FolderAuditOwnPostgresTests
                 {
                     ["SubjectUserSid"] = c.Sid, ["SubjectUserName"] = c.Sid == System18 ? "DC$" : "operator" + c.Sid[^4..],
                     ["ObjectName"] = c.Object, ["ObjectType"] = c.Type, ["ProcessName"] = c.Process,
-                    ["OldSd"] = c.Old, ["NewSd"] = c.New
-                }).ToArray();
+                    ["OldSd"] = c.Old!, ["NewSd"] = c.New!
+                }.Where(pair => pair.Value is not null).ToDictionary()).ToArray();
                 await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
                     await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
                         eventKinds: [.. chunk.Select(_ => 4907)], registered: (Dc, Dc, 900001, 1),

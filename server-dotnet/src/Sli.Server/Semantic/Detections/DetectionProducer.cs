@@ -847,14 +847,21 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
     {
         var changes = rows.Where(row => scope.PluginId == "sli.windows.ad-dc" && row.EventId == 4907
             && row.Ref.Kind == "core_event").ToDictionary(row => long.Parse(row.Ref.NativeId, CultureInfo.InvariantCulture));
-        if (changes.Count == 0 || !(await sql.Rows(
-            "select to_regprocedure('public.folder_audit_own752(bigint[])') is not null as available", ct)).Single().Flag("available"))
-            return rows;
+        if (changes.Count == 0) return rows;
+        var installed = (await sql.Rows("""
+            select to_regprocedure('public.folder_audit_own752(bigint[])') is not null as available,
+                   to_regprocedure('public.folder_audit_legacy_own756(bigint[])') is not null as legacy
+            """, ct)).Single();
+        if (!installed.Flag("available")) return rows;
         var own = (await sql.Rows("select * from public.folder_audit_own752(@ids)", ct, ("ids", changes.Keys.ToArray())))
             .Where(command => changes.TryGetValue(command.Number("event_id"), out var row)
                 && FolderAuditOwn.Ours(command.Text("action")!, row.Get("OldSd"), row.Get("NewSd"),
                     command["sacl"], command.Flag("important")))
             .Select(command => command.Number("event_id").ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
+        // Events an older release stored without the descriptors; the database tells which are ours.
+        if (installed.Flag("legacy"))
+            own.UnionWith((await sql.Rows("select event_id from public.folder_audit_legacy_own756(@ids)", ct, ("ids", changes.Keys.ToArray())))
+                .Select(row => row.Number("event_id").ToString(CultureInfo.InvariantCulture)));
         return rows.Where(row => !own.Contains(row.Ref.NativeId)).ToArray();
     }
     internal static async Task<JsonObject> BindEpisode(IDetectionSql sql,JsonObject original,CancellationToken ct,(DateTimeOffset First,DateTimeOffset Last)? chain=null)
