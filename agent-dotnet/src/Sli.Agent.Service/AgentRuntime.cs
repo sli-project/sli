@@ -186,8 +186,29 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (Directory.Exists(ReenrollmentStage)) ArchiveIdentity(store);
             if (HasFinishedReenrollment())
             {
-                PromoteReenrollment(store);
-                ClearAcceptedBootstrap();
+                var usable = true;
+                if (!File.Exists(ReenrollmentArchivedMarker))
+                {
+                    try
+                    {
+                        using var replacement = CreateReenrollmentStore(_options).Load();
+                        usable = replacement is not null;
+                    }
+                    catch (AgentException exception) when (exception.Code == "agent_identity_invalid")
+                    {
+                        usable = false;
+                    }
+                }
+                if (usable)
+                {
+                    PromoteReenrollment(store);
+                    ClearAcceptedBootstrap();
+                }
+                else
+                {
+                    DeleteReenrollmentFiles();
+                    _pendingArchive = null;
+                }
             }
             else _pendingArchive = null;
             var attemptedEnrollment = false;
@@ -275,7 +296,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             }
 
             JsonObject? assignment = null;
-            async Task<bool> CertificateRefusedAsync()
+            async Task<bool> ServerAnswersWithoutCertificateAsync()
             {
                 try
                 {
@@ -284,11 +305,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         clock.GetUtcNow()).ConfigureAwait(false);
                     return false;
                 }
-                catch (TransportException probeError) when (probeError.HttpStatus == 401) { }
+                catch (TransportException probeError) when (probeError.HttpStatus == 401)
+                {
+                    return true;
+                }
                 catch (Exception) when (!cancellationToken.IsCancellationRequested)
                 {
                     return false;
                 }
+            }
+
+            async Task<bool> CertificateRefusedAsync()
+            {
+                if (!await ServerAnswersWithoutCertificateAsync().ConfigureAwait(false)) return false;
                 _http?.Dispose();
                 _http = null;
                 error = null;
@@ -301,7 +330,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 catch (TransportException retryError) when (retryError.HttpStatus is null
                     && retryError.Code is "agent_transport_failed" or "agent_tls_handshake_failed")
                 {
-                    return true;
+                    return await ServerAnswersWithoutCertificateAsync().ConfigureAwait(false);
                 }
             }
 

@@ -34,6 +34,7 @@ public sealed class PolicyCycleTests : IDisposable
     private string? _identityRejection;
     private string? _closedConnectionThumbprint;
     private int _closedConnectionFailures = int.MaxValue;
+    private int _anonymousIdentityResponses = int.MaxValue;
     private bool _connectionBroken;
     private string? _identityJson;
     private JsonObject? _renewalResponse;
@@ -120,8 +121,13 @@ public sealed class PolicyCycleTests : IDisposable
             else if (path.EndsWith("/identity", StringComparison.Ordinal))
             {
                 if (identity is null)
+                {
+                    if (_anonymousIdentityResponses == 0)
+                        throw new HttpRequestException("synthetic closed connection");
+                    _anonymousIdentityResponses--;
                     return new HttpResponseMessage(HttpStatusCode.Unauthorized)
                     { Content = new StringContent("""{"error":"agent_mtls_required"}""") };
+                }
                 if (identity.Certificate.Thumbprint == _closedConnectionThumbprint && _closedConnectionFailures > 0)
                 {
                     _closedConnectionFailures--;
@@ -788,6 +794,55 @@ public sealed class PolicyCycleTests : IDisposable
         foreach (var (name, bytes) in oldFiles)
             Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(archived, name)));
         Assert.Equal(packetBytes, File.ReadAllBytes(Path.Combine(archived, "queue", packetName)));
+    }
+
+    [Fact]
+    public async Task AServerThatGoesDownDuringTheCheckKeepsTheRegistration()
+    {
+        var (previous, oldFiles, packetName, packetBytes) = SeedExistingAgent();
+        using var _ = previous;
+        _closedConnectionThumbprint = previous.Certificate.Thumbprint;
+        _anonymousIdentityResponses = 1;
+
+        var status = await Runtime().RunCycleAsync(CancellationToken.None);
+
+        Assert.Equal("agent_transport_failed", status.ErrorCode);
+        Assert.DoesNotContain(_requests, r => r.Path == "/api/v1/agent/enroll");
+        Assert.True(File.Exists(_options.TokenFile));
+        Assert.Empty(Directory.EnumerateDirectories(_directory, "previous-*"));
+        Assert.Empty(Directory.EnumerateDirectories(_directory, "reenroll-*"));
+        foreach (var (name, bytes) in oldFiles)
+            Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(_options.StateDir, name)));
+        Assert.Equal(packetBytes, File.ReadAllBytes(Path.Combine(_options.StateDir, "queue", packetName)));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("broken")]
+    public async Task AnUnusableReplacementNeverDestroysTheWorkingIdentity(string keyState)
+    {
+        var (previous, _, _, _) = SeedExistingAgent();
+        using var _ = previous;
+        var reenrollDir = AgentRuntime.ReenrollmentDirectory(_options);
+        var reenrollStore = AgentRuntime.CreateReenrollmentStore(_options);
+        reenrollStore.Prepare();
+        using (reenrollStore.Accept(_ca.Issue(reenrollStore), Helpers.Now)) { }
+        var keyPath = Path.Combine(reenrollDir, "identity-key.json");
+        if (keyState == "missing")
+            File.Delete(keyPath);
+        else
+            File.WriteAllText(keyPath, "broken");
+        _assignment = Assignment("paused");
+
+        var status = await Runtime().RunCycleAsync(CancellationToken.None);
+
+        Assert.Null(status.ErrorCode);
+        Assert.DoesNotContain(_requests, r => r.Path == "/api/v1/agent/enroll");
+        Assert.Empty(Directory.EnumerateDirectories(_directory, "previous-*"));
+        Assert.Empty(Directory.EnumerateDirectories(_directory, "reenroll-*"));
+        using var current = AgentRuntime.CreateIdentityStore(_options).Load();
+        Assert.NotNull(current);
+        Assert.Equal(previous.Certificate.Thumbprint, current.Certificate.Thumbprint);
     }
 
     [Fact]
