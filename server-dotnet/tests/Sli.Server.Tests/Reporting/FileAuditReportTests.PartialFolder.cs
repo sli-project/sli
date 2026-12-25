@@ -73,4 +73,113 @@ public sealed partial class FileAuditReportTests
         // The incomplete state stays visible.
         Assert.Equal("coverage_incomplete", (await audit.Rows())["A"]["audit_reason"]!.ToString());
     }
+
+    [Theory]
+    [InlineData("root_refused")]
+    [InlineData("no_first_page")]
+    [InlineData("first_page_of_older_command")]
+    [InlineData("sacl_missing")]
+    [InlineData("blocked")]
+    [InlineData("sacl_write_failed")]
+    public async Task A_folder_without_a_proven_audit_gives_no_events(string kind)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B");
+        await audit.Change("apply", "A");
+        if (kind == "root_refused") await audit.Report("A", "partial", "coverage_incomplete", rootMissing: true);
+        else if (kind == "no_first_page") await audit.Report("A", "partial", "coverage_incomplete", page: 1);
+        else if (kind == "sacl_missing") await audit.Report("A", "partial", "sacl_missing");
+        else if (kind == "blocked") await audit.Report("A", "blocked", "policy_blocked");
+        else if (kind == "sacl_write_failed") await audit.Report("A", "failed", "sacl_write_failed");
+        else
+        {
+            await audit.Report("A", "partial", "coverage_incomplete");
+            Assert.True((await audit.Answer()).Events);
+            await audit.Change("apply", "B");
+            await audit.Report("A", "partial", "coverage_incomplete", page: 1);
+            await audit.Report("B", "blocked", "policy_blocked");
+        }
+        await DoesNotCollect(audit, "A");
+    }
+
+    [Theory]
+    [InlineData("partial", "restore_incomplete")]
+    [InlineData("failed", "restore_conflict")]
+    public async Task An_unfinished_turn_off_is_not_a_working_folder(string state, string reason)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B");
+        await audit.Change("apply", "A");
+        await audit.Report("A", "partial", "coverage_incomplete", rootMissing: true);
+        await audit.Change("apply", "B");
+        await audit.Report("A", "partial", "coverage_incomplete", rootMissing: true);
+        await audit.Report("B", "partial", "coverage_incomplete");
+        Assert.True((await audit.Answer()).Events);
+        await audit.Change("restore", "B");
+        await audit.Report("B", state, reason);
+        await DoesNotCollect(audit, "A");
+    }
+
+    [Fact]
+    public async Task A_kept_folder_with_a_closed_subfolder_collects_after_another_is_turned_off()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B", "partial", "coverage_incomplete");
+        await audit.TurnOff("A");
+        await Collects(audit, "B");
+    }
+
+    [Theory]
+    [InlineData("module_off")]
+    [InlineData("audit_management_off")]
+    [InlineData("agent_disabled")]
+    public async Task A_proven_partial_folder_still_obeys_the_module_consent_and_agent_status(string kind)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A");
+        await audit.Change("apply", "A");
+        await audit.Report("A", "partial", "coverage_incomplete");
+        Assert.True(await audit.Allowed());
+        if (kind == "agent_disabled")
+        {
+            await audit.Sql("update public.sli_agents set status='disabled'");
+            Assert.False(await audit.Allowed());
+            return;
+        }
+        if (kind == "audit_management_off") await audit.Consent(false);
+        else await audit.Sql("update public.sli_agents set assigned_modules=jsonb_set(assigned_modules,'{0,enabled}','false')");
+        Assert.False(await audit.Allowed());
+        await DoesNotCollect(audit, "A");
+    }
+
+    [Fact]
+    public async Task Migration_757_rolls_back_to_the_same_functions_and_applies_again()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 756);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        async Task<string> Functions()
+        {
+            await using var command = new NpgsqlCommand("""
+                select string_agg(proname||pg_get_functiondef(oid)||proowner::regrole::text||proacl::text,'' order by proname)
+                from pg_proc where proname in ('file_permissions_allowed405','file_permissions_single457','file_audit_folder_covered757')
+                """, owner);
+            return (string)(await command.ExecuteScalarAsync(ct))!;
+        }
+        var before = await Functions();
+        var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/757_file_audit_partial_folder.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var after = await Functions();
+        Assert.Contains("file_audit_folder_covered757", after);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(before, await Functions());
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(after, await Functions());
+    }
 }
