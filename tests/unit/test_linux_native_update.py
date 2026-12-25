@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     document = (ROOT / 'docs/install/SERVER_INSTALL.en.md').read_text(encoding='utf-8')
-    line, = re.findall(r'^echo "(deb .+)" \| sudo tee ' + re.escape(update.SOURCE.as_posix()) + '$',
+    line, = re.findall(r'^echo "(deb .+)" \| sudo tee ' + re.escape(update.SOURCE.as_posix()) + '(?: &&)?$',
                        document, re.MULTILINE)
     path = tmp_path / update.SOURCE.name
     path.write_text(line + '\n')

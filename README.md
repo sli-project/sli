@@ -30,15 +30,27 @@ SLI runs on your own Debian server. The events it collects are stored there.
 
 ## Installation
 
-1. Add the key and the signed repository once, following the [guide](docs/install/SERVER_INSTALL.en.md). It lists the checksum and the key fingerprint.
-2. Install SLI and run the setup:
+1. On the server, copy this block into a terminal. It checks the SLI signing key, adds the signed repository and installs the packages.
 
    ```sh
+   wget -O sli-archive-keyring.gpg https://github.com/sli-project/sli/releases/download/apt/sli-archive-keyring.gpg &&
+   echo '5545C3E5A8C98F32E7111117BFBC01F62B0647049592D63113AEE732A8772782  sli-archive-keyring.gpg' | sha256sum --check --strict &&
+   sudo install -m 0644 sli-archive-keyring.gpg /usr/share/keyrings/sli-archive-keyring.gpg &&
+   echo "deb [signed-by=/usr/share/keyrings/sli-archive-keyring.gpg] https://github.com/sli-project/sli/releases/download/apt ./" | sudo tee /etc/apt/sources.list.d/sli.list &&
    sudo apt update && sudo apt install sli
+   ```
+
+2. Start the setup, choose **Automatic**, then **Install**. The Tab key moves to the button.
+
+   ```sh
    sudo sli-setup
    ```
 
-3. Open the address printed by the setup and [sign in for the first time](docs/en/install.md#first-sign-in).
+   If the server has a VPN, Docker or several network addresses, choose **Manual** and enter the address your computers use. Manual setup also lets you choose the disk for the database. An SSD is best.
+
+3. Open the address printed by the setup. Sign in with `admin` / `admin` and set your own password.
+
+[Installation in detail](docs/install/SERVER_INSTALL.en.md) · [Trusting the server certificate in the browser](docs/en/install.md#first-sign-in)
 
 To upgrade, run `sudo apt update && sudo apt upgrade` or use **Administration → System status → Update**. SLI backs up the database first.
 
