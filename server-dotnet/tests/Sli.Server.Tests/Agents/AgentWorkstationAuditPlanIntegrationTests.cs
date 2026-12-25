@@ -528,6 +528,305 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             await AgentDcAuditPlanIntegrationTests.CheckPrivateHistory(owner, id, active.Revision, true, ct);
     }
 
+    [Fact]
+    public async Task Legacy_workstation_audit_switches_groups_off_and_on_without_reviving_stale_consent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        string deniedToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await PostCollectionPostgres.Sql(owner, """
+                insert into servers(domain_id,hostname,fqdn,role)
+                    select id,'ws-legacy-remove','ws-legacy-remove.example.test','workstation'
+                    from domains where fqdn='example.test';
+                insert into servers(domain_id,hostname,fqdn,role)
+                    select id,'ws-legacy-enable','ws-legacy-enable.example.test','workstation'
+                    from domains where fqdn='example.test';
+                insert into servers(domain_id,hostname,fqdn,role)
+                    select id,'ws-legacy-restore','ws-legacy-restore.example.test','workstation'
+                    from domains where fqdn='example.test';
+                update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running'
+                    where plugin_id='sli.workstations';
+                """, ct);
+            await using var denial = new NpgsqlCommand("""
+                with denied as (
+                    insert into auth_users(username,password_hash,role) values('ws-legacy-denied','synthetic-unusable-hash','admin') returning id
+                ), session as (
+                    insert into auth_sessions(user_id,token_hash,expires_at)
+                    select id,@token,now()+interval '1 hour' from denied
+                ) insert into access_capability_assignments(subject_type,subject_id,capability_id,effect,business_reason)
+                    select 'user',denied.id,c.id,'deny','synthetic explicit deny'
+                    from denied cross join access_capabilities c where c.capability_key in ('access.manage','events.view');
+                """, owner);
+            denial.Parameters.AddWithValue("token", Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(deniedToken))));
+            await denial.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        using var certificates = new WriteSqlPostgresTests.Certificates();
+        var audit = new AgentControlAudit();
+        var identities = new AgentIdentityService(certificates.Ca);
+        var management = new AgentManagementService(audit);
+        var control = new AgentClientControlService(audit, TimeProvider.System);
+        var diagnostics = new AgentDiagnosticsService(new AgentLifecycleService(management, audit), audit, TimeProvider.System);
+        var assignments = new AgentModuleAssignmentService(audit);
+        var catalog = EventCatalog.Load();
+
+        string ownerToken = await fixture.SeedOwnerAsync(ct);
+        using var server = new WebApplicationFactory<Program>().WithWebHostBuilder(SafeTestEnvironment.ConfigureApiHost)
+            .WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, settings) => settings.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"), ["Sli:AuthRequired"] = "1",
+                ["Sli:OwnerSetup"] = "0", ["Sli:AuthAllowInsecureHttp"] = "1",
+                ["Sli:ProjectRoot"] = SqlPostgresFixture.Repository(), ["Sli:DataDirectory"] = Path.Combine(fixture.Pg.Root, "app-data"),
+            })));
+        server.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        server.StartServer();
+        string address = Assert.Single(server.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
+        using var client = new HttpClient(new HttpClientHandler { UseCookies = false }) { BaseAddress = new Uri(address) };
+
+        async Task<JsonObject> Send(JsonObject body, bool apply = false, HttpStatusCode status = HttpStatusCode.OK, string? session = "owner")
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, apply ? AgentWorkstationAuditPlanService.ApplyPath : AgentWorkstationAuditPlanService.PreviewPath)
+                { Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json") };
+            if (session is not null) request.Headers.Add("Cookie", "adlog_session=" + (session == "owner" ? ownerToken : session));
+            using var response = await client.SendAsync(request, ct);
+            string text = await response.Content.ReadAsStringAsync(ct);
+            Assert.True(response.StatusCode == status, $"Expected {status}, received {response.StatusCode}: {text}");
+            return JsonNode.Parse(text)!.AsObject();
+        }
+
+        static JsonObject Request(Guid agentId, long revision, string[] groups, bool? commandLine = null, bool restore = false, string[]? removeGroups = null)
+        {
+            var body = new JsonObject
+            {
+                ["agent_id"] = agentId.ToString("D"), ["expected_revision"] = revision,
+                ["groups"] = JsonSerializer.SerializeToNode(groups), ["command_line"] = commandLine, ["restore"] = restore,
+            };
+            if (removeGroups is not null) body["remove_groups"] = JsonSerializer.SerializeToNode(removeGroups);
+            return body;
+        }
+
+        static string[] Strings(JsonNode? node) => node!.AsArray().Select(item => item!.GetValue<string>()).ToArray();
+
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(Guid agentId, X509Certificate2 cert, WindowsAuditManager manager, bool report = true)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
+            var identity = await identities.AuthenticateAsync(db, tx, cert, false, ct);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: true, groupOff: true);
+            var policy = AgentPolicy.Parse(wire, agentId.ToString("D"), catalog);
+            if (report)
+            {
+                var acknowledgement = policy.Report("active");
+                acknowledgement["windows_product_type"] = "WinNT";
+                await control.ReportAsync(db, tx, identity, acknowledgement, ct);
+                await diagnostics.WindowsAuditAsync(db, tx, identity, manager.Reconcile(policy, DateTimeOffset.UtcNow), ct);
+            }
+            await tx.CommitAsync(ct);
+            return (policy, wire);
+        }
+
+        async Task<long> Assign(Guid agentId, long revision, int[] events, int[] denied)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var assignment = await assignments.AssignAsync(db, tx, JsonSerializer.SerializeToElement(new
+            {
+                agent_id = agentId, expected_revision = revision, module_id = WorkstationsModule.ModuleId, enabled = true,
+                config = new { allow_event_ids = events, deny_event_ids = denied },
+            }), "session:1", ct);
+            await tx.CommitAsync(ct);
+            return assignment.GetProperty("policy_revision").GetInt64();
+        }
+
+        async Task<JsonObject> ReadControlAsync(Guid agentId)
+        {
+            await using var owner = await fixture.Pg.OpenAsync(ct);
+            await using var read = new NpgsqlCommand("select collection_policy::text from sli_agents where id=@agent", owner);
+            read.Parameters.AddWithValue("agent", agentId);
+            return JsonNode.Parse((string)(await read.ExecuteScalarAsync(ct))!)!.AsObject();
+        }
+
+        async Task<(Guid Id, X509Certificate2 Cert, ObservedWindows Native, WindowsAuditManager Manager, long Revision)> PrepareLegacyAsync(string machine, ECDsa key, string stateFolder)
+        {
+            var (agentId, cert) = await EnrollAsync(db, certificates, key, Guid.NewGuid(), machine, management, identities, ct);
+            var native = new ObservedWindows();
+            var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, stateFolder), new PhysicalDurableFiles(), native);
+            var initial = (await CheckIn(agentId, cert, manager, report: false)).Policy;
+            long rev = await Assign(agentId, initial.Revision, [4624, 4625, 4688, 4698, 4732, 4733, 6416], [4732, 4733]);
+            var current = (await CheckIn(agentId, cert, manager)).Policy;
+            Assert.Equal(rev, current.Revision);
+            Assert.True(current.Control.ManageWindowsAudit);
+            Assert.Null(current.Control.WorkstationAuditGroups);
+            return (agentId, cert, native, manager, current.Revision);
+        }
+
+        string[] admitted = ["logons", "scheduled_tasks", "processes", "usb"];
+        string[] withoutUsb = ["logons", "scheduled_tasks", "processes"];
+
+        using var key1 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (id1, cert1, native1, manager1, rev1) = await PrepareLegacyAsync("ws-legacy-remove.example.test", key1, "ws-legacy-remove");
+        using var disposeCert1 = cert1;
+
+        var preview = await Send(Request(id1, rev1, []));
+        Assert.Null(preview["blocking_reason"]);
+        Assert.True(preview["supports_group_removal"]!.GetValue<bool>());
+        Assert.False(preview["can_apply"]!.GetValue<bool>());
+        Assert.Equal(admitted, Strings(preview["active_groups"]));
+        Assert.DoesNotContain("local_admins", Strings(preview["active_groups"]));
+        Assert.Equal("excluded_by_profile", preview["groups"]!.AsArray().Single(item => item?["group"]?.ToString() == "local_admins")!["unavailable"]!.ToString());
+
+        var removeUsb = Request(id1, rev1, [], removeGroups: ["usb"]);
+        await Send(removeUsb, status: HttpStatusCode.Unauthorized, session: null);
+        await Send(removeUsb, status: HttpStatusCode.Forbidden, session: deniedToken);
+        Assert.Equal("agent_policy_revision_conflict",
+            (await Send(Request(id1, rev1 + 1, [], removeGroups: ["usb"]), status: HttpStatusCode.Conflict))["error"]!.ToString());
+
+        var removePreview = await Send(removeUsb);
+        Assert.True(removePreview["can_apply"]!.GetValue<bool>());
+        Assert.Equal(admitted, Strings(removePreview["active_groups"]));
+        Assert.Equal(withoutUsb, Strings(removePreview["resulting_groups"]));
+        removeUsb["plan_sha256"] = removePreview["plan_sha256"]!.ToString();
+        await Send(removeUsb, apply: true, status: HttpStatusCode.Forbidden, session: deniedToken);
+        var wrongApply = Request(id1, rev1 + 1, [], removeGroups: ["usb"]);
+        wrongApply["plan_sha256"] = removePreview["plan_sha256"]!.ToString();
+        Assert.Equal("agent_policy_revision_conflict", (await Send(wrongApply, apply: true, status: HttpStatusCode.Conflict))["error"]!.ToString());
+        await Send(removeUsb, apply: true);
+
+        var storedAfterUsb = await ReadControlAsync(id1);
+        Assert.True(storedAfterUsb["manage_windows_audit"]!.GetValue<bool>());
+        Assert.Equal(withoutUsb, Strings(storedAfterUsb[WorkstationAuditPlan.GroupsKey]));
+        Assert.Equal(new[] { "usb" }, Strings(storedAfterUsb[AgentWorkstationAuditConsent.RemovedKey]));
+        Assert.Equal(id1.ToString("D"), storedAfterUsb[AgentWorkstationAuditConsent.RegistrationKey]!.ToString());
+
+        var afterUsb = (await CheckIn(id1, cert1, manager1)).Policy;
+        Assert.True(afterUsb.Control.ManageWindowsAudit);
+        Assert.Equal(withoutUsb, afterUsb.Control.WorkstationAuditGroups!);
+        Assert.Equal(new[] { "usb" }, afterUsb.RemovedAuditGroups);
+        var usbGuid = Assert.Single(WorkstationAuditPlan.Requirements("usb")).Guid;
+        Assert.Equal(0, native1.Query([usbGuid])[usbGuid]);
+
+        var afterUsbPreview = await Send(Request(id1, afterUsb.Revision, []));
+        Assert.Equal(withoutUsb, Strings(afterUsbPreview["active_groups"]));
+        Assert.DoesNotContain("usb", Strings(afterUsbPreview["active_groups"]));
+
+        var current1 = afterUsb;
+        foreach (string group in withoutUsb)
+        {
+            var removal = Request(id1, current1.Revision, [], removeGroups: [group]);
+            var plan = await Send(removal);
+            Assert.True(plan["can_apply"]!.GetValue<bool>());
+            removal["plan_sha256"] = plan["plan_sha256"]!.ToString();
+            await Send(removal, apply: true);
+            current1 = (await CheckIn(id1, cert1, manager1)).Policy;
+            Assert.DoesNotContain(group, current1.Control.WorkstationAuditGroups!);
+            var guid = Assert.Single(WorkstationAuditPlan.Requirements(group)).Guid;
+            Assert.Equal(0, native1.Query([guid])[guid]);
+        }
+        Assert.Empty(current1.Control.WorkstationAuditGroups!);
+        Assert.True(current1.Control.ManageWindowsAudit);
+        var emptyPreview = await Send(Request(id1, current1.Revision, []));
+        Assert.Null(emptyPreview["blocking_reason"]);
+        Assert.Empty(emptyPreview["active_groups"]!.AsArray());
+        Assert.False((await Send(Request(id1, current1.Revision, [], restore: true)))["can_apply"]!.GetValue<bool>());
+
+        using var key2 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (id2, cert2, _, manager2, rev2) = await PrepareLegacyAsync("ws-legacy-enable.example.test", key2, "ws-legacy-enable");
+        using var disposeCert2 = cert2;
+
+        var enableUsb = Request(id2, rev2, ["usb"]);
+        var enablePreview = await Send(enableUsb);
+        Assert.True(enablePreview["can_apply"]!.GetValue<bool>());
+        Assert.Equal(admitted, Strings(enablePreview["active_groups"]));
+        Assert.Equal(admitted, Strings(enablePreview["resulting_groups"]));
+        enableUsb["plan_sha256"] = enablePreview["plan_sha256"]!.ToString();
+        await Send(enableUsb, apply: true);
+
+        var afterEnable = (await CheckIn(id2, cert2, manager2)).Policy;
+        Assert.True(afterEnable.Control.ManageWindowsAudit);
+        Assert.Equal(admitted, afterEnable.Control.WorkstationAuditGroups!);
+        Assert.Equal(admitted, Strings((await Send(Request(id2, afterEnable.Revision, [])))["active_groups"]));
+
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await using var foreign = new NpgsqlCommand("""
+                update sli_agents
+                set collection_policy = jsonb_set(collection_policy, '{workstation_audit_consent_agent_id}', to_jsonb(@foreign::text))
+                where id = @agent
+                """, owner);
+            foreign.Parameters.AddWithValue("agent", id2);
+            foreign.Parameters.AddWithValue("foreign", Guid.NewGuid().ToString("D"));
+            await foreign.ExecuteNonQueryAsync(ct);
+        }
+        await CheckIn(id2, cert2, manager2);
+        var foreignPreview = await Send(Request(id2, afterEnable.Revision, []));
+        Assert.Null(foreignPreview["blocking_reason"]);
+        Assert.Empty(foreignPreview["active_groups"]!.AsArray());
+        await Send(Request(id2, afterEnable.Revision, [], removeGroups: ["usb"]), status: HttpStatusCode.BadRequest);
+
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await using var restoreOwner = new NpgsqlCommand("""
+                update sli_agents
+                set collection_policy = jsonb_set(collection_policy, '{workstation_audit_consent_agent_id}', to_jsonb(@own::text))
+                where id = @agent
+                """, owner);
+            restoreOwner.Parameters.AddWithValue("agent", id2);
+            restoreOwner.Parameters.AddWithValue("own", id2.ToString("D"));
+            await restoreOwner.ExecuteNonQueryAsync(ct);
+        }
+        await Assign(id2, afterEnable.Revision, [4624, 4625, 4688, 4698, 6416], []);
+        var afterStale = (await CheckIn(id2, cert2, manager2)).Policy;
+        var stalePreview = await Send(Request(id2, afterStale.Revision, []));
+        Assert.Null(stalePreview["blocking_reason"]);
+        Assert.Empty(stalePreview["active_groups"]!.AsArray());
+        await Send(Request(id2, afterStale.Revision, [], removeGroups: ["usb"]), status: HttpStatusCode.BadRequest);
+
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await using var disableManage = new NpgsqlCommand("""
+                update sli_agents
+                set collection_policy = (collection_policy - 'workstation_audit_groups' - 'workstation_audit_command_line'
+                    - 'workstation_audit_consent_agent_id' - 'workstation_audit_consent_profile_sha256'
+                    - 'workstation_audit_removed_groups') || '{"manage_windows_audit":false}'::jsonb
+                where id = @agent
+                """, owner);
+            disableManage.Parameters.AddWithValue("agent", id2);
+            await disableManage.ExecuteNonQueryAsync(ct);
+        }
+        await CheckIn(id2, cert2, manager2);
+        var unmanagedPreview = await Send(Request(id2, afterStale.Revision, []));
+        Assert.Null(unmanagedPreview["blocking_reason"]);
+        Assert.Empty(unmanagedPreview["active_groups"]!.AsArray());
+        await Send(Request(id2, afterStale.Revision, [], removeGroups: ["usb"]), status: HttpStatusCode.BadRequest);
+        Assert.False((await Send(Request(id2, afterStale.Revision, [], restore: true)))["can_apply"]!.GetValue<bool>());
+
+        using var key3 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (id3, cert3, native3, manager3, rev3) = await PrepareLegacyAsync("ws-legacy-restore.example.test", key3, "ws-legacy-restore");
+        using var disposeCert3 = cert3;
+
+        var restoreLegacy = Request(id3, rev3, [], restore: true);
+        var restorePreview = await Send(restoreLegacy);
+        Assert.True(restorePreview["can_apply"]!.GetValue<bool>());
+        Assert.Equal(admitted, Strings(restorePreview["active_groups"]));
+        Assert.Empty(restorePreview["resulting_groups"]!.AsArray());
+        restoreLegacy["plan_sha256"] = restorePreview["plan_sha256"]!.ToString();
+        await Send(restoreLegacy, apply: true);
+
+        var afterRestore = (await CheckIn(id3, cert3, manager3)).Policy;
+        Assert.Empty(afterRestore.Control.WorkstationAuditGroups!);
+        foreach (string group in admitted)
+        {
+            var guid = Assert.Single(WorkstationAuditPlan.Requirements(group)).Guid;
+            Assert.Equal(0, native3.Query([guid])[guid]);
+        }
+        var afterRestorePreview = await Send(Request(id3, afterRestore.Revision, []));
+        Assert.Empty(afterRestorePreview["active_groups"]!.AsArray());
+    }
+
     private static async Task<(Guid, X509Certificate2)> EnrollAsync(NpgsqlConnection db, WriteSqlPostgresTests.Certificates certificates,
         ECDsa key, Guid host, string machine, AgentManagementService management, AgentIdentityService identities, CancellationToken ct)
     {

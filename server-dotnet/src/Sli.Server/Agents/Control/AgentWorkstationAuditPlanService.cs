@@ -85,16 +85,19 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
             WorkstationAuditPlan.Requirements(entry.Key).Select(item => Observe(observed ? report : null, entry.Value.Family, item)).ToArray())).ToArray();
         var unavailable = requested.Except(options.Where(option => option.unavailable is null).Select(option => option.group)).ToArray();
         bool hasBinding = AgentWorkstationAuditConsent.IsBound(controls, agent);
-        string[] previous = hasBinding ? WorkstationAuditPlan.ReadGroups(controls[WorkstationAuditPlan.GroupsKey]) : [];
+        bool legacyManaged = !hasBinding && !controls.ContainsKey(WorkstationAuditPlan.GroupsKey)
+            && controls["manage_windows_audit"]?.GetValue<bool>() == true;
+        string[] previous = hasBinding ? WorkstationAuditPlan.ReadGroups(controls[WorkstationAuditPlan.GroupsKey])
+            : legacyManaged ? options.Where(option => option.unavailable is null).Select(option => option.group).ToArray() : [];
         bool previousCommand = hasBinding ? controls[WorkstationAuditPlan.CommandLineKey]?.GetValue<bool>() == true
-            : !controls.ContainsKey(WorkstationAuditPlan.GroupsKey) && controls["manage_windows_audit"]?.GetValue<bool>() == true
-                && controls["audit_process_command_line"]?.GetValue<bool>() == true && options.Any(option => option.group == "processes" && option.unavailable is null);
+            : legacyManaged && controls["audit_process_command_line"]?.GetValue<bool>() == true
+                && options.Any(option => option.group == "processes" && option.unavailable is null);
         if (remove && requested.Except(previous).Any()) throw Invalid();
         bool command = !restore && !(remove && requested.Contains("processes")) && (commandRequest ?? previousCommand);
         var chosen = restore ? [] : remove ? previous.Except(requested).ToArray() : WorkstationAuditPlan.Groups.Keys.Where(group => requested.Contains(group) || previous.Contains(group)
             || command && group == "processes").ToArray();
-        bool changed = restore ? hasBinding && previous.Length > 0
-            : (requested.Length != 0 || commandRequest.HasValue && hasBinding) && (!hasBinding || !previous.SequenceEqual(chosen) || previousCommand != command);
+        bool changed = restore ? previous.Length > 0
+            : (requested.Length != 0 || commandRequest.HasValue && (hasBinding || legacyManaged)) && (!hasBinding || !previous.SequenceEqual(chosen) || previousCommand != command);
 
         var definition = new
         {
