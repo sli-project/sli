@@ -427,6 +427,41 @@ public sealed partial class FileAuditReportTests
         Assert.Equal("pending", (await audit.Stored())["state"]!.ToString());
     }
 
+    // The agent reports a permanent failure as a conflict; the administrator's confirmation ends the turn-off.
+    [Fact]
+    public async Task A_turn_off_that_fails_for_good_frees_the_other_folders_after_accepting()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C", "D");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Change("apply", "C");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Report("C");
+        await audit.Change("restore", "A");
+        await audit.Report("A", "blocked", "restore_conflict");
+        Assert.Equal((true, true), await audit.Deliver("C"));
+        await Assert.ThrowsAsync<AgentControlException>(() => audit.Change("restore", "B"));
+
+        await audit.AcceptCurrent();
+        await audit.Report("A");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("C"));
+
+        await audit.TurnOff("B");
+        Assert.Equal((true, true), await audit.Deliver("C"));
+        await audit.Change("apply", "D");
+        await audit.Report("C");
+        await audit.Report("D");
+        Assert.True((await audit.Answer()).Events);
+        Assert.Equal((true, true), await audit.Deliver("C"));
+        Assert.Equal((true, true), await audit.Deliver("D"));
+    }
+
     [Fact]
     public async Task A_single_folder_at_the_journal_limit_delivers_its_events()
     {
