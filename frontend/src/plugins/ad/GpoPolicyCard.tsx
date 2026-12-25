@@ -42,13 +42,15 @@ const eventLabels: Record<number, MessageKey> = {
   6144: "reports.gpo.events_6144", 6145: "reports.gpo.events_6145", 1058: "reports.gpo.events_1058",
 };
 
-function PolicyEvents({ rows, state, manage, truncated }: {
-  rows: PolicyEvent[]; state: string; manage: boolean; truncated: boolean;
+function PolicyEvents({ rows, state, manage, truncated, onRetry }: {
+  rows: PolicyEvent[]; state: string; manage: boolean; truncated: boolean; onRetry: () => void;
 }) {
   const events = rows.filter(row => Object.hasOwn(eventLabels, row.event_id));
   return <>
     <h3 className="sli-ds-section-title">{t("reports.gpo.events_title")}</h3>
     {state === "restricted" ? <div role="status">{t("reports.gpo.events_restricted")}</div>
+      : state === "error" ? <div role="alert">{t("reports.gpo.events_failed")}{" "}
+          <Button onClick={onRetry}>{t("state.retry")}</Button></div>
       : state !== "ok" && state !== "partial" && state !== "limited" ? <div role="status">{t("reports.gpo.events_unavailable")}</div>
       : <>
         {state === "limited" && <div role="status">{t("reports.gpo.events_scope")}</div>}
@@ -183,15 +185,15 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
   const links = useMemo(() => groupPolicyLinks(fields?.links ?? []), [fields]);
   const history = useQuery({
     queryKey: ["report-v2", "gpo-policy-history", domain, policyId, selectedSnapshot, period],
-    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({ tab: "changes", period, ...policyParams, snapshot: String(selectedSnapshot) })),
+    queryFn: ({ signal }) => api.reportV2Data(definition.key, new URLSearchParams({ tab: "changes", period, ...policyParams, snapshot: String(selectedSnapshot) }), signal),
     enabled: enabled && exact && Boolean(policy) && (tab === "changes" || tab === "settings" && Boolean(item)),
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
   });
   const events = useQuery({
     queryKey: ["report-v2", "gpo-policy-events", domain, policyId, selectedSnapshot, period],
-    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({
+    queryFn: ({ signal }) => api.reportV2Data(definition.key, new URLSearchParams({
       tab: "changes", period, ...policyParams, snapshot: String(selectedSnapshot), policy_events: "1",
-    })),
+    }), signal),
     enabled: definition.policy_events === true && enabled && exact && Boolean(policy) && tab === "changes",
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
   });
@@ -211,7 +213,9 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
   const changes = matchedHistory ? (history.data?.collections as CardCollections | undefined)?.changes ?? [] : [];
   const historyState = history.data?.coverage.policy_history_state;
   const matchedEvents = events.data?.coverage.snapshot_id === selectedSnapshot && String(events.data?.coverage.domain_id) === domain;
-  const eventState = matchedEvents && !events.isError ? events.data?.coverage.policy_events_state : undefined;
+  const eventState = events.isError ? "error"
+    : matchedEvents && typeof events.data?.coverage.policy_events_state === "string"
+      ? events.data.coverage.policy_events_state : "unavailable";
   const linkCount = links.length || (policy.link_count === 0 || sources?.links === "observed" ? 0 : undefined);
   const items = policyTabs.map((key) => {
     const count = key === "settings" && (settings.length || policy.setting_count != null) ? settings.length : key === "links" ? linkCount : undefined;
@@ -236,9 +240,10 @@ export function GpoPolicyCard({ definition, domain, initial, backHref }: {
         <GpoChangePeriod value={period} onChange={(next) => changeLocation("changes", item, next)} window={history.data?.window}/>
         {definition.policy_events && <>
           {events.isPending ? <span role="status">{t("state.loading")}</span> :
-            <PolicyEvents state={typeof eventState === "string" ? eventState : "unavailable"}
-              rows={(events.data?.collections as CardCollections | undefined)?.policy_events ?? []}
-              manage={events.data?.coverage.policy_events_manage === true} truncated={events.data?.coverage.policy_events_truncated === true}/>}
+            <PolicyEvents state={eventState}
+              rows={matchedEvents && !events.isError ? (events.data?.collections as CardCollections | undefined)?.policy_events ?? [] : []}
+              manage={events.data?.coverage.policy_events_manage === true} truncated={events.data?.coverage.policy_events_truncated === true}
+              onRetry={() => void events.refetch()}/>}
           <h3 className="sli-ds-section-title">{t("reports.gpo.events_changes")}</h3>
         </>}
         {history.isPending ? <span role="status">{t("state.loading")}</span> :
