@@ -56,6 +56,7 @@ Since the release of 18 December 2026.
 - Аудит папок рассчитан на небольшие папки. На один файловый сервер помещается обычно от 8 до 20 тысяч файлов и папок, при очень длинных путях меньше. Дальше SLI аудит не ставит и сообщает об этом на экране. Включение большой папки идёт больше часа, отменить его нельзя.
 - Если папку переименовали после включения аудита, после выключения на ней остаётся аудит SLI.
 - Если человек изменил права в самой записи аудита SLI, выключение не завершится, пока он не удалит эту запись в Windows. До этого включить аудит других папок на том же сервере нельзя.
+- Если при выключении аудита какой-то файл не удалось открыть, SLI всё равно пишет «выключено», а на этом файле может остаться аудит SLI.
 - Правила Sigma по умолчанию выключены.
 
 ## Known limitations
@@ -71,6 +72,7 @@ Since the release of 18 December 2026.
 - Folder auditing is meant for small folders. One file server usually has room for 8,000 to 20,000 files and folders, fewer if the paths are very long. Beyond that, SLI does not turn auditing on and says so on the screen. Turning on a large folder takes more than an hour and cannot be cancelled.
 - If a folder is renamed after auditing was turned on, SLI auditing stays on it after auditing is turned off.
 - If someone changes the rights in the SLI audit entry itself, turning auditing off does not finish until they delete that entry in Windows. Until then, auditing cannot be turned on for other folders on the same server.
+- If a file could not be opened while auditing was being turned off, SLI still shows auditing as turned off, and SLI auditing may stay on that file.
 - Sigma rules are off by default.
 
 ## До беты
