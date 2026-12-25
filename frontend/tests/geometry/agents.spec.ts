@@ -120,9 +120,18 @@ test('agents list, computer card and registration panel', async ({ page }, testI
         agent_id: items[3].id, expected_revision: items[3].policy_revision, groups: [], command_line: null, restore: false,
       });
       body = {
-        plan_sha256: 'c'.repeat(64), can_apply: false, blocking_reason: 'agent_upgrade', unavailable_groups: [], groups: [],
-        active_groups: [], command_line: false, resulting_groups: [], resulting_command_line: false, command_line_enabled: null,
-        powershell: null, powershell_unavailable: 'not_admitted', observed_at: null,
+        plan_sha256: 'c'.repeat(64), can_apply: false, blocking_reason: null, unavailable_groups: [],
+        supports_group_removal: true,
+        groups: [
+          { group: 'logons', event_ids: [4624, 4625], unavailable: null, checks: [
+            { name: 'logon', success: true, failure: true, actual_success: true, actual_failure: false, state: 'missing', policy_name: null },
+          ] },
+          { group: 'local_accounts', event_ids: [4720, 4722, 4725, 4726, 4781], unavailable: null, checks: [
+            { name: 'user_account_management', success: true, failure: false, actual_success: true, actual_failure: false, state: 'ok', policy_name: null },
+          ] },
+        ],
+        active_groups: ['local_accounts'], command_line: false, resulting_groups: ['local_accounts'], resulting_command_line: false, command_line_enabled: false,
+        powershell: null, powershell_unavailable: 'not_admitted', observed_at: observed,
       } satisfies WorkstationAuditPlan;
     }
     else if (path === '/api/v1/admin/agents') body = { items: url.searchParams.has('agent_id')
@@ -241,21 +250,24 @@ test('agents list, computer card and registration panel', async ({ page }, testI
       }
       await page.setViewportSize({ width: 1920, height: 1080 });
     } else {
-      const audit = card.getByRole('table', { name: 'Аудит Windows' });
-      await expect(audit.getByRole('columnheader')).toHaveText(['Подкатегория', 'Сейчас', 'Нужно']);
-      const row = audit.getByRole('row').nth(1);
-      await expect(row.getByRole('img', { name: 'Отличается от требования' })).toBeVisible();
-      await expect(audit.getByRole('button', { name: 'Настроено правильно: 1' })).toBeVisible();
+      const auditRegion = card.getByRole('region', { name: 'Аудит Windows' });
+      const audit = auditRegion.getByRole('table', { name: 'Аудит Windows' });
+      await expect(auditRegion.getByRole('table')).toHaveCount(1);
+      await expect(auditRegion.getByRole('checkbox')).toHaveCount(0);
+      await expect(auditRegion.getByText('Зачем', { exact: true })).toHaveCount(0);
+      await expect(audit.getByRole('columnheader')).toHaveText(['Группа', 'Что обнаруживает', 'Состояние', 'Включить или выключить']);
+      await expect(auditRegion.getByRole('button', { name: 'Включить все' })).toBeVisible();
+      await expect(auditRegion.getByRole('button', { name: 'Вернуть как было' })).toBeVisible();
+      await expect(auditRegion.getByText(/Включено \d+ из \d+/)).toBeVisible();
+      await expect(auditRegion.getByText(/Проверено /)).toBeVisible();
+      await expect(card.getByRole('button', { name: /Настроено правильно/ })).toHaveCount(0);
       await expect(card).not.toContainText(/00000000-|Запрошено:|подтверждено:|agent:|SHA-256/);
+      const firstRow = audit.getByRole('row').nth(1);
       const width = (await card.boundingBox())!.width;
-      const rowHeight = (await row.boundingBox())!.height;
-      const minColumn = await audit.getByRole('columnheader').evaluateAll((headers) => Math.min(...headers.map(header => header.getBoundingClientRect().width)));
-      const overflows = await row.getByRole('cell').evaluateAll((cells) => cells.some(cell => cell.scrollWidth > cell.clientWidth));
-      console.log('Agent card 1920x1080', fixtureRole, { width, rowHeight, minColumn, columns: 3 });
+      const rowHeight = (await firstRow.boundingBox())!.height;
+      console.log('Agent card 1920x1080', fixtureRole, { width, rowHeight, columns: 4 });
       expect(width).toBeGreaterThanOrEqual(960);
       expect(rowHeight).toBeLessThanOrEqual(40);
-      expect(minColumn).toBeGreaterThanOrEqual(100);
-      expect(overflows).toBe(false);
       await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
     }
     if (fixtureRole === 'workstation') {

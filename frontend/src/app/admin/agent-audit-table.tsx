@@ -1,10 +1,8 @@
 import { useId, useState } from "react";
-import { Button as AriaButton, Dialog, Heading, Modal, ModalOverlay, Switch } from "react-aria-components";
 import { api, type AgentItem, type AgentWindowsAudit } from "../../api/client";
 import type { AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation } from "../../api/agent-audit-types";
-import { Button, DataTable, type TableColumn } from "../../design-system";
+import { Button } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
-import { formatDateTime } from "../../shared/date-time";
 import { authenticationPolicyChannel, dcFirewallChannel, smbAuditChannel } from "./agent-actions";
 import {
   auditPlanLabel, buildDisablePlanInput, buildEnablePlanInput, confirmationMessages,
@@ -12,7 +10,10 @@ import {
   isDcGroupRemovable, isStalePlanError, optionalGroupIssue, planErrorMessageKey,
   supportsDcGroupRemoval, templateFailure,
 } from "./agent-audit-plan";
-import "./agent-audit-plan.css";
+import {
+  actualMaskText, auditMaskText, AuditTableView, formatAuditRowStatus,
+  type AuditConfirmDialog, type AuditRowTone, type AuditSettingDetail, type AuditTableRow,
+} from "./audit-settings-table";
 
 type SettingKind = "subcategory" | "channel" | "sacl" | "setting" | "ldap_level" | "ldap_signing" | "ldap_cbt";
 type CatalogSetting = { name: string; kind: SettingKind; mask?: 1 | 2 | 3; readOnly?: boolean };
@@ -175,12 +176,7 @@ const SETTING_CHANNELS = new Set([
   "Microsoft-Windows-DNSServer/Audit", authenticationPolicyChannel, smbAuditChannel, dcFirewallChannel,
 ]);
 
-type SettingDetail = {
-  key: string;
-  label: string;
-  requiredText: string;
-  currentText: string;
-  ownerText: string;
+type SettingDetail = AuditSettingDetail & {
   inForce: boolean | null;
   gpoManaged: boolean;
   policyName: string | null;
@@ -202,7 +198,7 @@ type ComputedRow = {
   isGpoControlled: boolean;
   policyNames: string[];
   statusText: string;
-  statusTone?: "ok" | "muted" | "danger" | "pending";
+  statusTone?: AuditRowTone;
   checked: boolean;
   switchDisabled: boolean;
   blockReason?: string;
@@ -232,35 +228,6 @@ type OptionalConfirm = {
   title: string;
   warning: string;
 };
-
-function formatEventIds(ids: number[]) {
-  const sorted = [...new Set(ids)].sort((a, b) => a - b);
-  if (!sorted.length) return "—";
-  const parts: string[] = [];
-  let index = 0;
-  while (index < sorted.length) {
-    let end = index;
-    while (end + 1 < sorted.length && sorted[end + 1] === sorted[end] + 1) end++;
-    if (end - index >= 3) parts.push(`${sorted[index]}–${sorted[end]}`);
-    else {
-      for (let cursor = index; cursor <= end; cursor++) parts.push(String(sorted[cursor]));
-    }
-    index = end + 1;
-  }
-  return parts.join(", ");
-}
-
-function maskText(mask: 1 | 2 | 3) {
-  return t(mask === 3 ? "agents.auditMask.both" : mask === 1 ? "agents.auditMask.success" : "agents.auditMask.failure");
-}
-
-function actualMaskText(success: boolean | null, failure: boolean | null) {
-  if (success === null || failure === null) return "—";
-  if (success && failure) return t("agents.auditMask.both");
-  if (success) return t("agents.auditMask.success");
-  if (failure) return t("agents.auditMask.failure");
-  return t("agents.auditTable.val.none");
-}
 
 function settingLabel(name: string) {
   if (name === "ldap_signing") return t("agents.auditPlan.ldapSigning");
@@ -384,18 +351,18 @@ function buildSettingDetail(
         currentText = actualMaskText(req.actual_success, req.actual_failure);
       } else if (taskCheck?.confirmed === true) {
         inForce = true;
-        currentText = maskText(mask);
+        currentText = auditMaskText(mask);
       } else if (taskCheck?.confirmed === false || effectiveState === "missing" || effectiveState === "restored") {
         inForce = false;
         currentText = t("agents.auditTable.val.none");
       } else if (effectiveState === "ok") {
         inForce = true;
-        currentText = maskText(mask);
+        currentText = auditMaskText(mask);
       }
     }
     return {
       key: name, label: settingLabel(name),
-      requiredText: maskText(mask), currentText,
+      requiredText: auditMaskText(mask), currentText,
       ownerText: ownerLabel(current, effectiveState, policyName, enabledAt, sliManaged),
       inForce, gpoManaged, policyName, failureText, informational,
     };
@@ -430,7 +397,6 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
   const availableGroups = new Set<string>(options ? options.map(option => option.group) : defaultDcAuditGroups);
   const confirmation = agent.dc_role_confirmation;
   const descriptionId = useId();
-  const confirmDescriptionId = useId();
 
   const [expandedRow, setExpandedRow] = useState<string | null>(() => {
     const matched = initialAuditGroups(enable, agent, options);
@@ -561,37 +527,15 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     const rowError = rowErrors[spec.key];
     const settingFailure = settings.map(item => item.failureText).find((text): text is string => Boolean(text));
 
-    let statusText = "—";
-    let statusTone: ComputedRow["statusTone"] = "muted";
-    if (pending) {
-      statusText = t(pending.action === "enabling" ? "agents.auditTable.enabling" : "agents.auditTable.disabling");
-      statusTone = "pending";
-    } else if (rowError) {
-      statusText = t(rowError.action === "disabling" ? "agents.auditTable.disableFailed" : "agents.auditTable.enableFailed");
-      statusTone = "danger";
-    } else if (total > 0) {
-      let base: string | null = null;
-      if (isEnabled) {
-        base = t("agents.auditTable.enabled");
-        statusTone = "ok";
-      } else if (disabledCount > 0 && inForceCount === 0 && disabledCount === total) {
-        base = t("agents.auditTable.disabled");
-        statusTone = "muted";
-      } else if (disabledCount > 0) {
-        base = t("agents.auditTable.disabledPartial", { disabled: disabledCount, total });
-        statusTone = "muted";
-      }
-      if (isGpoControlled) {
-        if (policyNames.length > 0) {
-          const suffix = t("agents.auditTable.policySuffix", { name: policyNames.join(", ") });
-          statusText = base ? `${base}${suffix}` : t("agents.auditTable.managedByGpo");
-        } else {
-          statusText = base ? `${base} · ${t("agents.auditTable.managedByGpo")}` : t("agents.auditTable.managedByGpo");
-        }
-      } else if (base) {
-        statusText = base;
-      }
-    }
+    const { statusText, statusTone } = formatAuditRowStatus({
+      pendingAction: pending?.action,
+      errorAction: rowError?.action,
+      total,
+      inForceCount,
+      disabledCount,
+      isGpoControlled,
+      policyNames,
+    });
 
     const canTurnOn = offeredGroups.length > 0 && enableableGroups.length > 0 && !isGpoControlled;
     const canTurnOff = removableGroups.length > 0 && supportsGroupRemoval && !isGpoControlled;
@@ -845,170 +789,94 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     }
   }
 
-  const columns: TableColumn<ComputedRow>[] = [
-    {
-      key: "group",
-      label: t("agents.auditTable.col.group"),
-      width: "26%",
-      wrap: true,
-      render: row => <span className="sli-agent-audit-table__group">
-        <span aria-hidden="true" className="sli-agent-audit-table__chevron">{expandedRow === row.spec.key ? "▾" : "▸"}</span>
-        <span>{row.title}</span>
-      </span>,
-    },
-    {
-      key: "detect",
-      label: t("agents.auditTable.col.detect"),
-      width: "40%",
-      wrap: true,
-      value: row => row.detect,
-    },
-    {
-      key: "status",
-      label: t("agents.auditTable.col.status"),
-      width: "26%",
-      wrap: true,
-      render: row => <span className="sli-agent-audit-table__status" data-tone={row.statusTone}>
-        <span>{row.statusText}</span>
-        {row.canRetry ? <Button variant="ghost" className="sli-agent-audit-table__retry" disabled={controlsDisabled} onClick={event => {
-          event.stopPropagation();
-          const retry = rowErrors[row.spec.key]?.retry;
-          if (retry) runRetry(retry);
-        }}>{t("agents.auditTable.retry")}</Button> : null}
-      </span>,
-    },
-    {
-      key: "toggle",
-      label: "",
-      width: "8%",
-      align: "end",
-      renderHeader: () => <span className="sli-ds-sr-only">{t("agents.auditTable.col.toggle")}</span>,
-      render: row => <div className="sli-agent-audit-table__switch"
-        onClick={event => event.stopPropagation()}
-        onKeyDown={event => event.stopPropagation()}>
-        <Switch className="sli-ds-switch" aria-label={row.title}
-          isSelected={row.checked} isDisabled={row.switchDisabled}
-          onChange={next => toggleRow(row, next)}>
-          <span className="sli-ds-switch__track" aria-hidden="true"/>
-        </Switch>
-      </div>,
-    },
-  ];
-
-  function renderDetails(row: ComputedRow) {
+  const tableRows: AuditTableRow[] = rows.map(row => {
     const optionalId = row.spec.optionalSwitch && row.optionalOffered ? row.spec.optionalSwitch : undefined;
     const optional = optionalId ? optionalState(optionalId) : undefined;
     const retryAction = rowErrors[row.spec.key]?.retry;
-    const eventList = optionalId === "adws_connections" && !row.offeredGroups.length
+    const eventIds = optionalId === "adws_connections" && !row.offeredGroups.length
       ? [...GROUP_EVENT_IDS.adws_connections]
       : optionalId === "firewall_blocks" && !row.offeredGroups.length
         ? [...GROUP_EVENT_IDS.firewall_blocks]
         : row.eventIds;
 
-    return <div className="sli-agent-audit-details">
-      {row.settings.length > 0 ? <div className="sli-agent-audit-details__grid" role="group" aria-label={row.title}>
-        <div className="sli-agent-audit-details__head">
-          <span>{t("agents.auditTable.details.setting")}</span>
-          <span>{t("agents.auditTable.details.required")}</span>
-          <span>{t("agents.auditTable.details.current")}</span>
-          <span>{t("agents.auditTable.details.owner")}</span>
-        </div>
-        {row.settings.map(item => <div className="sli-agent-audit-details__row" key={item.key}>
-          <span>{item.label}</span>
-          <span>{item.requiredText}</span>
-          <span>{item.currentText}</span>
-          <span>{item.ownerText}</span>
-        </div>)}
-      </div> : null}
-      {row.failureReason || row.blockReason ? <div className="sli-agent-audit-details__issue" role={row.failureReason ? "alert" : "status"}>
-        <span>{row.failureReason ?? row.blockReason}</span>
-        {retryAction ? <Button disabled={controlsDisabled} onClick={() => runRetry(retryAction)}>{t("agents.auditTable.retry")}</Button> : null}
-      </div> : null}
-      <div className="sli-agent-audit-details__events">
-        {t("agents.auditTable.events", { ids: formatEventIds(eventList) })}
-      </div>
-      {optional && optionalId ? <div className="sli-agent-audit-details__optional">
-        <div className="sli-agent-audit-details__optional-text">
-          <span>{optional.title}</span>
-          <small>{optional.warning}</small>
-        </div>
-        <div className="sli-agent-audit-table__switch"
-          onClick={event => event.stopPropagation()}
-          onKeyDown={event => event.stopPropagation()}>
-          <Switch className="sli-ds-switch" aria-label={optional.title}
-            isSelected={optional.checked} isDisabled={optional.disabled}
-            onChange={next => {
-              if (next) {
-                setAdwsThreshold(String(agent.collection_policy?.adws_burst_threshold || ""));
-                setConfirmOptional({ id: optionalId, rowKey: row.spec.key, title: optional.title, warning: optional.warning });
-              } else {
-                runOptionalChange(optionalId, row.spec.key, false);
-              }
-            }}>
-            <span className="sli-ds-switch__track" aria-hidden="true"/>
-          </Switch>
-        </div>
-      </div> : null}
-    </div>;
-  }
+    return {
+      key: row.spec.key,
+      title: row.title,
+      detect: row.detect,
+      statusText: row.statusText,
+      statusTone: row.statusTone,
+      checked: row.checked,
+      switchDisabled: row.switchDisabled,
+      settings: row.settings,
+      eventIds,
+      issueText: row.failureReason ?? row.blockReason,
+      issueTone: row.failureReason ? "alert" : "status",
+      canRetry: row.canRetry,
+      onToggle: next => toggleRow(row, next),
+      onRetry: retryAction ? () => runRetry(retryAction) : undefined,
+      optional: optional && optionalId ? {
+        title: optional.title,
+        warning: optional.warning,
+        checked: optional.checked,
+        disabled: optional.disabled,
+        onToggle: next => {
+          if (next) {
+            setAdwsThreshold(String(agent.collection_policy?.adws_burst_threshold || ""));
+            setConfirmOptional({ id: optionalId, rowKey: row.spec.key, title: optional.title, warning: optional.warning });
+          } else {
+            runOptionalChange(optionalId, row.spec.key, false);
+          }
+        },
+      } : undefined,
+    };
+  });
 
-  return <section className="sli-agent-audit-table" aria-label={t("agents.windowsAudit")}>
-    {canManage && confirmation ? <div className="sli-agent-audit-restore">
-      <p role="status" id={descriptionId}>{t(confirmationMessages[confirmation])}</p>
-      {confirmation === "available" && agent.machine_role == null && Number.isSafeInteger(agent.server_id)
-        ? <div><Button aria-describedby={descriptionId} disabled={globalDisabled} onClick={() => void confirmRole()}>
-          {t("agents.auditPlan.confirmRole")}
-        </Button></div> : null}
-    </div> : null}
-    {agent.dc_collection_suspended ? <p role="alert">{t("agents.dcCollectionSuspended")}</p> : null}
-    <div className="sli-agent-audit-table__toolbar">
-      {hasReport ? <span className="sli-agent-audit-table__summary">{t("agents.auditTable.enabledSummary", { enabled: enabledRowCount, total: totalRowCount })}</span> : null}
-      {!allComplete ? <Button variant="primary" disabled={controlsDisabled || !enableAllGroups.length} onClick={enableAll}>
-        {t("agents.auditTable.enableAll")}
-      </Button> : null}
-      {checkedAt ? <span className="sli-agent-audit-table__checked">
-        {t("agents.auditTable.checkedAt", { date: formatDateTime(checkedAt, timeZone, { withYear: false }) })}
-      </span> : null}
-    </div>
-    {globalError ? <div className="sli-agent-audit-details__issue" role="alert">
-      <span>{globalError.message}</span>
-      {globalError.retry ? <Button disabled={controlsDisabled} onClick={() => { if (globalError.retry) runRetry(globalError.retry); }}>{t("agents.auditTable.retry")}</Button> : null}
-    </div> : null}
-    <DataTable
-      columns={columns}
-      rows={rows}
-      rowKey={row => row.spec.key}
-      caption={t("agents.windowsAudit")}
-      density="compact"
-      showFooter={false}
-      stickyHeader={false}
-      selectedKey={expandedRow ?? undefined}
-      onRowClick={row => setExpandedRow(prev => prev === row.spec.key ? null : row.spec.key)}
-      renderExpandedRow={renderDetails}
-    />
-    <ModalOverlay className="sli-ds-modal" isOpen={Boolean(confirmOptional)} isDismissable onOpenChange={open => { if (!open) setConfirmOptional(null); }}>
-      <Modal className="sli-ds-modal__panel">
-        <Dialog className="sli-agent-audit-confirm" aria-describedby={confirmDescriptionId}>
-          {confirmOptional ? <>
-            <Heading slot="title" level={2}>{confirmOptional.title}</Heading>
-            <p id={confirmDescriptionId}>{confirmOptional.warning}</p>
-            {confirmOptional.id === "adws_connections" ? <label className="sli-ds-field">
-              <span>{t("agents.auditPlan.adwsLimit")}</span>
-              <input type="number" min={1} max={2147483647} step={1} placeholder={t("agents.auditPlan.adwsAutomatic")}
-                value={adwsThreshold} onChange={event => setAdwsThreshold(event.target.value)}/>
-            </label> : null}
-            <div className="sli-ds-form__actions">
-              <AriaButton className="sli-ds-button" autoFocus onPress={() => setConfirmOptional(null)}>{t("agents.cancel")}</AriaButton>
-              <AriaButton className="sli-ds-button sli-ds-button--primary" isDisabled={controlsDisabled} onPress={() => {
-                const chosen = confirmOptional;
-                const threshold = adwsThreshold;
-                setConfirmOptional(null);
-                runOptionalChange(chosen.id, chosen.rowKey, true, threshold);
-              }}>{t("agents.auditApply")}</AriaButton>
-            </div>
-          </> : null}
-        </Dialog>
-      </Modal>
-    </ModalOverlay>
-  </section>;
+  const confirmDialog: AuditConfirmDialog | null = confirmOptional ? {
+    title: confirmOptional.title,
+    description: confirmOptional.warning,
+    confirmLabel: t("agents.auditApply"),
+    confirmDisabled: controlsDisabled,
+    extra: confirmOptional.id === "adws_connections" ? <label className="sli-ds-field">
+      <span>{t("agents.auditPlan.adwsLimit")}</span>
+      <input type="number" min={1} max={2147483647} step={1} placeholder={t("agents.auditPlan.adwsAutomatic")}
+        value={adwsThreshold} onChange={event => setAdwsThreshold(event.target.value)}/>
+    </label> : null,
+    onClose: () => setConfirmOptional(null),
+    onConfirm: () => {
+      const chosen = confirmOptional;
+      const threshold = adwsThreshold;
+      setConfirmOptional(null);
+      runOptionalChange(chosen.id, chosen.rowKey, true, threshold);
+    },
+  } : null;
+
+  return <AuditTableView
+    beforeToolbar={<>
+      {canManage && confirmation ? <div className="sli-agent-audit-restore">
+        <p role="status" id={descriptionId}>{t(confirmationMessages[confirmation])}</p>
+        {confirmation === "available" && agent.machine_role == null && Number.isSafeInteger(agent.server_id)
+          ? <div><Button aria-describedby={descriptionId} disabled={globalDisabled} onClick={() => void confirmRole()}>
+            {t("agents.auditPlan.confirmRole")}
+          </Button></div> : null}
+      </div> : null}
+      {agent.dc_collection_suspended ? <p role="alert">{t("agents.dcCollectionSuspended")}</p> : null}
+    </>}
+    rows={tableRows}
+    expandedRow={expandedRow}
+    onToggleExpand={key => setExpandedRow(prev => prev === key ? null : key)}
+    hasReport={hasReport}
+    enabledCount={enabledRowCount}
+    totalCount={totalRowCount}
+    showEnableAll={!allComplete}
+    enableAllDisabled={controlsDisabled || !enableAllGroups.length}
+    onEnableAll={enableAll}
+    checkedAt={checkedAt}
+    timeZone={timeZone}
+    retryDisabled={controlsDisabled}
+    globalError={globalError ? {
+      message: globalError.message,
+      onRetry: globalError.retry ? () => { if (globalError.retry) runRetry(globalError.retry); } : undefined,
+    } : undefined}
+    confirmDialog={confirmDialog}
+  />;
 }
