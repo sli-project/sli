@@ -290,4 +290,110 @@ public sealed class AgentStopEpisodePostgresTests
         Assert.Equal(2, Convert.ToInt32(records.GetValue(3)));
         Assert.False(await records.ReadAsync(ct));
     }
+
+    [Theory]
+    [InlineData("marked", 0, 1)]
+    [InlineData("unmarked", 1, 1)]
+    [InlineData("marked_then_unmarked", 1, 2)]
+    public async Task Windows_shutdown_mark_survives_storage_and_excludes_only_marked_7036(
+        string scenario, int expectedFindings, int expectedSeen)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var at = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-7);
+        var unmarkedAt = at.AddSeconds(1);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+
+        if (scenario is "marked" or "marked_then_unmarked")
+        {
+            var markedRows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [7036],
+                eventChannel: "System", nativeTimestamps: [SemanticJson.Stamp(at)],
+                nativeFields: new Dictionary<string, string>
+                {
+                    ["ServiceName"] = "SLIAgentNet",
+                    ["State"] = "stopped",
+                    ["WindowsShutdown"] = "true",
+                },
+                packetId: Guid.NewGuid(), sequence: 1, firstRecordId: 1);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, markedRows, ct);
+        }
+        if (scenario is "unmarked" or "marked_then_unmarked")
+        {
+            bool secondPacket = scenario == "marked_then_unmarked";
+            var unmarkedRows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [7036],
+                eventChannel: "System",
+                registered: secondPacket ? (agent, agent, 900001, 1) : null,
+                nativeTimestamps: [SemanticJson.Stamp(secondPacket ? unmarkedAt : at)],
+                nativeFields: new Dictionary<string, string>
+                {
+                    ["ServiceName"] = "SLIAgentNet",
+                    ["State"] = "stopped",
+                },
+                packetId: Guid.NewGuid(), sequence: secondPacket ? 2 : 1, firstRecordId: secondPacket ? 2 : 1);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, unmarkedRows, ct);
+        }
+
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'telegram',true);
+            """, ct);
+
+        if (scenario is "marked" or "marked_then_unmarked")
+        {
+            await using var stored = new NpgsqlCommand(
+                "select fields->>'WindowsShutdown' from event_hot where event_kind=7036 and event_record_id=1", owner);
+            Assert.Equal("true", await stored.ExecuteScalarAsync(ct));
+        }
+
+        await using var runtime = PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 16);
+
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var sql = new DetectionSql(worker, tx);
+            var sources = await sql.Rows("select source from public.t109_detection_sources()", ct);
+            var source = Assert.Single(sources)["source"]!.AsObject();
+            var scope = PasswordScope.Read(source["scope"]);
+            var native = await sql.Rows("select * from public.read_t109_native(@scope::jsonb)", ct, ("scope", scope.Document));
+            var parsed = DetectionNative.ParseEvents(scope, native);
+            if (scenario is "marked" or "marked_then_unmarked")
+                Assert.Contains(parsed, row => row.Get("WindowsShutdown") == "true");
+            if (scenario is "unmarked" or "marked_then_unmarked")
+                Assert.Contains(parsed, row => row.Get("WindowsShutdown") == "");
+
+            int jobs = await DetectionProducer.RunPrecursors(sql, source, DateTimeOffset.UtcNow, ct);
+            Assert.Equal(expectedFindings, jobs);
+            await tx.CommitAsync(ct);
+        }
+
+        Assert.Equal(expectedFindings, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
+
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var sql = new DetectionSql(worker, tx);
+            var sources = await sql.Rows("select source from public.t109_detection_sources()", ct);
+            var source = Assert.Single(sources)["source"]!.AsObject();
+            Assert.Equal(0, await DetectionProducer.RunPrecursors(sql, source, DateTimeOffset.UtcNow, ct));
+            await tx.CommitAsync(ct);
+        }
+
+        await using var result = new NpgsqlCommand("""
+            select count(*), min(first_seen_utc::timestamptz),
+                (select count(*) from notification_outbox where channel='telegram'),
+                (select count(*) from semantic_t109_seen)
+            from findings where rule_code='semantic.qw.agent-tamper'
+            """, owner);
+        await using var reader = await result.ExecuteReaderAsync(ct);
+        Assert.True(await reader.ReadAsync(ct));
+        Assert.Equal(expectedFindings, reader.GetInt64(0));
+        if (expectedFindings == 1)
+            Assert.Equal(scenario == "marked_then_unmarked" ? unmarkedAt : at, reader.GetFieldValue<DateTimeOffset>(1));
+        Assert.Equal(expectedFindings, reader.GetInt64(2));
+        Assert.Equal(expectedSeen, reader.GetInt64(3));
+    }
 }

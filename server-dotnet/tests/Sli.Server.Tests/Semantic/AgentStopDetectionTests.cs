@@ -70,6 +70,68 @@ public sealed class AgentStopDetectionTests
         Assert.Empty(AttackPrecursors.DetectEvents([Row("1", 7036, new() { ["param1"] = "SLIAgentNet", ["param2"] = "running" }), Row("2", 7036, new() { ["param1"] = "OtherService", ["param2"] = "stopped" })], At));
     }
 
+    [Theory]
+    [InlineData(7040, "System", "Service Control Manager", "param4", "SLIAgentNet", "param3", "disabled")]
+    [InlineData(7045, "System", "Service Control Manager", "ServiceName", "SLIAgentNet", "StartType", "disabled")]
+    [InlineData(4688, "Security", "Microsoft-Windows-Security-Auditing", "CommandLine", "sc stop SLIAgentNet", null, null)]
+    [InlineData(4104, "Microsoft-Windows-PowerShell/Operational", "Microsoft-Windows-PowerShell", "ScriptBlockText", "Stop-Service SLIAgentNet", null, null)]
+    public async Task Marked_7040_and_other_tamper_events_stay_problems(
+        int eventId, string channel, string provider, string key1, string value1, string? key2, string? value2)
+    {
+        var fields = new JsonObject { [key1] = value1, ["WindowsShutdown"] = "true" };
+        if (key2 is not null) fields[key2] = value2;
+        var row = Row("1", eventId, fields) with { Channel = channel, Provider = provider };
+        var pending = new HashSet<string>(StringComparer.Ordinal);
+        var sql = new FakeDetectionSql(throwOnQuery: true);
+
+        var kept = await DetectionProducer.ExcludeExpectedAgentStops(sql, Scope, [row], At, new PrecursorPolicy(), null, pending, TestContext.Current.CancellationToken);
+
+        Assert.Single(kept);
+        Assert.Empty(pending);
+        var signal = Assert.Single(AttackPrecursors.DetectEvents(kept, At));
+        Assert.Equal("qw.agent-tamper", signal["rule_id"]!.ToString());
+    }
+
+    [Fact]
+    public async Task Marked_7036_skips_update_query_and_excludes_by_record_identity_only()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var marked = Row("10", 7036, new() { ["ServiceName"] = "SLIAgentNet", ["State"] = "stopped", ["WindowsShutdown"] = "true" })
+            with { Channel = "System", Provider = "Service Control Manager" };
+        var unmarkedSameTime = Row("11", 7036, new() { ["ServiceName"] = "SLIAgentNet", ["State"] = "stopped" })
+            with { Channel = "System", Provider = "Service Control Manager" };
+        var otherServiceMarked = Row("12", 7036, new() { ["ServiceName"] = "OtherService", ["State"] = "stopped", ["WindowsShutdown"] = "true" })
+            with { Channel = "System", Provider = "Service Control Manager" };
+
+        var pending = new HashSet<string>(StringComparer.Ordinal);
+        var noQuerySql = new FakeDetectionSql(throwOnQuery: true);
+        var onlyMarked = await DetectionProducer.ExcludeExpectedAgentStops(noQuerySql, Scope, [marked, otherServiceMarked], At, new PrecursorPolicy(), null, pending, ct);
+        Assert.Equal(["12"], onlyMarked.Select(r => r.Ref.NativeId).ToArray());
+        Assert.Empty(pending);
+        Assert.Empty(AttackPrecursors.DetectEvents(onlyMarked, At));
+
+        var mixedSql = new FakeDetectionSql(throwOnQuery: false);
+        var mixed = await DetectionProducer.ExcludeExpectedAgentStops(mixedSql, Scope, [marked, unmarkedSameTime], At, new PrecursorPolicy(), null, pending, ct);
+        Assert.Equal(1, mixedSql.QueryCount);
+        Assert.Equal(["11"], mixed.Select(r => r.Ref.NativeId).ToArray());
+        Assert.Empty(pending);
+        var signal = Assert.Single(AttackPrecursors.DetectEvents(mixed, At));
+        Assert.Equal("11", signal["evidence_refs"]![0]!["native_id"]!.ToString());
+    }
+
+    private sealed class FakeDetectionSql(bool throwOnQuery) : IDetectionSql
+    {
+        public int QueryCount { get; private set; }
+        public Task<List<JsonObject>> Rows(string query, CancellationToken ct, params (string, object?)[] args)
+        {
+            if (throwOnQuery) throw new InvalidOperationException("Unexpected SQL query: " + query);
+            QueryCount++;
+            return Task.FromResult(new List<JsonObject>());
+        }
+        public Task Execute(string query, CancellationToken ct, params (string, object?)[] args) =>
+            throw new InvalidOperationException("Unexpected SQL execute: " + query);
+    }
+
     private static Task<SemanticProposal> Proposal(JsonObject signal)
     {
         var definition = AttackPrecursors.PolicyDefinition(signal);
