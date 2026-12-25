@@ -30,15 +30,27 @@ SLI ставится на ваш сервер Debian. Собранные соб�
 
 ## Установка
 
-1. Один раз добавьте ключ и подписанный репозиторий по [инструкции](docs/install/SERVER_INSTALL.ru.md). Там же контрольная сумма и отпечаток ключа.
-2. Установите SLI и запустите настройку:
+1. На сервере скопируйте этот блок в терминал. Он проверит ключ подписи SLI, добавит подписанный репозиторий и установит пакеты.
 
    ```sh
+   wget -O sli-archive-keyring.gpg https://github.com/sli-project/sli/releases/download/apt/sli-archive-keyring.gpg &&
+   echo '5545C3E5A8C98F32E7111117BFBC01F62B0647049592D63113AEE732A8772782  sli-archive-keyring.gpg' | sha256sum --check --strict &&
+   sudo install -m 0644 sli-archive-keyring.gpg /usr/share/keyrings/sli-archive-keyring.gpg &&
+   echo "deb [signed-by=/usr/share/keyrings/sli-archive-keyring.gpg] https://github.com/sli-project/sli/releases/download/apt ./" | sudo tee /etc/apt/sources.list.d/sli.list &&
    sudo apt update && sudo apt install sli
+   ```
+
+2. Запустите настройку, выберите **Автоматически**, затем **Установить**. К кнопке переходит клавиша Tab.
+
+   ```sh
    sudo sli-setup
    ```
 
-3. Откройте адрес, который покажет настройка, и [войдите в первый раз](docs/ru/install.md#первый-вход).
+   Если на сервере есть VPN, Docker или несколько сетевых адресов, выберите **Вручную** и укажите адрес, который открывается с ваших компьютеров. Там же можно выбрать диск для базы. Лучше всего SSD.
+
+3. Откройте адрес, который покажет настройка. Войдите как `admin` с паролем `admin` и задайте свой пароль.
+
+[Установка подробно](docs/install/SERVER_INSTALL.ru.md) · [Как браузеру доверять сертификату сервера](docs/ru/install.md#первый-вход)
 
 Обновление: `sudo apt update && sudo apt upgrade` или **Администрирование → Состояние системы → Обновить**. Перед обновлением SLI делает копию базы.
 
