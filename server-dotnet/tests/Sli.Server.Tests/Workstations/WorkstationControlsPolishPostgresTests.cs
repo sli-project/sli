@@ -127,6 +127,8 @@ public sealed class WorkstationControlsPolishPostgresTests
             update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running'
               where plugin_id='sli.workstations';
             insert into log_sources(name) values('Security') on conflict do nothing;
+            -- The database is copied from one installed at the start of the run.
+            update workstation_activation724 set activated_at=clock_timestamp();
             """, ct);
 
         using var keys = new WriteSqlPostgresTests.Certificates();
