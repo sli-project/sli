@@ -11,9 +11,78 @@ using Xunit;
 
 namespace Sli.Server.Tests.Workstations;
 
-public sealed class WorkstationControlsPolishUnitTests
+public sealed class WorkstationControlsPolishUnitTests(ITestOutputHelper output)
 {
+    [Fact]
+    public void Repeated_wildcards_handle_long_near_misses_for_categories_and_exceptions()
+    {
+        var matcher = new WorkstationUnwantedSoftwareMatcher.Request();
+        string[] patterns = ["*a*a*a*a*a*b"];
+        var prefix = new string('a', 1024);
+        var names = Enumerable.Range(0, 10_000).Select(i => prefix + i).ToArray();
+        Assert.Equal(patterns[0], matcher.FindMatch(patterns, prefix + "b", null));
+        foreach (int count in new[] { 2500, 5000, 10000 })
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < count; i++)
+            {
+                Assert.Null(matcher.FindMatch(patterns, names[i], null));
+                Assert.False(matcher.MatchesException(patterns[0], "other", names[i], null));
+            }
+            timer.Stop();
+            output.WriteLine($"{count} names, category and exception: {timer.Elapsed.TotalMilliseconds:F2} ms");
+        }
+    }
+
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-18T12:00:00Z");
+
+    [Theory]
+    [InlineData("AnyDesk|RustDesk|TeamViewer|Ammyy Admin|AeroAdmin|ScreenConnect|DWService")]
+    [InlineData("ngrok|frp|cloudflared|Tor Browser|Psiphon|SoftEther VPN|Tailscale|Happ")]
+    [InlineData("Mimikatz|SharpHound|Rubeus|LaZagne|Nmap|Masscan|Process Hacker|PCHunter")]
+    [InlineData("ChatGPT Desktop|Claude Desktop|Ollama|LM Studio|Cursor|Windsurf|Jan|GPT4All|DeepSeek Desktop|ChatGPT|Claude")]
+    [InlineData("MegaSync|Dropbox|rclone|Telegram Portable|Google Drive|Telegram Desktop")]
+    [InlineData("uTorrent|qBittorrent|BitTorrent|XMRig|NiceHash")]
+    [InlineData(@"*\AppData\*|*\Temp\*.exe")]
+    public void Default_templates_keep_the_original_hit_for_names_and_paths(string templates)
+    {
+        var patterns = templates.Split('|');
+        foreach (var pattern in patterns)
+        {
+            var sample = pattern switch
+            {
+                @"*\AppData\*" => @"C:\AppData\tool.dll",
+                @"*\Temp\*.exe" => @"C:\Temp\tool.EXE",
+                _ => pattern.ToLowerInvariant() + ".exe"
+            };
+            Assert.Equal(pattern, WorkstationUnwantedSoftwareMatcher.FindMatch(patterns, sample, null));
+            Assert.Equal(pattern, WorkstationUnwantedSoftwareMatcher.FindMatch(patterns, "tool", @"C:\Tools\" + sample));
+        }
+        Assert.Null(WorkstationUnwantedSoftwareMatcher.FindMatch(patterns, "Trojan Remover", @"C:\Temp\tool.dll"));
+    }
+
+    [Theory]
+    [InlineData("Jan client", true)]
+    [InlineData("Run JAN now", true)]
+    [InlineData("Trojan Jan.exe", true)]
+    [InlineData("Jan2 Trojan", false)]
+    [InlineData("Trojan", false)]
+    public void Words_require_both_borders_at_any_occurrence(string name, bool expected)
+    {
+        Assert.Equal(expected, WorkstationUnwantedSoftwareMatcher.Matches("Jan", name, null));
+    }
+
+    [Fact]
+    public void Globs_are_anchored_and_only_globs_match_entry_ids()
+    {
+        string[] patterns = ["tool?***.exe", "*.exe"];
+        Assert.Equal(patterns[0], WorkstationUnwantedSoftwareMatcher.FindMatch(patterns, null, null, "tool1.exe"));
+        Assert.False(WorkstationUnwantedSoftwareMatcher.Matches("tool", null, null, "tool"));
+        Assert.False(WorkstationUnwantedSoftwareMatcher.Matches(patterns[0], "mytool1.exe", "tool1.exe.old"));
+        Assert.False(WorkstationUnwantedSoftwareMatcher.Matches(patterns[0], "tool.exe", null));
+        Assert.True(WorkstationUnwantedSoftwareMatcher.MatchesException(patterns[0], "other", null, null, "tool1.exe"));
+        Assert.True(WorkstationUnwantedSoftwareMatcher.MatchesException(" µTorrent ", "μTorrent", null, null));
+    }
 
     [Theory]
     [InlineData(4625, 2, "station", null)]

@@ -178,8 +178,9 @@ internal static class WorkstationControlsReader
         var events = await LoadWorkstationEventsAsync(db, tx, access, stations, from, to, boundary, eventSql ?? EventSql, ct);
 
         // Software inventory + unwanted matching across fleet in one pass
+        var matcher = new WorkstationUnwantedSoftwareMatcher.Request();
         var (softwareHits, softwareInventory) = hasSoftware
-            ? await LoadAndMatchFleetSoftwareAsync(db, tx, stations, stationById, categories, exceptions, ct)
+            ? await LoadAndMatchFleetSoftwareAsync(db, tx, stations, stationById, categories, exceptions, matcher, ct)
             : (new List<JsonObject>(), new List<JsonObject>());
 
         var softwareChanges = hasSoftwareChanges
@@ -187,7 +188,7 @@ internal static class WorkstationControlsReader
             : [];
 
         // Also match 4688 user-profile launches against unsigned_user / rmm / ai categories if present
-        var processHits = MatchProcessEvents(events, stationById, categories, exceptions);
+        var processHits = MatchProcessEvents(events, stationById, categories, exceptions, matcher);
         var allSoftwareHits = DeduplicateUnwantedHits(softwareHits.Concat(processHits), categories);
 
         // Software user scopes for fallback AD SID correlation
@@ -854,6 +855,7 @@ internal static class WorkstationControlsReader
         Dictionary<string, JsonObject> stationById,
         List<JsonObject> categories,
         List<JsonObject> exceptions,
+        WorkstationUnwantedSoftwareMatcher.Request matcher,
         CancellationToken ct)
     {
         var scoped = ScopedSources(stations);
@@ -910,22 +912,18 @@ internal static class WorkstationControlsReader
             string? unwantedCategoryNameRu = null;
             if (enabledCategories.Length > 0)
             {
-                // Literal patterns only match name or location. Avoid building
-                // thousands of word-boundary regexes for obvious ASCII misses.
-                bool ascii = System.Text.Ascii.IsValid(name.AsSpan()) && System.Text.Ascii.IsValid(location.AsSpan());
                 bool matchedSpecific = false;
                 foreach (var cat in enabledCategories)
                 {
                     if (cat.Id == "unsigned_user" && matchedSpecific) continue;
-                    if (ascii && !MayMatch(cat.Patterns, name, location)) continue;
-                    string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, name, location, entryId);
+                    string? matched = matcher.FindMatch(cat.Patterns, name, location, entryId);
                     if (matched is null) continue;
                     if (cat.SortOrder < 7 && cat.Id != "unsigned_user")
                         matchedSpecific = true;
 
                     exByStationCat.TryGetValue((stationId, cat.Id), out var stationEx);
                     var exception = stationEx?.FirstOrDefault(e =>
-                        WorkstationUnwantedSoftwareMatcher.MatchesException(e.Text("pattern") ?? "", matched, name, location, entryId));
+                        matcher.MatchesException(e.Text("pattern") ?? "", matched, name, location, entryId));
 
                     if (exception is null && unwantedCategoryId is null)
                     {
@@ -1064,25 +1062,12 @@ internal static class WorkstationControlsReader
             yield return WorkstationUnwantedSoftwareMatcher.NormalizeMicro(name.Trim()).ToLowerInvariant();
     }
 
-    private static bool MayMatch(string[] patterns, string? name, string? location)
-    {
-        foreach (var pattern in patterns)
-        {
-            var normalizedPattern = WorkstationUnwantedSoftwareMatcher.NormalizeMicro(pattern);
-            var literal = normalizedPattern.AsSpan().Trim();
-            if (literal.ContainsAny('*', '?') || !System.Text.Ascii.IsValid(literal)
-                || name.AsSpan().Contains(literal, StringComparison.OrdinalIgnoreCase)
-                || location.AsSpan().Contains(literal, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
-
     private static List<JsonObject> MatchProcessEvents(
         List<JsonObject> events,
         Dictionary<string, JsonObject> stationById,
         List<JsonObject> categories,
-        List<JsonObject> exceptions)
+        List<JsonObject> exceptions,
+        WorkstationUnwantedSoftwareMatcher.Request matcher)
     {
         var enabledCategories = categories
             .Where(c => c["enabled"]?.GetValue<bool>() == true)
@@ -1119,7 +1104,7 @@ internal static class WorkstationControlsReader
 
             foreach (var cat in enabledCategories)
             {
-                string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, fileName, path);
+                string? matched = matcher.FindMatch(cat.Patterns, fileName, path);
                 if (matched is null) continue;
                 var key = (stationId, cat.Id, path.ToLowerInvariant());
                 if (seen.TryGetValue(key, out var previous))
@@ -1136,7 +1121,7 @@ internal static class WorkstationControlsReader
 
                 exByStationCat.TryGetValue((stationId, cat.Id), out var stationEx);
                 var exception = stationEx?.FirstOrDefault(e =>
-                    WorkstationUnwantedSoftwareMatcher.MatchesException(e.Text("pattern") ?? "", matched, fileName, path));
+                    matcher.MatchesException(e.Text("pattern") ?? "", matched, fileName, path));
 
                 stationById.TryGetValue(stationId, out var station);
                 var hit = new JsonObject
