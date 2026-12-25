@@ -15,7 +15,10 @@ import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
   configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn(),
-  dcAuditPlan: vi.fn(), dcAuditApply: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), npsAuditPlan: vi.fn(), agentDcGaps: vi.fn(), agentEventAge: vi.fn() }));
+  dcAuditPlan: vi.fn(), dcAuditApply: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), firewallAuditApply: vi.fn(),
+  defenderPlan: vi.fn(), defenderApply: vi.fn(), appControlPlan: vi.fn(), appControlApply: vi.fn(),
+  workstationSysmonPlan: vi.fn(), workstationSysmonApply: vi.fn(), workstationSigmaPlan: vi.fn(), workstationSigmaApply: vi.fn(),
+  npsAuditPlan: vi.fn(), agentDcGaps: vi.fn(), agentEventAge: vi.fn() }));
 const AccessRevision = createContext("first");
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
@@ -27,7 +30,12 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   previewAgentAuditPlan: (body: unknown) => state.dcAuditPlan(body),
   applyAgentAuditPlan: (body: unknown) => state.dcAuditApply(body),
   previewFirewallAuditPlan: (body: unknown) => state.firewallAuditPlan(body),
+  applyFirewallAuditPlan: (body: unknown) => state.firewallAuditApply(body),
   previewWorkstationAuditPlan: (body: unknown) => state.workstationAuditPlan(body), npsAuditPlan: (body: unknown) => state.npsAuditPlan(body),
+  previewDefender: (body: unknown) => state.defenderPlan(body), applyDefender: (body: unknown) => state.defenderApply(body),
+  previewAppControl: (body: unknown) => state.appControlPlan(body), applyAppControl: (body: unknown) => state.appControlApply(body),
+  previewWorkstationSysmon: (body: unknown) => state.workstationSysmonPlan(body), applyWorkstationSysmon: (body: unknown) => state.workstationSysmonApply(body),
+  previewWorkstationSigma: (body: unknown) => state.workstationSigmaPlan(body), applyWorkstationSigma: (body: unknown) => state.workstationSigmaApply(body),
   setupStatus: () => state.setupStatus(),
   agentEventAge: (id?: string) => state.agentEventAge(id),
   agentDcGaps: state.agentDcGaps,
@@ -75,6 +83,10 @@ beforeEach(() => {
   state.firewallAuditPlan.mockImplementation(async ({ agent_id, expected_revision }) => ({
     agent_id, expected_revision, blocking_reason: "agent_upgrade", current_groups: [], active_settings: [], checks: [],
   }));
+  state.defenderPlan.mockResolvedValue({ state: "hidden" });
+  state.appControlPlan.mockResolvedValue({ state: "hidden" });
+  state.workstationSysmonPlan.mockResolvedValue({ state: "hidden" });
+  state.workstationSigmaPlan.mockResolvedValue({ state: "hidden" });
   state.npsAuditPlan.mockResolvedValue({ availability: "hidden", can_enable: false, can_restore: false });
   state.deploymentDirectory.mockResolvedValue({ domains: [] }); state.deploymentTemplates.mockResolvedValue({ items: [] });
   state.deploymentTokens.mockResolvedValue({ items: [] }); state.deploymentWaves.mockResolvedValue({ items: [] });
@@ -349,6 +361,8 @@ it("keeps an explicitly assigned workstation from opening a stale DC plan", asyn
   expect(state.dcAuditPlan).not.toHaveBeenCalled();
   expect(drawer.queryByRole("button", { name: t("agents.auditPlan.preview") })).toBeNull();
   expect(drawer.queryByText(t("agents.auditWhat"))).toBeNull();
+  expect(drawer.queryByRole("heading", { name: t("agents.firewallAudit.title") })).toBeNull();
+  expect(drawer.getByRole("region", { name: t("agents.windowsAudit") }).querySelectorAll("details")).toHaveLength(0);
 });
 
 it.each(["workstation", "nps"] as const)("routes the %s action to its audit profile without changing legacy policy", async (role) => {

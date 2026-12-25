@@ -28,18 +28,18 @@ function open() {
   render(<QueryClientProvider client={new QueryClient()}>
     <OutlookNtlmStatus agentId="fixture" revision={4} timeZone="UTC"/>
   </QueryClientProvider>);
-  fireEvent.click(screen.getByText(t("agents.appControl.outlook.title")));
 }
 
-it("separates filename evidence from a standard path and keeps both levels visible", async () => {
+it("separates filename evidence from a standard path and keeps both levels visible without details or explanatory paragraphs", async () => {
   const inspect = vi.spyOn(api, "previewAppControl").mockResolvedValue(active);
   open();
   expect(await screen.findByText(/^4020 ·/)).toBeTruthy();
+  expect(document.querySelector("details")).toBeNull();
   expect(screen.getAllByText(/^4021 ·/)).toHaveLength(2);
   expect(screen.getByText(t("agents.appControl.outlook.olk_stem"))).toBeTruthy();
   expect(screen.getByText(t("agents.appControl.outlook.classic_path"))).toBeTruthy();
   expect(screen.getByText(t("agents.appControl.outlook.new_name"))).toBeTruthy();
-  expect(screen.getByText(t("agents.appControl.outlook.evidence"))).toBeTruthy();
+  expect(screen.queryByText(/Windows 11|Подлинность приложения|Application authenticity/i)).toBeNull();
   expect(screen.getByText(t("agents.appControl.outlook.allowed"))).toBeTruthy();
   expect(inspect).toHaveBeenCalledWith({ agent_id: "fixture", expected_revision: 4, app_control: "outlook_ntlm", action: "inspect" });
   expect(screen.queryByRole("button", { name: t("agents.appControl.enable") })).toBeNull();

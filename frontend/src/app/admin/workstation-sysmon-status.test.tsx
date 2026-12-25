@@ -23,7 +23,6 @@ function renderPanel() {
   </QueryClientProvider>);
   return client;
 }
-function open() { fireEvent.click(screen.getByText(t("agents.sysmon.title"))); }
 async function press(text: string) { fireEvent.click(await screen.findByRole("button", { name: text })); }
 
 it.each(["ru", "en"] as const)("keeps the channel check distinct from the collection grant in %s", async locale => {
@@ -34,9 +33,9 @@ it.each(["ru", "en"] as const)("keeps the channel check distinct from the collec
   const apply = vi.spyOn(api, "applyWorkstationSysmon").mockResolvedValueOnce({ status: "saved", enabled: false })
     .mockResolvedValue({ status: "saved", enabled: true });
   renderPanel();
-  expect(preview).not.toHaveBeenCalled();
-  open();
   await press(t("agents.sysmon.probe"));
+  expect(document.querySelector("details")).toBeNull();
+  expect(screen.queryByText(/Установка Sysmon|Sysmon installation/i)).toBeNull();
   expect(await screen.findByText(t("agents.sysmon.probePreview"))).toBeTruthy();
   expect(apply).not.toHaveBeenCalled();
   await press(t("agents.sysmon.probeConfirm"));
@@ -51,6 +50,7 @@ it.each(["ru", "en"] as const)("keeps the channel check distinct from the collec
   expect(await screen.findByText(t("agents.sysmon.gap"))).toBeTruthy();
   expect(screen.getByText(t("agents.sysmon.summary", { count: 3, present: 1, omitted: 2 }))).toBeTruthy();
   expect(screen.getByText(t("agents.sysmon.more"))).toBeTruthy();
+  expect(preview).toHaveBeenCalledWith({ agent_id: "fixture", expected_revision: 5, sysmon_1: "inspect" });
 });
 
 it.each(["ru", "en"] as const)("shows scoped independent hashes only on demand and forgets them in %s", async locale => {
@@ -65,7 +65,6 @@ it.each(["ru", "en"] as const)("shows scoped independent hashes only on demand a
       { ...main, record: "14", sha256: null, hash_status: "invalid" },
     ] }).mockResolvedValue({ state: "hidden" });
   const client = renderPanel();
-  open();
   expect(await screen.findByText(t("agents.sysmon.gap"))).toBeTruthy();
   expect(preview).toHaveBeenCalledTimes(1);
   expect(screen.queryByText(sha256)).toBeNull();
@@ -89,7 +88,6 @@ it("rejects a changed plan and does not auto-apply it", async () => {
     .mockResolvedValueOnce({ ...ready, limit: 32, can_apply: true, plan_sha256: "stale" }).mockResolvedValue(off);
   const apply = vi.spyOn(api, "applyWorkstationSysmon");
   renderPanel();
-  open();
   await press(t("agents.sysmon.subscribe"));
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(apply).not.toHaveBeenCalled();
@@ -101,7 +99,6 @@ it("requires a withdrawal preview, with no new collection actions on an old MSI"
     .mockResolvedValueOnce({ ...on, can_apply: true, plan_sha256: "stop" }).mockResolvedValue({ state: "upgrade" });
   const apply = vi.spyOn(api, "applyWorkstationSysmon").mockResolvedValue({ status: "saved", enabled: false });
   renderPanel();
-  open();
   await press(t("agents.sysmon.stop"));
   expect(await screen.findByText(t("agents.sysmon.stopPreview"))).toBeTruthy();
   expect(apply).not.toHaveBeenCalled();

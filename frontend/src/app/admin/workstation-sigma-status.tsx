@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Switch } from "react-aria-components";
 import { api } from "../../api/client";
 import type { WorkstationSigmaPlan } from "../../api/agent-audit-types";
 import { t, type MessageKey } from "../../i18n";
@@ -13,25 +14,29 @@ const states: Record<Exclude<WorkstationSigmaPlan["state"], "hidden">, MessageKe
   excluded: "agents.workstationAudit.excludedByProfile",
 };
 
-type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string };
+type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string; canManage?: boolean; disabled?: boolean };
 
-export function WorkstationSigmaStatus({ sessionKey, agentId, revision, timeZone }: Props) {
-  const [open, setOpen] = useState(false);
+export function WorkstationSigmaStatus({ sessionKey, agentId, revision, timeZone, canManage = true, disabled = false }: Props) {
   const [confirm, setConfirm] = useState<{ enabled: boolean; digest: string }>();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const controlsDisabled = !canManage || disabled;
   const request = { agent_id: agentId, expected_revision: revision };
   const current = useQuery({
     queryKey: ["workstation-sigma", sessionKey, agentId, revision],
-    queryFn: () => api.previewWorkstationSigma({ ...request, sigma_4688: null }), enabled: open,
+    queryFn: () => api.previewWorkstationSigma({ ...request, sigma_4688: null }),
     refetchInterval: 30_000, retry: false, staleTime: 0, gcTime: 0,
   });
   const plan = current.isFetchedAfterMount && !current.isError && !current.isFetching ? current.data : undefined;
-  if (plan?.state === "hidden") return null;
+  if (current.data?.state === "hidden") return null;
   const counts = plan?.counters;
   const allowed = (enabled: boolean) => enabled ? plan?.can_enable : plan?.can_stop;
+  const checked = Boolean(plan?.enabled);
+  const canToggle = Boolean(plan && allowed(!checked));
+  const title = t("agents.auditTable.optional.sigma.title");
+
   async function change(enabled: boolean) {
-    if (!plan || busy || !allowed(enabled)) return;
+    if (!plan || busy || controlsDisabled || !allowed(enabled)) return;
     setBusy(true);
     setFailed(false);
     const input = { ...request, sigma_4688: enabled };
@@ -54,39 +59,44 @@ export function WorkstationSigmaStatus({ sessionKey, agentId, revision, timeZone
     } finally { setBusy(false); }
   }
 
-  return <details onToggle={event => { setOpen(event.currentTarget.open); setConfirm(undefined); }}>
-    <summary>{t("agents.stationSigma.title")}</summary>
-    {open && <>
-      <p>{t("agents.stationSigma.scope")}</p>
-      {current.isFetching && <p role="status">{t("agents.auditPlan.checkPending")}</p>}
-      {(current.isError || failed) && <p role="alert">{t("agents.auditPlan.error")}</p>}
-      {plan && <>
-        <p role="status">{t(states[plan.state] ?? "agents.auditPlan.error")}</p>
-        {typeof plan.rules === "number" && <p>{t("agents.stationSigma.ruleCount", { count: plan.rules })}</p>}
-        {plan.enabled && plan.until_utc && <p>{t("agents.stationSigma.until", { date: formatDateTime(plan.until_utc, timeZone) })}</p>}
-        {counts && counts.observed > 0 ? <>
-          <dl>
-            {(["observed", "image", "evaluated", "matches", "unavailable", "too_long"] as const).map(key =>
-              <div key={key}><dt>{t(("agents.stationSigma." + key) as MessageKey)}</dt><dd>{counts[key]}</dd></div>)}
-          </dl>
-          {counts.last_seen && <p>{t("agents.stationSigma.last", { date: formatDateTime(counts.last_seen, timeZone) })}</p>}
-          {counts.unavailable > 0 && <p>{t("agents.stationSigma.incomplete")}</p>}
-          {counts.evaluated + counts.unavailable < counts.observed && <p>{t("agents.stationSigma.waiting")}</p>}
-        </> : plan.enabled && <p>{t("agents.stationSigma.empty")}</p>}
-        {confirm && allowed(confirm.enabled) ? <>
-          {confirm.enabled && <p role="alert">{t("agents.stationSigma.privacy")}</p>}
-          <p>{t(confirm.enabled ? "agents.stationSigma.preview" : "agents.stationSigma.withdraw")}</p>
-          <button className="sli-ds-button" type="button" disabled={busy} onClick={() => setConfirm(undefined)}>{t("pluginPage.checks.cancel")}</button>{" "}
-          <button className="sli-ds-button" type="button" disabled={busy} onClick={() => void change(confirm.enabled)}>
+  return <div className="sli-agent-audit-sigma">
+    <div className="sli-agent-audit-sigma__head">
+      <span>{title}</span>
+      <div className="sli-agent-audit-table__switch"
+        onClick={event => event.stopPropagation()}
+        onKeyDown={event => event.stopPropagation()}>
+        <Switch className="sli-ds-switch" aria-label={title}
+          isSelected={checked} isDisabled={controlsDisabled || busy || !canToggle || Boolean(confirm)}
+          onChange={next => { void change(next); }}>
+          <span className="sli-ds-switch__track" aria-hidden="true"/>
+        </Switch>
+      </div>
+    </div>
+    {current.isFetching && <p role="status">{t("agents.auditPlan.checkPending")}</p>}
+    {(current.isError || failed) && <p role="alert">{t("agents.auditPlan.error")}</p>}
+    {plan && plan.state !== "hidden" && <>
+      <p role="status">{t(states[plan.state] ?? "agents.auditPlan.error")}</p>
+      {typeof plan.rules === "number" && <p>{t("agents.stationSigma.ruleCount", { count: plan.rules })}</p>}
+      {plan.enabled && plan.until_utc && <p>{t("agents.stationSigma.until", { date: formatDateTime(plan.until_utc, timeZone) })}</p>}
+      {counts && counts.observed > 0 ? <>
+        <dl>
+          {(["observed", "image", "evaluated", "matches", "unavailable", "too_long"] as const).map(key =>
+            <div key={key}><dt>{t(("agents.stationSigma." + key) as MessageKey)}</dt><dd>{counts[key]}</dd></div>)}
+        </dl>
+        {counts.last_seen && <p>{t("agents.stationSigma.last", { date: formatDateTime(counts.last_seen, timeZone) })}</p>}
+        {counts.unavailable > 0 && <p>{t("agents.stationSigma.incomplete")}</p>}
+        {counts.evaluated + counts.unavailable < counts.observed && <p>{t("agents.stationSigma.waiting")}</p>}
+      </> : plan.enabled && <p>{t("agents.stationSigma.empty")}</p>}
+      {confirm && allowed(confirm.enabled) && <>
+        {confirm.enabled && <p role="alert">{t("agents.stationSigma.privacy")}</p>}
+        <p>{t(confirm.enabled ? "agents.stationSigma.preview" : "agents.stationSigma.withdraw")}</p>
+        <div className="sli-ds-form__actions">
+          <button className="sli-ds-button" type="button" disabled={busy} onClick={() => setConfirm(undefined)}>{t("pluginPage.checks.cancel")}</button>
+          <button className="sli-ds-button" type="button" disabled={busy || controlsDisabled} onClick={() => void change(confirm.enabled)}>
             {t(confirm.enabled ? "agents.stationSigma.confirm" : "agents.stationSigma.confirmStop")}
           </button>
-        </> : <>
-          {plan.can_enable && <button className="sli-ds-button" type="button" disabled={busy} onClick={() => void change(true)}>
-            {t("agents.stationSigma.start")}</button>}
-          {plan.can_stop && <button className="sli-ds-button" type="button" disabled={busy} onClick={() => void change(false)}>
-            {t("agents.stationSigma.stop")}</button>}
-        </>}
+        </div>
       </>}
     </>}
-  </details>;
+  </div>;
 }
