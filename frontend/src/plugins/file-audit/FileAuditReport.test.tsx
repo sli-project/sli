@@ -598,3 +598,37 @@ it.each([
     expect(screen.getByRole("row", { name: /Checked share/ }).textContent).not.toContain(text);
   } finally { setLocale("ru"); reload.mockRestore(); }
 });
+
+it.each([
+  ["applying", "file-audit.resources.applying"],
+  ["restoring", "file-audit.resources.restoring"],
+] as const)("hides unfinished walk failure text while audit is %s", async (auditState, statusKey) => {
+  const receipt = { action: "apply", state: "partial", reason_code: "coverage_incomplete", observed_at: "2026-12-25T08:00:00Z" };
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [{
+    ...auditShare, id: auditState, share_name: "Pending share", audit_state: auditState,
+    audit_reason: "coverage_incomplete", audit_receipt: receipt,
+  }] }));
+  mount(declaration("file-audit.audit-state"));
+  const row = (await screen.findByRole("row", { name: /Pending share/ })).textContent;
+  expect(row).toContain(t(statusKey));
+  expect(row).not.toContain(t("file-audit.screen.inventory_incomplete"));
+});
+
+it("keeps unfinished walk failure text when audit state is error", async () => {
+  const receipt = { action: "apply", state: "partial", reason_code: "coverage_incomplete", observed_at: "2026-12-25T08:00:00Z" };
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [{
+    ...auditShare, id: "error", share_name: "Error share", audit_state: "error",
+    audit_reason: "coverage_incomplete", audit_receipt: receipt,
+  }] }));
+  mount(declaration("file-audit.audit-state"));
+  expect((await screen.findByRole("row", { name: /Error share/ })).textContent).toContain(t("file-audit.screen.inventory_incomplete"));
+});
+
+it("keeps agent unavailable text while audit is applying", async () => {
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [{
+    ...auditShare, id: "offline", share_name: "Offline share", audit_state: "applying",
+    audit_reason: "agent_unavailable",
+  }] }));
+  mount(declaration("file-audit.audit-state"));
+  expect((await screen.findByRole("row", { name: /Offline share/ })).textContent).toContain(t("file-audit.audit.agent_unavailable"));
+});
