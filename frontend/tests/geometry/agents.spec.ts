@@ -115,6 +115,13 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     else if (path === '/api/v1/setup/event-age' && route.request().method() === 'GET'
       && url.searchParams.size === 1 && url.searchParams.get('agent_id') === items[0].id)
       body = observedEventAge(items[0].id, items[0].policy_revision, observed);
+    else if (path === '/api/v1/admin/agents/dc-gaps' && route.request().method() === 'GET'
+      && ['7', '30'].includes(url.searchParams.get('days') ?? '')) {
+      const days = url.searchParams.get('days') === '30' ? 30 : 7;
+      body = {
+        days, from_utc: observed, to_utc: observed, supported: true, has_more: false, next_cursor: null, items: [],
+      };
+    }
     else if (path === '/api/v1/admin/agents/firewall-audit-plan' && route.request().method() === 'POST' && !url.search) {
       const request = route.request().postDataJSON();
       const agent = request.agent_id === items[3].id ? items[3] : items[0];

@@ -636,4 +636,50 @@ describe("AgentAuditTable", () => {
     expect(screen.getByText(t("agents.auditPlan.ldapChannelBinding"))).toBeTruthy();
     expect(screen.getAllByText(t("agents.auditPlan.ldapSupported")).length).toBeGreaterThanOrEqual(1);
   });
+
+  it("splits semicolon-delimited GPO policy names and deduplicates them in status and expanded owner cells", () => {
+    const agent: AgentItem & { windows_audit: AgentWindowsAudit } = {
+      ...baseAgent,
+      windows_audit: {
+        ...baseAgent.windows_audit,
+        families: {
+          domain_controller: {
+            state: "managed_by_gpo",
+            non_security_channels: [],
+            required: [
+              {
+                guid: "g-logon",
+                subcategory: "logon",
+                state: "managed_by_gpo",
+                success: true,
+                failure: true,
+                actual_success: true,
+                actual_failure: false,
+                policy_name: "A; B",
+              },
+              {
+                guid: "g-logoff",
+                subcategory: "logoff",
+                state: "managed_by_gpo",
+                success: true,
+                failure: false,
+                actual_success: true,
+                actual_failure: false,
+                policy_name: "B",
+              },
+            ],
+          },
+        },
+      },
+    };
+    render(<AgentAuditTable agent={agent} options={optionsOf("logons")} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    const row = screen.getByText(t("agents.auditTable.row.logons.title")).closest("tr")!;
+    expect(within(row).getByText(`${t("agents.auditTable.disabledPartial", { disabled: 1, total: 6 })}${t("agents.auditTable.policySuffix", { name: "A, B" })}`)).toBeTruthy();
+    expect(row.textContent).not.toContain("A; B");
+    fireEvent.click(row);
+    const details = screen.getByRole("group", { name: t("agents.auditTable.row.logons.title") });
+    expect(within(details).getByText("A, B")).toBeTruthy();
+    expect(within(details).getByText("B")).toBeTruthy();
+    expect(details.textContent).not.toContain("A; B");
+  });
 });
