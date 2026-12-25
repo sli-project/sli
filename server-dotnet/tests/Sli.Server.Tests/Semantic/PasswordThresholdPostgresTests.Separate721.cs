@@ -265,7 +265,9 @@ public sealed partial class PasswordThresholdPostgresTests
         async Task Poll(int minute, bool live = true)
         {
             var watch = Stopwatch.StartNew();
-            await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, at.AddMinutes(minute), ct, live, separateNtlm: true);
+            // The first history pass is dated so that the seeded day is older than it reaches.
+            await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                !live && minute == 1 ? at.AddHours(15) : at.AddMinutes(minute), ct, live, separateNtlm: true);
             output.WriteLine($"Live={live} pass {minute}: {watch.Elapsed.TotalSeconds:F3}s");
             await Publish(runtime, worker, (await QueuedPasswordJobs(owner, ct)).Length, ct);
             output.WriteLine($"Published at {watch.Elapsed.TotalSeconds:F3}s");

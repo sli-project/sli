@@ -202,7 +202,7 @@ def test_apt_setup_timeout_reaches_existing_rollback(monkeypatch, tmp_path):
     monkeypatch.setattr(upgrade, 'TRANSACTIONS', tmp_path)
     (tmp_path / 'tx').mkdir()
     monkeypatch.setattr(upgrade, 'Journal', lambda path: journal)
-    monkeypatch.setattr(upgrade, 'operation_lock', lambda path: nullcontext())
+    monkeypatch.setattr(upgrade, 'operation_lock', lambda path, *, wait=False, name='.backup.lock': nullcontext())
     monkeypatch.setattr(upgrade, 'run_service', lambda *args: False)  # In-process path under test.
     monkeypatch.setattr(install, 'inventory', lambda release: None)
     monkeypatch.setattr(runtime, 'no_transaction', lambda: None)

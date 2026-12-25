@@ -408,7 +408,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     foreach (var seed in seeds)
                     {
                         var at = D.Time(seed![1]);
-                        windows.Add(((cursor == 0 ? now : at) - span, now - at <= span ? now : at + span));
+                        windows.Add((at - span, now - at <= span ? now : at + span));
                         freshIds!.Add(seed[0]!.GetValue<long>());
                     }
                 }
