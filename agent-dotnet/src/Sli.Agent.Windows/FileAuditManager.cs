@@ -37,6 +37,8 @@ public interface IFileAuditApi
     IFileAuditObject Open(string path, string root);
     JsonObject Share(string name, string root);
     JsonObject LocalGroups(int limit, bool allowUnresolvedSid = false);
+    // An offline or unmounted volume answers like a deleted folder.
+    bool VolumePresent(string path) => Directory.Exists(Path.GetPathRoot(path));
 }
 public sealed record FileAuditReconcileResult(JsonObject? Audit, JsonObject? Report);
 
@@ -154,6 +156,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         if (parsed is null) { ForgetWalk(); GlobalSaclState = null; return new(Shared(),null); }
         var config = FileAuditPolicy.Parse(parsed["config"]!.AsObject()); var cmd = parsed["command"]!.AsObject();
         var key = Text(cmd,"command_id"); var action = Text(cmd,"action");
+        // The administrator confirmed: what still cannot be turned off is given up.
+        bool giveUp = action == "restore" && parsed["accept_after"] is not null;
         var walks = state["walks"]!.AsObject();
         var terminalVersion = walks.Select(walk => walk.Value?["terminal_check_version"]?.ToString())
             .FirstOrDefault(version => version is not null);
@@ -307,7 +311,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                             using var obj = api.Open(path,Text(saved!,"root"));
                             if (Text(obj.Describe(),"object_id") != Text(saved!,"object_id")) objects.Remove(path);
                         }
-                        catch (Exception e) when (Gone(e)) { objects.Remove(path); }
+                        catch (Exception e) when (Deleted(e,path)) { objects.Remove(path); }
                         catch (Exception e) when (e is not OperationCanceledException)
                         { writable=false; reason="restore_incomplete"; }
                     }
@@ -363,7 +367,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             if (writable && action == "apply") { state["active"]=selected.DeepClone(); state["masks"]=Masks(required); Save(state); }
             if (writable && action == "restore")
             {
-                reason = Restore(state,selectedPaths,accept,stopping,RestoreExpired);
+                reason = Restore(state,selectedPaths,accept,giveUp,stopping,RestoreExpired);
                 restoreRan = true;
                 writable = reason is "ok" or "restore_incomplete";
                 if (writable && !state["objects"]!.AsObject().Any(item => OwnedBySelection(item.Value!)))
@@ -423,12 +427,6 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             var policyOk = OwnedMasks().All(x => (actual.GetValueOrDefault(x.Key) & x.Value) == x.Value);
             if (auditReport?["windows_audit"]?["management_state"]?.ToString() is "unknown" or "blocked"
                 && !(api.AuditOwnership == "managed_by_gpo" && reason == "ok" && policyOk)) { writable=false; if (reason == "ok") reason="policy_blocked"; }
-            // A missing folder keeps the command open, so the others get their daily repeat here.
-            if (broken.Count > 0)
-                foreach (var old in state["walks"]!.AsObject().Where(walk => walk.Value?["done"]?.GetValue<bool>() == true
-                    && walk.Value["started"] is { } started && now - Iso8601.ParseUtc(started.ToString()) >= TimeSpan.FromDays(1))
-                    .Select(walk => walk.Key).ToArray())
-                    state["walks"]!.AsObject().Remove(old);
             foreach (var root in selected.OfType<JsonObject>().OrderBy(root => broken.ContainsKey(Text(root,"collection_scope_id"))))
             {
                 var scopeId = Text(root,"collection_scope_id");
@@ -442,6 +440,12 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                         state["walks"]!.AsObject().Remove(id);
                         report["scopes"]!.AsArray().Add(Failed(JsonValue.Create(id)!, failure));
                     }
+                    // A missing folder keeps the command open, so the daily repeat of the others
+                    // starts here, after every one of them has finished.
+                    foreach (var old in state["walks"]!.AsObject().Where(walk => walk.Value?["done"]?.GetValue<bool>() == true
+                        && walk.Value["started"] is { } started && now - Iso8601.ParseUtc(started.ToString()) >= TimeSpan.FromDays(1))
+                        .Select(walk => walk.Key).ToArray())
+                        state["walks"]!.AsObject().Remove(old);
                     break;
                 }
                 JsonObject scope, snapshot;
@@ -449,7 +453,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 {
                     (scope,snapshot) = Inventory(state,root,config,cmd,now,writable && action == "apply" && policyOk,
                         value => stage = value, applyLocalGroups, stopping, action == "restore" ? RestoreExpired : budgetExpired,
-                        CleanupWalk(), action == "restore" && !CleanupWalk());
+                        CleanupWalk(), action == "restore" && !CleanupWalk(), giveUp);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -553,7 +557,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             || name.Length == 4 && name[..3] is "COM" or "LPT" && "123456789\u00b9\u00b2\u00b3".Contains(name[3]);
     }
 
-    private (JsonObject Scope,JsonObject Snapshot) Inventory(JsonObject state,JsonObject root,FileAuditPolicy config,JsonObject cmd,DateTimeOffset now,bool apply,Action<string> setReadStage,JsonObject? cachedLocalGroups, CancellationToken stopping, Func<bool>? budgetExpired,bool cleanup,bool pause)
+    private (JsonObject Scope,JsonObject Snapshot) Inventory(JsonObject state,JsonObject root,FileAuditPolicy config,JsonObject cmd,DateTimeOffset now,bool apply,Action<string> setReadStage,JsonObject? cachedLocalGroups, CancellationToken stopping, Func<bool>? budgetExpired,bool cleanup,bool pause,bool giveUp)
     {
         var timer = System.Diagnostics.Stopwatch.StartNew(); TimeSpan Clock() => clock?.Invoke() ?? timer.Elapsed;
         var deadline = Clock() + TimeSpan.FromSeconds(config.Number("wall_seconds"));
@@ -699,6 +703,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                             intent["phase"]="conflict";
                             inventoryFailure ??= FileAuditNativeReadException.Reason("acl", e);
                         }
+                        // Given up: the walk would journal it again for ever.
+                        if (giveUp) objects.Remove(objectKey);
                     }
                 }
                 var aces = FileAuditPolicy.DesiredAces(root); var plan = !cleanup && eligible && !protectedChild ? obj.Plan(aces) : Text(row,"sacl");
@@ -821,11 +827,14 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         };
     }
 
+    // A path is deleted only when its volume is there to say so.
+    private bool Deleted(Exception error,string path) => Gone(error) && api.VolumePresent(path);
+
     private static bool Gone(Exception error) => error is FileNotFoundException or DirectoryNotFoundException
         or FileAuditNativeReadException { Message: "file_audit_path_unavailable", NativeStatus: 2 or 3 }
         or System.ComponentModel.Win32Exception { NativeErrorCode: 2 or 3 };
 
-    private string Restore(JsonObject state,HashSet<string> selected,bool accept,CancellationToken stopping,Func<bool> expired)
+    private string Restore(JsonObject state,HashSet<string> selected,bool accept,bool giveUp,CancellationToken stopping,Func<bool> expired)
     {
         var objects = state["objects"]!.AsObject();
         var ordered = objects.Where(p => selected.Contains(Text(p.Value!,"root")))
@@ -890,6 +899,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var seen = 0;
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var written = false;
+        var progress = false;
+        // An object that cannot be restored stays journaled until the administrator gives it up.
+        void Failure(string path) { if (giveUp) { objects.Remove(path); progress=true; } }
         var batches = ordered.Skip(start).Concat(ordered.Take(start))
             .GroupBy(p => p.Key.Count(c => c == '\\')).SelectMany(level => level.Chunk(512));
         foreach (var batch in batches)
@@ -912,9 +924,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     using var obj = api.Open(pair.Key,Text(saved,"root"));
                     var row = obj.Describe();
                     if (Text(row,"object_id") != Text(saved,"object_id"))
-                    { objects.Remove(pair.Key); continue; }
+                    { objects.Remove(pair.Key); progress=true; continue; }
                     // Already back to what it was: nothing is left to write.
-                    if (RestoredSacl(row,saved)) { objects.Remove(pair.Key); continue; }
+                    if (RestoredSacl(row,saved)) { objects.Remove(pair.Key); progress=true; continue; }
                     var current = Text(row,"sacl");
                     var clean = Text(saved,"previous");
                     var merged = false;
@@ -926,8 +938,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                         if (clean == current)
                         {
                             // A merged entry stays owned until a person removes or narrows it.
-                            if (merged) saved["phase"]="conflict";
-                            else objects.Remove(pair.Key);
+                            if (merged) { saved["phase"]="conflict"; Failure(pair.Key); }
+                            else { objects.Remove(pair.Key); progress=true; }
                             continue;
                         }
                         // The record of a merged object keeps naming all that SLI added.
@@ -937,8 +949,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     writes[pair.Key]=(current,clean,merged);
                     ready.Add(pair.Key);
                 }
-                catch (Exception e) when (Gone(e)) { objects.Remove(pair.Key); }
-                catch (Exception e) when (e is not OperationCanceledException) { retry=true; }
+                catch (Exception e) when (Deleted(e,pair.Key)) { objects.Remove(pair.Key); progress=true; }
+                catch (Exception e) when (e is not OperationCanceledException) { retry=true; Failure(pair.Key); }
             }
             if (ready.Count > 0)
             {
@@ -960,11 +972,12 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 if (waiting) continue;
                 written=true;
                 var saved = objects[path]!;
+                var writing = false;
                 try
                 {
                     using var obj = api.Open(path,Text(saved,"root"));
                     var row = obj.Describe();
-                    if (Text(row,"object_id") != Text(saved,"object_id")) { objects.Remove(path); continue; }
+                    if (Text(row,"object_id") != Text(saved,"object_id")) { objects.Remove(path); progress=true; continue; }
                     var (before,target,merged) = writes[path];
                     var goal = new JsonObject { ["previous"]=target };
                     if (!RestoredSacl(row,goal))
@@ -973,7 +986,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                         if (Text(row,"sacl") != before) { retry=true; continue; }
                         var opened = (JsonObject)row.DeepClone();
                         if (ClosedByUs(row,saved)) opened["sacl_protected"]=false;
+                        writing=true;
                         obj.SetSacl(target);
+                        progress=true;
                         var after = obj.Describe();
                         if (!RestoredSacl(after,goal) || Text(after,"object_id") != Text(saved,"object_id")
                             || SecurityHash(after) != SecurityHash(opened))
@@ -982,24 +997,29 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                             if (!merged && row["sacl_protected"]?.GetValue<bool>() == false && after["sacl_protected"]?.GetValue<bool>() == true
                                 && !Text(after,"sacl").Contains('('))
                             { saved["previous"]=target; saved["applied"]=after["sacl"]!.DeepClone(); }
-                            saved["phase"]="conflict"; continue;
+                            saved["phase"]="conflict"; Failure(path); continue;
                         }
                     }
-                    if (merged) saved["phase"]="conflict";
-                    else objects.Remove(path);
+                    if (merged) { saved["phase"]="conflict"; Failure(path); }
+                    else { objects.Remove(path); progress=true; }
                 }
-                catch (Exception e) when (Gone(e)) { objects.Remove(path); }
-                catch (FileAuditNativeReadException e) when (e.Message == "file_audit_sacl_write_failed") { saved["phase"]="conflict"; }
-                catch (Exception e) when (e is not OperationCanceledException) { retry=true; }
+                catch (Exception e) when (Deleted(e,path)) { objects.Remove(path); progress=true; }
+                catch (FileAuditNativeReadException e) when (e.Message == "file_audit_sacl_write_failed") { saved["phase"]="conflict"; Failure(path); }
+                // A write interrupted by anything but a refusal may have landed.
+                catch (Exception e) when (e is not OperationCanceledException) { retry=true; progress|=writing; Failure(path); }
             }
             if (expired()) break;
         }
         if (seen >= ordered.Length) state.Remove("restore_cursor");
         var remaining = objects.Where(p => selected.Contains(Text(p.Value!,"root"))).ToArray();
-        if (remaining.Length == 0) { state.Remove("restore_cursor"); return "ok"; }
-        // A conflict is a failure seen in this pass; an object not reached yet is retried.
-        return retry || remaining.Any(p => Text(p.Value!,"phase") != "conflict" || !visited.Contains(p.Key))
-            ? "restore_incomplete" : "restore_conflict";
+        // Entries a folder handed down cannot be looked for while its volume is away.
+        var away = !giveUp && selected.Any(root => !api.VolumePresent(root));
+        if (remaining.Length == 0 && !away) { state.Remove("restore_cursor"); return "ok"; }
+        // An object not reached yet is retried. A conflict is a failure seen in this pass: either every
+        // object ended in one, or the whole pass could change nothing.
+        if (remaining.Any(p => !visited.Contains(p.Key))) return "restore_incomplete";
+        return !progress || !retry && !away && remaining.All(p => Text(p.Value!,"phase") == "conflict")
+            ? "restore_conflict" : "restore_incomplete";
     }
 
     // Null when the text is not SDDL and nothing can be said about its entries.

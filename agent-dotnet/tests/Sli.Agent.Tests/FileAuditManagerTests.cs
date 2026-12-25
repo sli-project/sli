@@ -619,9 +619,11 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
             var request = Off(id);
             if (accept) request["accept_after"]="off";
             var report = Step(api,request);
-            Assert.Equal("restore_conflict",report["scopes"]![0]!["reason_code"]!.ToString());
-            Assert.True(report["ownership_remaining"]!.GetValue<bool>());
-            Assert.Equal(Root+@"\d001",Assert.Single(Records()).Key);
+            // The administrator's confirmation gives the merged entry up; it stays on the folder.
+            var kept = id == "off";
+            Assert.Equal(kept ? "restore_conflict" : "ok",report["scopes"]![0]!["reason_code"]!.ToString());
+            Assert.Equal(kept,report["ownership_remaining"]!.GetValue<bool>());
+            if (kept) Assert.Equal(Root+@"\d001",Assert.Single(Records()).Key); else Assert.Empty(Records());
             Assert.Equal("S:AI"+left,folder.Row["sacl"]!.ToString());
         }
         Assert.Equal(writes,api.Writes);
@@ -629,7 +631,7 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
             p => Assert.Equal("S:AI",p.Value.Row["sacl"]!.ToString()));
 
         folder.Row["sacl"]="S:AI";
-        AssertOff(Finish(api,Off("again")));
+        AssertOff(Finish(api,Off("later")));
         Assert.Equal(writes,api.Writes);
     }
 
@@ -1035,6 +1037,84 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
         Assert.True(writes > 1);
         Assert.Equal(!staysProtected,answers["a"].StartsWith("verified/",StringComparison.Ordinal));
         Assert.Equal(staysProtected,JournalRoots(api).Contains(Folder("a")));
+    }
+
+    private static JsonObject GiveUp(JsonObject request) { request["accept_after"] = "off"; return request; }
+
+    [Fact]
+    public void AnOfflineVolumeIsNotReportedAsTurnedOffAndIsCleanedWhenItReturns()
+    {
+        var api = ThreeFolderApi();
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        api.MissingVolumes.Add(Folder("a"));
+        var off = ThreeFolders("restore","off","a");
+
+        for (int minute=1;minute<=3;minute++)
+            Assert.Equal("blocked/restore_conflict",Cycles(api,off,Helpers.Now.AddMinutes(minute),1)["a"]);
+        Assert.Equal(new[] { Folder("a"), Folder("b"), Folder("c") },JournalRoots(api));
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c"));
+
+        api.MissingVolumes.Clear();
+        Assert.Equal("verified/ok",Cycles(api,off,Helpers.Now.AddMinutes(4),1)["a"]);
+        Assert.False(Written(api,"a"));
+        Assert.Equal(new[] { Folder("b"), Folder("c") },JournalRoots(api));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFolderThatNeverTurnsOffIsAConflictUntilTheAdministratorGivesItUp(bool volumeAbsent)
+    {
+        var api = ThreeFolderApi();
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        if (volumeAbsent) api.MissingVolumes.Add(Folder("a")); else api.DeniedName = "a";
+
+        for (int minute=1;minute<=3;minute++)
+            Assert.Equal("blocked/restore_conflict",Cycles(api,ThreeFolders("restore","off","a"),Helpers.Now.AddMinutes(minute),1)["a"]);
+        Assert.Contains(Folder("a"),JournalRoots(api));
+
+        var report = new FileAuditManager(_dir,_files,api).Reconcile(
+            Policy(GiveUp(ThreeFolders("restore","accepted","a"))),new FakeAudit(),Helpers.Now.AddMinutes(4)).Report!;
+
+        Assert.Equal("verified",Assert.Single(report["scopes"]!.AsArray())!["state"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(new[] { Folder("b"), Folder("c") },JournalRoots(api));
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATurnOffCutByTimeIsNeverAConflictAndGivesUpOnlyWhatItTried(bool giveUp)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = LaboratoryState(10);
+        api.DeniedName = "d009";
+        var request = giveUp ? GiveUp(Off("accepted")) : Off();
+        var reasons = new List<string>();
+        for (int i=0;i<60 && reasons.LastOrDefault() is not ("ok" or "restore_conflict");i++)
+        {
+            int reads = 0;
+            var report = Step(api,request,() => TimeSpan.FromSeconds(reads++ == 0 ? 0 : 600));
+            reasons.Add(report["scopes"]![0]!["reason_code"]!.ToString());
+            if (i == 0) Assert.True(Records().ContainsKey(Root+@"\d009"));
+        }
+        Assert.DoesNotContain("restore_conflict",reasons.SkipLast(1));
+        Assert.True(reasons.Count > 2);
+        Assert.Equal(giveUp ? "ok" : "restore_conflict",reasons[^1]);
+    }
+
+    [Fact]
+    public void ALongFirstWalkDoesNotStarveTheOthersBesideAFolderThatCannotBeOpened()
+    {
+        var api = ThreeFolderApi();
+        var apply = ThreeFolders("apply","apply");
+        api.MissingShares.Add("c");
+        Assert.Equal(["a"],Cycles(api,apply,Helpers.Now,1).Keys);
+        var later = Helpers.Now.AddDays(2);
+        Assert.Equal(["b"],Cycles(api,apply,later,1).Keys);
+        Assert.Equal(["c"],Cycles(api,apply,later,1).Keys);
+        Assert.Equal(["a"],Cycles(api,apply,later,1).Keys);
     }
 
     // Real NTFS: an empty list must leave the object open to inherited auditing.
@@ -2402,6 +2482,7 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
         {
             FailRead("directory");
             Opening?.Invoke(path);
+            if (!VolumePresent(path)) throw new FileAuditNativeReadException("file_audit_path_unavailable",3);
             if (Persistent)
             {
                 if (DeniedName != null && path.EndsWith(DeniedName,StringComparison.Ordinal)) throw new UnauthorizedAccessException();
@@ -2414,8 +2495,11 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
             return child;
         }
         public HashSet<string> MissingShares { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> MissingVolumes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool VolumePresent(string path) => !MissingVolumes.Any(volume => FileAuditPolicy.InRoot(path,volume));
         public JsonObject Share(string name,string root)
         {
+            if (!VolumePresent(root)) throw new FileAuditNativeReadException("file_audit_share_unavailable",2310);
             if (MissingShares.Contains(name)) throw new FileAuditNativeReadException("file_audit_share_unavailable",2310);
             if (FailedRead == "share_path_mismatch") throw new AgentException("file_audit_share_root_mismatch");
             FailRead("share");
