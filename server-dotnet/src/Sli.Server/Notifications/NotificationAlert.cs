@@ -144,6 +144,19 @@ internal static class NotificationAlert
             if (await audit.ExecuteScalarAsync(ct) is string factsJson)
                 finding["presentation_facts"] = JsonNode.Parse(factsJson);
         }
+        if (rule == "semantic.qw.dc-sacl-changed")
+        {
+            await using var present = new NpgsqlCommand(
+                "select to_regprocedure('public.notification_sacl752(uuid,uuid)') is not null", db, tx);
+            if (await present.ExecuteScalarAsync(ct) is true)
+            {
+                await using var objects = new NpgsqlCommand("select public.notification_sacl752(@job,@lease)", db, tx);
+                objects.Parameters.AddWithValue("job", job.Id);
+                objects.Parameters.AddWithValue("lease", job.Lease);
+                if (await objects.ExecuteScalarAsync(ct) is string counted)
+                    finding["presentation_facts"] = JsonNode.Parse(counted);
+            }
+        }
         if (ProblemPresentation.IsSigmaProcessFinding(rule))
         {
             if (access is null) throw new UnauthorizedAccessException();
@@ -176,13 +189,13 @@ internal static class NotificationAlert
         if (ProblemPresentation.IsCanonicalActionFinding(rule))
         {
             await using var installed = new NpgsqlCommand(
-                "select to_regprocedure('public.notification_canonical_domain752(uuid,uuid,bigint[])') is not null", db, tx);
-            // Without the 752 check the domain of these problems cannot be verified.
+                "select to_regprocedure('public.notification_canonical_domain758(uuid,uuid,bigint[])') is not null", db, tx);
+            // Without the 758 check the domain of these problems cannot be verified.
             if (await installed.ExecuteScalarAsync(ct) is not true || access is null) throw new UnauthorizedAccessException();
             long[]? domains;
             try { domains = access.Scope("security.queue").Domains(); }
             catch (ProblemException error) { throw new UnauthorizedAccessException("notification_domain_denied", error); }
-            await using var domain = new NpgsqlCommand("select public.notification_canonical_domain752(@job,@lease,@domains)", db, tx);
+            await using var domain = new NpgsqlCommand("select public.notification_canonical_domain758(@job,@lease,@domains)", db, tx);
             domain.Parameters.AddWithValue("job", job.Id);
             domain.Parameters.AddWithValue("lease", job.Lease);
             domain.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);

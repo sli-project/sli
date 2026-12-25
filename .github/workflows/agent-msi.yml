@@ -117,7 +117,7 @@ jobs:
           $env:SLI_AGENT_MSI_BASELINE = Join-Path $env:GITHUB_WORKSPACE '.net-local/agent-dotnet/SliAgent.msi'
           $env:SLI_AGENT_MSI_UPGRADE = Join-Path $env:GITHUB_WORKSPACE '.net-local/agent-dotnet-upgrade/SliAgent.msi'
           dotnet test tests/Sli.Agent.Tests/Sli.Agent.Tests.csproj -c Release `
-            --filter 'FullyQualifiedName~MsiLifecycleWindowsTests' --logger 'console;verbosity=normal'
+            --filter 'FullyQualifiedName~MsiLifecycleWindowsTests|FullyQualifiedName~TurningAuditOffTwiceDoesNotCloseObjectsToInheritedAuditing' --logger 'console;verbosity=normal'
           if ($LASTEXITCODE -ne 0) { throw 'MSI lifecycle test failed' }
       - name: Package MSI and source manifest
         shell: pwsh

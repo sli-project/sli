@@ -329,7 +329,7 @@ public sealed class CanonicalProblemNotificationPostgresTests
     public async Task Upgrade_sends_nothing_about_earlier_changes(bool switchedOnBefore)
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var scene = await Scene.StartAsync(ct, throughVersion: 751);
+        await using var scene = await Scene.StartAsync(ct, throughVersion: 757);
         await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct, enabled: switchedOnBefore);
         await Rules(scene.Fixture, "", Rule("All", "telegram"));
         await scene.Audit(scene.At.AddHours(-20), ct);
@@ -343,7 +343,7 @@ public sealed class CanonicalProblemNotificationPostgresTests
             """;
         Assert.Equal(0, await scene.Count(rows, ct));
 
-        await scene.Fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(752).First(m => m.Version == 752).Path, null, ct);
+        await scene.Fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(758).First(m => m.Version == 758).Path, null, ct);
         await scene.Publish(ct);
         if (!switchedOnBefore)
         {
@@ -384,7 +384,7 @@ public sealed class CanonicalProblemNotificationPostgresTests
         await scene.Publish(ct);
         const string proof = """
             select string_agg(proof.reason,',') from semantic_finding_publications p
-            cross join lateral canonical_problem_proof752(p.scenario_id,p.first_job_id) proof
+            cross join lateral canonical_problem_proof758(p.scenario_id,p.first_job_id) proof
             """;
         await using var tx = await scene.Owner.BeginTransactionAsync(ct);
         await using var read = new NpgsqlCommand(proof, scene.Owner, tx);
@@ -399,10 +399,10 @@ public sealed class CanonicalProblemNotificationPostgresTests
     }
 
     [Fact]
-    public async Task Upgrade_from_751_sends_nothing_old_and_rollback_reapplies()
+    public async Task Upgrade_from_757_sends_nothing_old_and_rollback_reapplies()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var scene = await Scene.StartAsync(ct, throughVersion: 751);
+        await using var scene = await Scene.StartAsync(ct, throughVersion: 757);
         await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct);
         await PostCollectionPostgres.Sql(scene.Owner, """
             insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
@@ -413,7 +413,7 @@ public sealed class CanonicalProblemNotificationPostgresTests
         Assert.Equal(1, await scene.Count("select count(*) from findings", ct));
         Assert.Equal(0, await scene.Count("select count(*) from notification_outbox", ct));
 
-        var path = MigrationDirectory.Read(752).First(m => m.Version == 752).Path;
+        var path = MigrationDirectory.Read(758).First(m => m.Version == 758).Path;
         await scene.Fixture.Pg.ApplyFileAsync(path, null, ct);
         Assert.Equal(0, await scene.Count("select count(*) from notification_outbox", ct));
         await scene.Audit(scene.At.AddSeconds(60), ct, 1);

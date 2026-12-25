@@ -73,3 +73,23 @@ it("assigns sequential winning order per OU group and returns null for inactive,
   const unknownRanks = computeGroupLinkOrders([...rows, { id: "unk", scope_name: "OU", path: "OU", outcome: "unknown" }], false);
   expect([...unknownRanks.values()].every((v) => v === null)).toBe(true);
 });
+
+it("matches Windows winning order for domain 1..6 and Domain Controllers 1..2 gPLink samples", () => {
+  const domainRows: LinkRow[] = ["Updates", "Firewall", "Lock", "Audit", "Password", "Default"].map((name, index) => ({
+    id: name, gpo_name: name, scope_name: "example.test", scope_type: "domain", path: "example.test",
+    inherited: false, enabled: true, enforced: false, order: index + 1,
+  }));
+  expect(sortWinningLinks(domainRows).map((r) => r.id)).toEqual(["Default", "Password", "Audit", "Lock", "Firewall", "Updates"]);
+  expect(Object.fromEntries(computeGroupLinkOrders(domainRows, false))).toEqual({
+    Default: 1, Password: 2, Audit: 3, Lock: 4, Firewall: 5, Updates: 6,
+  });
+
+  const dcRows: LinkRow[] = ["DefaultControllers", "ControllerAudit"].map((name, index) => ({
+    id: name, gpo_name: name, scope_name: "Domain Controllers", scope_type: "ou", path: "Domain Controllers",
+    inherited: false, enabled: true, enforced: false, order: index + 1,
+  }));
+  expect(sortWinningLinks(dcRows).map((r) => r.id)).toEqual(["ControllerAudit", "DefaultControllers"]);
+  expect(Object.fromEntries(computeGroupLinkOrders(dcRows, false))).toEqual({
+    ControllerAudit: 1, DefaultControllers: 2,
+  });
+});

@@ -19,7 +19,7 @@ export type GpoPeriod = typeof periods[number];
 export type LinkRow = {
   id: string; link_id?: string; gpo_guid?: string; gpo_name?: string; scope_name?: string; scope_type?: string;
   scope_dn?: string; path?: string; inherited?: boolean; inheritance_blocked?: boolean;
-  order?: number; enabled?: boolean; enforced?: boolean; outcome?: string; gpo_status?: string; wmi_filter_id?: string; wmi_name?: string;
+  order?: number; winning_order?: number | null; enabled?: boolean; enforced?: boolean; outcome?: string; gpo_status?: string; wmi_filter_id?: string; wmi_name?: string;
   wmi_queries?: string[];
 };
 
@@ -221,7 +221,7 @@ export function sortWinningLinks(rows: LinkRow[]) {
 
 export function PolicyCardLinks({ groups, unavailable }: { groups: LinkGroup[]; unavailable: boolean }) {
   const ordered = sortWinningLinks(groups.map((g) => g.row)).map((row) => groups.find((g) => g.row === row)!);
-  const orders = new Set(ordered.map(({ row }) => row.order));
+  const hasWinningOrder = ordered.some(({ row }) => typeof row.winning_order === "number");
   return <DataTable caption={t("reports.gpo.links")} rows={ordered} rowKey={({ row }) => row.id}
     pageScroll showFooter={false} emptyContent={t(unavailable ? "reports.gpo.links_not_collected" : "reports.gpo.links_empty")}
     columns={[
@@ -245,8 +245,9 @@ export function PolicyCardLinks({ groups, unavailable }: { groups: LinkGroup[]; 
         ].filter(Boolean);
         return states.length ? states.join(" · ") : "—";
       } },
-      ...(orders.size > 1 ? [{ key: "order", label: t("reports.gpo.order"), kind: "number" as const,
-        value: ({ row }: LinkGroup) => row.order }] : []),
+      ...(hasWinningOrder ? [{ key: "order", label: t("reports.gpo.order"), kind: "number" as const,
+        value: ({ row }: LinkGroup) => row.winning_order ?? undefined,
+        render: ({ row }: LinkGroup) => row.winning_order == null ? <span>—</span> : formatNumber(row.winning_order) }] : []),
       { key: "wmi", label: t(`${prefix}.wmi.label`), wrap: true, render: ({ row }) => wmiFilter(row) },
     ]}/>;
 }

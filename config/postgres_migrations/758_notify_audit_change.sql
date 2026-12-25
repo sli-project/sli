@@ -1,10 +1,10 @@
 begin;
 set local lock_timeout='5s';
-select pg_advisory_xact_lock(hashtext('sli_notify_audit_change752'));
+select pg_advisory_xact_lock(hashtext('sli_notify_audit_change758'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=751)
-       or exists(select 1 from public.schema_migrations where version>=752)
+       or not exists(select 1 from public.schema_migrations where version=757 and name='file_audit_partial_folder')
+       or exists(select 1 from public.schema_migrations where version>=758)
        or to_regprocedure('public.enqueue_problem_notification530(uuid,uuid,boolean)') is null
        or to_regprocedure('public.enqueue_problem_repeat575(uuid,uuid,bigint[],timestamptz)') is null
        or to_regprocedure('public.insert_problem_notification423(uuid,text,text,text,timestamptz)') is null
@@ -13,14 +13,14 @@ do $$ begin
        or to_regprocedure('public.write_short_events349(jsonb)') is null
        or to_regprocedure('public.attest_short_event_input535(public.event_hot,public.event_hot,text)') is null
        or to_regprocedure('public.semantic_finding_in_domains_v265(bigint,bigint[])') is null then
-        raise exception 'notify_audit_change752_preflight' using errcode='55000';
+        raise exception 'notify_audit_change758_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
 
-create table public.canonical_restore752(signature regprocedure primary key,definition text not null);
-revoke all on public.canonical_restore752 from public;
-insert into public.canonical_restore752
+create table public.canonical_restore758(signature regprocedure primary key,definition text not null);
+revoke all on public.canonical_restore758 from public;
+insert into public.canonical_restore758
 select signature,pg_get_functiondef(signature) from (values
     ('public.attest_short_event_input535(public.event_hot,public.event_hot,text)'::regprocedure),
     ('public.write_short_events349(jsonb)'::regprocedure),
@@ -32,7 +32,7 @@ select signature,pg_get_functiondef(signature) from (values
 
 -- Server-owned pins of the approved version 2 definitions. An installed policy
 -- is never trusted by its own hash.
-create table public.canonical_policies752(
+create table public.canonical_policies758(
     policy_id text primary key,
     policy_version integer not null,
     action_kind text not null unique,
@@ -41,8 +41,8 @@ create table public.canonical_policies752(
     definition_json jsonb not null,
     definition_sha256 bytea not null
 );
-revoke all on public.canonical_policies752 from public;
-insert into public.canonical_policies752
+revoke all on public.canonical_policies758 from public;
+insert into public.canonical_policies758
 select policy_id,2,action_kind,scenario_kind,evidence_type,document::jsonb,sha256(convert_to(document,'UTF8'))
 from (values
     ('l1-audit-policy-changed','audit.policy.changed','security.audit_controls_changed','audit.policy.changed',
@@ -58,25 +58,25 @@ from (values
 do $patch$
 declare target record; patched text;
 begin
-    for target in select signature,definition from public.canonical_restore752
+    for target in select signature,definition from public.canonical_restore758
         where signature in ('public.attest_short_event_input535(public.event_hot,public.event_hot,text)'::regprocedure,'public.write_short_events349(jsonb)'::regprocedure)
     loop
         patched:=regexp_replace(target.definition,'in ?\(4697,4698,7045\)','in (106,4697,4698,4719,4728,4732,4756,7045)','g');
-        if patched=target.definition then raise exception 'notify_audit752_origin_shape'; end if;
+        if patched=target.definition then raise exception 'notify_audit758_origin_shape'; end if;
         execute patched;
     end loop;
 end $patch$;
 
 -- Returns the triggering record of this job only when every contribution and
 -- every evidence record of the published problem proves the pinned action.
-create function public.canonical_problem_proof752(p_scenario uuid,p_job uuid)
+create function public.canonical_problem_proof758(p_scenario uuid,p_job uuid)
 returns table(event_id bigint,event_at timestamptz,reason text,domain_id bigint)
 language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     with subject as materialized (
         select f.id as finding_id,s.strict_keys_json as strict,pin.policy_id,pin.policy_version,pin.action_kind,
                pin.evidence_type,pin.definition_sha256,job.canonical_action_id,admission.updated_at as switched_on_at
         from public.semantic_risk_evaluation_jobs job
-        join public.canonical_policies752 pin on pin.policy_id=job.policy_id and pin.policy_version=job.policy_version
+        join public.canonical_policies758 pin on pin.policy_id=job.policy_id and pin.policy_version=job.policy_version
         join public.semantic_risk_policies policy on policy.policy_id=pin.policy_id
             and policy.policy_version=pin.policy_version and policy.source_kind='canonical_action'
             and policy.definition_sha256=pin.definition_sha256 and policy.definition_json=pin.definition_json
@@ -182,28 +182,28 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
         and origin.source_sha256=t.source_sha256
     where public.semantic_finding_in_domains_v265(complete.finding_id,array[complete.domain_id])
 $$;
-revoke all on function public.canonical_problem_proof752(uuid,uuid) from public;
-grant execute on function public.canonical_problem_proof752(uuid,uuid) to adlog_semantic_worker;
+revoke all on function public.canonical_problem_proof758(uuid,uuid) from public;
+grant execute on function public.canonical_problem_proof758(uuid,uuid) to adlog_semantic_worker;
 
-create function public.notification_canonical_domain752(p_job uuid,p_lease uuid,p_domains bigint[])
+create function public.notification_canonical_domain758(p_job uuid,p_lease uuid,p_domains bigint[])
 returns boolean language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     select exists (
         select 1 from public.notification_outbox job
         join public.semantic_finding_publications publication on publication.scenario_id=job.publication_scenario_id
         where job.id=p_job and job.lease_token=p_lease and job.state='sending'
           and job.lease_until>statement_timestamp() and job.object_kind='semantic_finding'
-          and exists(select 1 from public.canonical_problem_proof752(publication.scenario_id,publication.first_job_id))
+          and exists(select 1 from public.canonical_problem_proof758(publication.scenario_id,publication.first_job_id))
           and public.semantic_finding_in_domains_v265(publication.finding_id,p_domains)
     )
 $$;
-revoke all on function public.notification_canonical_domain752(uuid,uuid,bigint[]) from public;
-grant execute on function public.notification_canonical_domain752(uuid,uuid,bigint[]) to adlog_notification_worker;
+revoke all on function public.notification_canonical_domain758(uuid,uuid,bigint[]) from public;
+grant execute on function public.notification_canonical_domain758(uuid,uuid,bigint[]) to adlog_notification_worker;
 
 -- One operation is the 723 chain (gaps of at most 15 seconds) of audit records
 -- of one server, across the weakening check and the audit change problem. Each
 -- recipient gets one message per channel: a sent one stays, otherwise an
 -- immediate one goes before a digest, and then the weakening check wins.
-create function public.audit_dedupe752(fid bigint,stamp timestamptz) returns void
+create function public.audit_dedupe758(fid bigint,stamp timestamptz) returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
 declare server text; peers bigint[]; lo timestamptz:=stamp; hi timestamptz:=stamp; edge timestamptz; moved boolean;
 begin
@@ -263,40 +263,40 @@ begin
     update public.notification_outbox set state='cancelled',updated_at=clock_timestamp()
     where id in(select id from duplicates) and state in ('pending','retry');
 end $$;
-revoke all on function public.audit_dedupe752(bigint,timestamptz) from public;
+revoke all on function public.audit_dedupe758(bigint,timestamptz) from public;
 
 do $patch$
 declare original text; patched text; anchor text;
 begin
-    select definition into strict original from public.canonical_restore752
+    select definition into strict original from public.canonical_restore758
         where signature='public.enqueue_problem_notification530(uuid,uuid,boolean)'::regprocedure;
     anchor:='if current_job.source_kind=''qw_signal'' then';
-    if strpos(original,anchor)=0 then raise exception 'notify_audit752_problem_shape'; end if;
+    if strpos(original,anchor)=0 then raise exception 'notify_audit758_problem_shape'; end if;
     execute replace(original,anchor,
         $new$select proven.event_at,proven.reason into event_at,reason
-    from public.canonical_problem_proof752(p_scenario,p_job) proven;
+    from public.canonical_problem_proof758(p_scenario,p_job) proven;
     if found then null;
     elsif current_job.source_kind='qw_signal' then$new$);
 
-    select definition into strict original from public.canonical_restore752
+    select definition into strict original from public.canonical_restore758
         where signature='public.enqueue_problem_repeat575(uuid,uuid,bigint[],timestamptz)'::regprocedure;
     anchor:='elsif current_job.source_kind=''canonical_action'' then';
-    if strpos(original,anchor)=0 then raise exception 'notify_audit752_repeat_shape'; end if;
+    if strpos(original,anchor)=0 then raise exception 'notify_audit758_repeat_shape'; end if;
     execute replace(original,anchor,
         $new$elsif current_job.source_kind='canonical_action'
-          and exists(select 1 from public.canonical_problem_proof752(p_scenario,p_job)) then
+          and exists(select 1 from public.canonical_problem_proof758(p_scenario,p_job)) then
         select proven.event_id,proven.event_at,case when proven.reason='live' then 'repeat' else proven.reason end
         into event_id,event_at,reason
-        from public.canonical_problem_proof752(p_scenario,p_job) proven
+        from public.canonical_problem_proof758(p_scenario,p_job) proven
         where proven.event_id=any(p_added_events);
     elsif current_job.source_kind='canonical_action' then$new$);
 
-    select definition into strict original from public.canonical_restore752
+    select definition into strict original from public.canonical_restore758
         where signature='public.insert_problem_notification423(uuid,text,text,text,timestamptz)'::regprocedure;
     -- Separate audit operations are separate messages. The operation itself is
     -- deduplicated below, so the 24-hour incident clock does not apply.
     anchor:='if not raised and reason=''repeat'' and exists(';
-    if strpos(original,anchor)=0 then raise exception 'notify_audit752_admission_shape'; end if;
+    if strpos(original,anchor)=0 then raise exception 'notify_audit758_admission_shape'; end if;
     patched:=replace(original,anchor,
         $new$if not raised and reason='repeat' and exists(select from public.findings
                     where id=finding and rule_code='semantic.security.audit_controls_changed') then
@@ -304,19 +304,19 @@ begin
             elsif not raised and reason='repeat' and exists($new$);
     -- Late evidence can join two operations even when nothing new is admitted.
     anchor:='if live and finding is not null and p_key not like ''reopen:%'' then';
-    if strpos(patched,anchor)=0 then raise exception 'notify_audit752_join_shape'; end if;
-    patched:=replace(patched,anchor,'perform public.audit_dedupe752(finding,p_at);'||E'\n    '||anchor);
+    if strpos(patched,anchor)=0 then raise exception 'notify_audit758_join_shape'; end if;
+    patched:=replace(patched,anchor,'perform public.audit_dedupe758(finding,p_at);'||E'\n    '||anchor);
     anchor:='added:=public.notification_route681(p_scenario,finding,null,p_key,p_severity,reason,minutes,p_at,at_now,raised);';
-    if strpos(patched,anchor)=0 then raise exception 'notify_audit752_route_shape'; end if;
-    execute replace(patched,anchor,anchor||E'\n    perform public.audit_dedupe752(finding,p_at);');
+    if strpos(patched,anchor)=0 then raise exception 'notify_audit758_route_shape'; end if;
+    execute replace(patched,anchor,anchor||E'\n    perform public.audit_dedupe758(finding,p_at);');
 
-    select definition into strict original from public.canonical_restore752
+    select definition into strict original from public.canonical_restore758
         where signature='public.notification_route681(uuid,bigint,jsonb,text,text,text,integer,timestamptz,timestamptz,boolean)'::regprocedure;
     anchor:='rule_code=''semantic.qw.audit-disabled''';
-    if strpos(original,anchor)=0 then raise exception 'notify_audit752_match_shape'; end if;
+    if strpos(original,anchor)=0 then raise exception 'notify_audit758_match_shape'; end if;
     execute replace(original,anchor,'rule_code in (''semantic.qw.audit-disabled'',''semantic.security.audit_controls_changed'')');
 end $patch$;
 
-insert into public.schema_migrations(version,name) values(752,'notify_audit_change');
+insert into public.schema_migrations(version,name) values(758,'notify_audit_change');
 reset role;
 commit;
