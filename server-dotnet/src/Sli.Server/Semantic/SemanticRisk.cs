@@ -111,10 +111,32 @@ internal sealed partial class SemanticProduction
             if (backlogOnly) filter += $" and ({FreshBetaDetection}) is not true";
             // A shortlist pays the signal's RLS check once per candidate. A
             // job is still individually leased and rechecked before evaluation.
-            string shortlist = SemanticProductionSql.RiskCandidates0.Replace(SemanticProductionSql.RiskRetryEligibility,
-                $"({filter}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
+            static string ShortlistSql(string predicate) => SemanticProductionSql.RiskCandidates0.Replace(
+                SemanticProductionSql.RiskRetryEligibility,
+                $"({predicate}) and {SemanticProductionSql.RiskRetryEligibility}", StringComparison.Ordinal);
             await using var tx = await db.BeginTransactionAsync(ct);
-            candidates = await new SemanticSession(db, tx).QueryAsync(shortlist, ct, maxJobs);
+            var session = new SemanticSession(db, tx);
+            if ((freshDetectionsOnly || backlogOnly) && !dcCatalogOnly)
+            {
+                // Two reads keep mass folder-audit (4907) bursts behind other alarms
+                // while preserving index order and reserving one slot when mass jobs wait.
+                candidates = await session.QueryAsync(
+                    ShortlistSql($"job.policy_id not like 'default:qw.dc-sacl-changed:%' and ({filter})"), ct, maxJobs);
+                if (maxJobs > 0 && (candidates.Count < maxJobs || maxJobs > 1))
+                {
+                    int massLimit = Math.Max(1, maxJobs - candidates.Count);
+                    var mass = await session.QueryAsync(
+                        ShortlistSql($"job.policy_id like 'default:qw.dc-sacl-changed:%' and ({filter})"), ct, massLimit);
+                    if (mass.Count > 0 && candidates.Count == maxJobs)
+                        candidates.RemoveAt(candidates.Count - 1);
+                    foreach (var item in mass)
+                        candidates.Add(item?.DeepClone());
+                }
+            }
+            else
+            {
+                candidates = await session.QueryAsync(ShortlistSql(filter), ct, maxJobs);
+            }
             await tx.CommitAsync(ct);
         }
         string claim = (candidates is null ? SemanticProductionSql.RiskClaim0 : SemanticProductionSql.RiskClaimById)
