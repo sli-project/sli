@@ -24,12 +24,16 @@ public sealed record AdDcConfig(
     /// <summary>The largest single record that fits an otherwise empty packet; a bigger one is reported as a marker.</summary>
     public const int MaxRecordBytes = MaxPayloadBytes - 4096 - 2;
     public const int MaxOversizedMarkers = CollectionPacket.MaxOversizedMarkers;
+    public const int HistoryMaxBatchSize = 4;
     public const string OversizedReason = "agent_ad_dc_event_size_limit";
     // Local PostgreSQL capacity: 8-event packets reach 1124 packets/minute.
     // Add 20% and round up to a 16-packet catch-up cycle: 1360/minute.
     public const int DefaultRateLimitPerMinute = 1360;
     private static readonly string[] Allowed =
         ["source_name", "connect_address", "policy_revision", "batch_size", "channel_generations", "channels", "allow_event_ids", "initial_read_hours"];
+    private static readonly string[] AllowedHistory = [.. Allowed, "history_before_utc"];
+
+    public string? HistoryBeforeUtc { get; init; }
 
     public static IReadOnlyList<string> PolicyChannels(JsonObject? configured)
     {
@@ -43,12 +47,27 @@ public sealed record AdDcConfig(
     }
 
     /// <summary><c>null</c> means <c>"all"</c>: no lower time bound on the first read.</summary>
-    public static AdDcConfig Parse(JsonObject? config, EventCatalog catalog)
+    public static AdDcConfig Parse(JsonObject? config, EventCatalog catalog) => ParseCore(config, catalog, history: false);
+
+    public static AdDcConfig ParseHistory(JsonObject? config, EventCatalog catalog) => ParseCore(config, catalog, history: true);
+
+    private static AdDcConfig ParseCore(JsonObject? config, EventCatalog catalog, bool history)
     {
         static AgentException Invalid() => new("agent_ad_dc_config_invalid");
 
         config ??= [];
-        if (config.Any(pair => !Allowed.Contains(pair.Key))) throw Invalid();
+        var allowed = history ? AllowedHistory : Allowed;
+        if (config.Any(pair => !allowed.Contains(pair.Key))) throw Invalid();
+
+        string? historyBefore = null;
+        if (history)
+        {
+            if (!JsonRead.TryString(config["history_before_utc"], out historyBefore)
+                || string.IsNullOrWhiteSpace(historyBefore)
+                || JsonRead.CodePoints(historyBefore) > 64
+                || !Iso8601.TryParseUtc(historyBefore, out _))
+                throw Invalid();
+        }
 
         string Text(string name, string? fallback = null)
         {
@@ -66,7 +85,8 @@ public sealed record AdDcConfig(
             if (!JsonRead.TryInteger(config["batch_size"], out var value) || value < 1 || value > 128) throw Invalid();
             batch = (int)value;
         }
-        int? hours = 24;
+        if (history) batch = Math.Min(batch, HistoryMaxBatchSize);
+        int? hours = history ? null : 24;
         if (config.ContainsKey("initial_read_hours"))
         {
             if (JsonRead.TryString(config["initial_read_hours"], out var all) && all == "all") hours = null;
@@ -112,21 +132,29 @@ public sealed record AdDcConfig(
                 allow.Add((int)id);
             }
         }
-        return new AdDcConfig(source, address, revision, batch, generations, channels, allow, hours);
+        return new AdDcConfig(source, address, revision, batch, generations, channels, allow, hours)
+        {
+            HistoryBeforeUtc = historyBefore,
+        };
     }
 
     /// <summary>Shape of the Python <c>module.config</c>, used to compare with the server's policy.</summary>
-    public JsonObject ToJson() => new()
+    public JsonObject ToJson()
     {
-        ["source_name"] = SourceName,
-        ["connect_address"] = ConnectAddress,
-        ["policy_revision"] = PolicyRevision,
-        ["batch_size"] = BatchSize,
-        ["channel_generations"] = Sorted(ChannelGenerations, value => JsonValue.Create(value)),
-        ["channels"] = Sorted(Channels, value => JsonValue.Create(value)),
-        ["allow_event_ids"] = AllowEventIds is null ? null : new JsonArray(AllowEventIds.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray()),
-        ["initial_read_hours"] = InitialReadHours is { } hours ? JsonValue.Create(hours) : JsonValue.Create("all"),
-    };
+        var json = new JsonObject
+        {
+            ["source_name"] = SourceName,
+            ["connect_address"] = ConnectAddress,
+            ["policy_revision"] = PolicyRevision,
+            ["batch_size"] = BatchSize,
+            ["channel_generations"] = Sorted(ChannelGenerations, value => JsonValue.Create(value)),
+            ["channels"] = Sorted(Channels, value => JsonValue.Create(value)),
+            ["allow_event_ids"] = AllowEventIds is null ? null : new JsonArray(AllowEventIds.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray()),
+            ["initial_read_hours"] = InitialReadHours is { } hours ? JsonValue.Create(hours) : JsonValue.Create("all"),
+        };
+        if (HistoryBeforeUtc is not null) json["history_before_utc"] = HistoryBeforeUtc;
+        return json;
+    }
 
     private static JsonObject Sorted<T>(IReadOnlyDictionary<string, T> items, Func<T, JsonNode?> convert)
     {

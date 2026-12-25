@@ -36,6 +36,20 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         return row?.Id == 4624 ? row.ToXml() : null;
     }
 
+    private static (AgentShutdownStop.NeighbourRecord? Before, AgentShutdownStop.NeighbourRecord? After) FindShutdownNeighbours(long recordId, DateTimeOffset stopTimeUtc) =>
+        (ReadShutdownNeighbour(AgentShutdownStop.BeforeQuery(recordId, stopTimeUtc), reverse: true),
+         ReadShutdownNeighbour(AgentShutdownStop.AfterQuery(recordId, stopTimeUtc), reverse: false));
+
+    private static AgentShutdownStop.NeighbourRecord? ReadShutdownNeighbour(string query, bool reverse)
+    {
+        using var reader = new EventLogReader(new EventLogQuery(AgentShutdownStop.Channel, PathType.LogName, query)
+            { ReverseDirection = reverse, TolerateQueryErrors = false }) { BatchSize = 1 };
+        using var row = reader.ReadEvent();
+        if (row?.RecordId is not long id || row.TimeCreated is not DateTime time) return null;
+        return new AgentShutdownStop.NeighbourRecord(row.Id, row.ProviderName, id,
+            new DateTimeOffset(time.ToUniversalTime(), TimeSpan.Zero));
+    }
+
     private static readonly TimeSpan ScanWait = TimeSpan.FromSeconds(5);
 
     public SourceBatch Read(string channel, ChannelProgress progress, int limit)
@@ -133,6 +147,9 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
                     record.TimeCreated, record.Keywords), record.ToXml,
                     () => record.MachineName, () => sessionSelector is not null && record is EventLogRecord session
                         && session.GetPropertyValues(sessionSelector) is [string label] ? label : null);
+            if (string.Equals(channel, AgentShutdownStop.Channel, StringComparison.OrdinalIgnoreCase)
+                && record.Id == AgentShutdownStop.ServiceStateEventId)
+                xml = AgentShutdownStop.MarkXml(xml, FindShutdownNeighbours);
             rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml, record.RecordId));
             stage = "read";
         }

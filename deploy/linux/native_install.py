@@ -900,6 +900,7 @@ def configure(release, *, operation_locked=False):
         atomic(STATE / "package-install.json", dict(receipt_base, status="configured", first_start_pending=False))
         command(["systemctl", "enable", "sli.target"])
         command(["systemctl", "start", "sli.target"])
+        command(["systemctl", "enable", "sli-upgrade-resume.timer"])
         start_backup_schedule(schedule)
     except Exception:
         # Do not declare a partially accepted install reusable. No automatic destructive retry.

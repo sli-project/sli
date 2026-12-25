@@ -341,12 +341,17 @@ def test_package_split_exact_dependencies_and_previous_retention(payload, dotnet
     assert "usr/lib/sli/native_upgrade.py" in captured["sli-host"]
     assert "usr/lib/sli/native_resume.py" in captured["sli-host"]
     assert "usr/lib/systemd/system/sli-upgrade-resume.service" in captured["sli-host"]
-    assert "usr/lib/systemd/system/multi-user.target.d/50-sli-upgrade-resume.conf" in captured["sli-host"]
+    assert "usr/lib/systemd/system/sli-upgrade-resume.timer" in captured["sli-host"]
+    assert "usr/lib/systemd/system/multi-user.target.d/50-sli-upgrade-resume.conf" not in captured["sli-host"]
     resume_unit = captured["sli-host"]["usr/lib/systemd/system/sli-upgrade-resume.service"]
     assert "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_resume.py\n" in resume_unit
     assert "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n" in resume_unit
-    resume_dropin = captured["sli-host"]["usr/lib/systemd/system/multi-user.target.d/50-sli-upgrade-resume.conf"]
-    assert resume_dropin == "[Unit]\nWants=sli-upgrade-resume.service\n"
+    resume_timer = captured["sli-host"]["usr/lib/systemd/system/sli-upgrade-resume.timer"]
+    assert "OnBootSec=" in resume_timer
+    assert "Unit=sli-upgrade-resume.service\n" in resume_timer
+    assert "WantedBy=timers.target\n" in resume_timer
+    assert "systemctl enable sli-upgrade-resume.timer" in captured["sli-host"]["DEBIAN/postinst"]
+    assert "systemctl disable --now sli-upgrade-resume.timer" in captured["sli-host"]["DEBIAN/postrm"]
     assert 'native_upgrade.py launch "$@"' in captured["sli-host"]["usr/sbin/sli-native-upgrade"]
     for files in captured.values():
         for name, body in files.items():
@@ -1218,3 +1223,73 @@ def test_health_retries_when_a_worker_restarts_after_a_successful_probe(monkeypa
 
     install.wait_health(check_services=check_services)
     assert len(checks) == 2 and checks[0] == 0 and checks[1] >= 5
+
+
+def test_resume_timer_replaces_multi_user_wants_and_is_disabled_on_removal(payload, dotnet_payload, tmp_path, monkeypatch):
+    from deploy.linux import native_remove as removal
+
+    # Point 1 contract: sli_clean_bytecode stands on its own line in postinst.
+    postinst = package.scripts("new", VERSION)["postinst"]
+    assert postinst.index("sli_clean_bytecode\n") < postinst.index(" dispatch ")
+
+    # Point 3 contract: packaged units use an OnBootSec timer, not multi-user.target Wants.
+    assert "sli-upgrade-resume.timer" in runtime.PACKAGE_UNITS
+    assert not any(name.startswith("multi-user.target.d/") for name in runtime.PACKAGE_UNITS)
+    assert all("Wants=sli-upgrade-resume.service" not in body for body in runtime.PACKAGE_UNITS.values())
+    timer = runtime.PACKAGE_UNITS["sli-upgrade-resume.timer"]
+    assert "OnBootSec=" in timer and "Unit=sli-upgrade-resume.service\n" in timer
+
+    captured = {}
+
+    def fake_build(argv, **kwargs):
+        root = Path(argv[3])
+        captured[root.name] = {
+            p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+            for p in root.rglob("*") if p.is_file()
+        }
+
+    monkeypatch.setattr(package.subprocess, "run", fake_build)
+    package.build(payload, tmp_path / "out", "new", VERSION, VERSION, dotnet_published=dotnet_payload)
+    host_files = captured["sli-host"]
+    assert "usr/lib/systemd/system/sli-upgrade-resume.timer" in host_files
+    assert not any(name.startswith("usr/lib/systemd/system/multi-user.target.d/") for name in host_files)
+    assert "systemctl enable sli-upgrade-resume.timer" in host_files["DEBIAN/postinst"]
+    assert "systemctl disable --now sli-upgrade-resume.timer" in host_files["DEBIAN/postrm"]
+
+    # Package removal via native_remove stops and disables sli-upgrade-resume.timer.
+    vendor = tmp_path / "usr/lib/systemd/system"
+    vendor.mkdir(parents=True)
+    timer_path = vendor / "sli-upgrade-resume.timer"
+    timer_path.write_text(timer, encoding="utf-8")
+    service_path = vendor / "sli-upgrade-resume.service"
+    service_path.write_text(runtime.PACKAGE_UNITS["sli-upgrade-resume.service"], encoding="utf-8")
+    monkeypatch.setattr(removal, "VENDOR_UNITS", vendor)
+    monkeypatch.setattr(removal, "SYSTEM_UNITS", tmp_path / "etc/systemd/system")
+    monkeypatch.setattr(removal, "GENERATED_UNITS", tmp_path / "run/systemd/generator")
+    monkeypatch.setattr(removal, "TRANSIENT_UNITS", tmp_path / "run/systemd/transient")
+    original_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path, "lstat",
+        lambda self: SimpleNamespace(st_uid=0, st_mode=original_lstat(self).st_mode & ~0o022),
+    )
+
+    calls = []
+
+    def fake_run(*argv, capture=False):
+        calls.append(argv)
+        if argv[:2] == ("dpkg-query", "--listfiles"):
+            return f"{timer_path}\n{service_path}\n"
+        if argv[:2] == ("systemctl", "list-unit-files"):
+            return "sli-upgrade-resume.timer enabled\nsli-upgrade-resume.service static\n"
+        if argv[:2] == ("systemctl", "list-units"):
+            return "sli-upgrade-resume.timer loaded active waiting timer\n"
+        if argv[:3] == ("systemctl", "show", "-p"):
+            return str(vendor / argv[-1])
+        return ""
+
+    monkeypatch.setattr(removal, "run", fake_run)
+    owned, _ = removal.unit_inventory({"sli-host": False})
+    plan = removal.service_plan(owned)
+    removal.stop_services(plan)
+    assert ("systemctl", "stop", "sli-upgrade-resume.timer") in calls
+    assert ("systemctl", "disable", "sli-upgrade-resume.timer") in calls

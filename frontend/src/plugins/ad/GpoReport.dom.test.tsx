@@ -78,6 +78,7 @@ let aces: Array<Record<string, unknown>> | undefined;
 let cardLinks: Array<Record<string, unknown>> | undefined;
 let eventCoverage: Record<string, unknown> | undefined;
 let policyEvents: Record<string, unknown>[] = [];
+let onEventFetch: ((url: URL, signal?: AbortSignal) => Promise<Response> | Response | undefined) | undefined;
 let linkedScopesOverride: Array<Record<string, unknown>> | undefined;
 let linkedTruncated = false;
 
@@ -87,6 +88,7 @@ beforeEach(() => {
   requests.length = 0;
   eventCoverage = undefined;
   policyEvents = [];
+  onEventFetch = undefined;
   linkedScopesOverride = undefined;
   linkedTruncated = false;
   latestSnapshot = inventorySnapshot;
@@ -99,7 +101,7 @@ beforeEach(() => {
   aces = undefined;
   cardLinks = undefined;
   window.history.replaceState(null, "", "/app/report/ad.gpo.v2?domain=7");
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), window.location.origin);
     requests.push(url);
     const id = url.searchParams.get("policy_id");
@@ -110,6 +112,10 @@ beforeEach(() => {
     const exact = url.searchParams.get("snapshot");
     const supportsVisible = visibleSettingRows !== undefined;
     const eventRequest = url.searchParams.get("policy_events") === "1";
+    if (eventRequest && onEventFetch) {
+      const custom = await onEventFetch(url, init?.signal ?? undefined);
+      if (custom) return custom;
+    }
     if (eventRequest && eventCoverage?.simulate_failure) return Response.json({ error: "unavailable" }, { status: 503 });
     const requestsVisible = url.searchParams.get("visible_settings") === "1";
     if (requestsVisible && !supportsVisible) return Response.json({ error: "report_parameter_unknown:visible_settings" }, { status: 400 });
@@ -793,14 +799,14 @@ it("does not show controller rows, administration or empty claims for a restrict
   expect(await screen.findByText("You do not have access to these controller events.")).toBeTruthy();
   expect(screen.queryByText("HIDDEN_ACTOR")).toBeNull();
   expect(screen.queryByRole("link", { name: "Open agent settings" })).toBeNull();
-  expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
+  expect(screen.queryByText("No events in this period.")).toBeNull();
 });
 
 it("shows the controller access limit when no matching events can be displayed", async () => {
   eventCoverage = { policy_events_state: "limited" };
   openDetails("linked", "changes");
   expect(await screen.findByText("Only controller logs you can access are shown.")).toBeTruthy();
-  expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
+  expect(screen.queryByText("No events in this period.")).toBeNull();
   expect(screen.queryByRole("table", { name: "Controller events" })).toBeNull();
 });
 
@@ -810,12 +816,81 @@ it("loads event facts only on demand and keeps the snapshot history usable if th
   await screen.findByText(/was 900 seconds/);
   expect(requests.some(url => url.searchParams.has("policy_events"))).toBe(false);
   fireEvent.click(screen.getByRole("tab", { name: "Changes" }));
-  expect(await screen.findByText("Controller events for this policy are unavailable.")).toBeTruthy();
+  const alert = await screen.findByRole("alert");
+  expect(within(alert).getByText("Controller events could not be loaded.")).toBeTruthy();
+  expect(within(alert).getByRole("button", { name: "Retry" })).toBeTruthy();
   expect(screen.getByText("900 seconds →", { exact: false })).toBeTruthy();
   const calls = requests.filter(url => url.searchParams.get("policy_events") === "1");
   expect(calls).toHaveLength(1);
   expect(calls[0].searchParams.get("snapshot")).toBe(inventorySnapshot);
-  expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
+  expect(screen.queryByText("No events in this period.")).toBeNull();
+});
+
+it.each([
+  ["en", "Controller events could not be loaded.", "Retry", "Controller events"],
+  ["ru", "Не удалось загрузить события контроллеров.", "Повторить", "События контроллеров"],
+] as const)("retries only controller events after an error state and loads them in %s", async (locale, errorText, retryLabel, caption) => {
+  setLocale(locale);
+  eventCoverage = { policy_events_state: "error" };
+  openDetails("linked", "changes");
+  const alert = await screen.findByRole("alert");
+  expect(within(alert).getByText(errorText)).toBeTruthy();
+  expect(screen.getByText("900 seconds →", { exact: false })).toBeTruthy();
+  const historyBefore = requests.filter(url => url.searchParams.get("tab") === "changes" && !url.searchParams.has("policy_events")).length;
+  const eventsBefore = requests.filter(url => url.searchParams.get("policy_events") === "1").length;
+  eventCoverage = { policy_events_state: "ok" };
+  policyEvents = [{ event_id: 5136, controller: "dc.example.test", channel: "Security", observed_at: newer, actor: "EXAMPLE\\editor" }];
+  fireEvent.click(within(alert).getByRole("button", { name: retryLabel }));
+  const table = within(await screen.findByRole("table", { name: caption }));
+  expect(table.getByText("Security 5136")).toBeTruthy();
+  expect(table.getByText("EXAMPLE\\editor")).toBeTruthy();
+  expect(requests.filter(url => url.searchParams.get("tab") === "changes" && !url.searchParams.has("policy_events"))).toHaveLength(historyBefore);
+  expect(requests.filter(url => url.searchParams.get("policy_events") === "1")).toHaveLength(eventsBefore + 1);
+});
+
+it.each([
+  ["en", "No events in this period."],
+  ["ru", "За этот период событий нет."],
+] as const)("shows an empty period message for ok controller events in %s", async (locale, emptyText) => {
+  setLocale(locale);
+  eventCoverage = { policy_events_state: "ok" };
+  policyEvents = [];
+  openDetails("linked", "changes");
+  expect(await screen.findByText(emptyText)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: t("state.retry") })).toBeNull();
+});
+
+it("keeps unavailable controller events distinct from load errors", async () => {
+  eventCoverage = { policy_events_state: "unavailable" };
+  openDetails("linked", "changes");
+  expect(await screen.findByText("Controller events for this policy are unavailable.")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("aborts the previous controller events request when switching periods", async () => {
+  eventCoverage = { policy_events_state: "ok" };
+  policyEvents = [{ event_id: 1058, controller: "dc.example.test", channel: "System", observed_at: newer, actor: null }];
+  const signals = new Map<string, AbortSignal | undefined>();
+  onEventFetch = (url, signal) => {
+    const period = url.searchParams.get("period") ?? "";
+    signals.set(period, signal);
+    if (period === "90d") {
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      });
+    }
+    return undefined;
+  };
+  openDetails("linked", "changes");
+  const card = within(await screen.findByRole("tabpanel"));
+  await vi.waitFor(() => expect(signals.has("90d")).toBe(true));
+  expect(signals.get("90d")?.aborted).toBe(false);
+  await chooseOption(card.getByLabelText("Period", { selector: "button" }), "7d");
+  await vi.waitFor(() => expect(signals.get("90d")?.aborted).toBe(true));
+  const table = within(await screen.findByRole("table", { name: "Controller events" }));
+  expect(table.getByText("System 1058")).toBeTruthy();
 });
 
 it("still treats legacy audit, metadata and certificate fields as XML", async () => {

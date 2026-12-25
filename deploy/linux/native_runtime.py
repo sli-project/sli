@@ -538,7 +538,11 @@ PACKAGE_UNITS = {
         "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n"
         "[Service]\nType=oneshot\nUser=root\nTimeoutStartSec=infinity\n"
         "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_resume.py\n"),
-    "multi-user.target.d/50-sli-upgrade-resume.conf": "[Unit]\nWants=sli-upgrade-resume.service\n",
+    "sli-upgrade-resume.timer": (
+        "[Unit]\nDescription=Finish an interrupted SLI upgrade after boot\n"
+        "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n"
+        "[Timer]\nOnBootSec=30s\nAccuracySec=5s\nUnit=sli-upgrade-resume.service\n"
+        "[Install]\nWantedBy=timers.target\n"),
 }
 
 

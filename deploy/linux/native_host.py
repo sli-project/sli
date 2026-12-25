@@ -87,7 +87,7 @@ ADMINISTRATIVE_SCRIPT = re.compile(
     r'(?:/usr/lib/sli/|/opt/sli/releases/[a-z0-9.+-]+/deploy/linux/'
     r'|/var/lib/sli/recovery/(?:[a-z0-9.+-]+/(?:release/deploy/linux/)?'
     r'|\.kit-recovery-[a-z0-9_]+/opt/sli/releases/[a-z0-9.+-]+/deploy/linux/))'
-    r'native_(?:host|runtime|backup|backup_settings|restore|install|setup|upgrade)\.py')
+    r'native_(?:host|runtime|backup|backup_settings|restore|install|setup|upgrade|resume)\.py')
 ADMINISTRATIVE_MODULES = {'deploy.linux.native_runtime', 'deploy.linux.native_backup'}
 BOOTSTRAP_MARKER = Path(POSTGRES_DATA_DIRECTORY) / ".sli-bootstrap.json"
 COLD_TABLESPACE = "sli_temp_hdd"

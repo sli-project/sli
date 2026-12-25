@@ -3,6 +3,7 @@ using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Ad;
 using Sli.Server.Entities;
+using Sli.Server.Infrastructure;
 using Sli.Server.Storage.EventReports;
 
 namespace Sli.Server.Gpo;
@@ -17,6 +18,13 @@ internal interface IGpoPolicyEvents
 
 internal sealed partial class GpoReadStore : IGpoPolicyEvents
 {
+    private readonly ILogger<GpoReadStore>? _logger;
+
+    public GpoReadStore(IPostgresConnectionFactory connections, IConfiguration config, ILogger<GpoReadStore> logger)
+        : this(connections, config) => _logger = logger;
+
+    internal ILogger? Logger => _logger;
+
     internal static bool CanReadEvent(AccessDecision access, long domain, long server, string channel, bool identity = false)
     {
         IReadOnlyList<IReadOnlyList<AccessResource>> scope =
@@ -77,17 +85,48 @@ internal sealed partial class GpoReadStore : IGpoPolicyEvents
                              and e.method->'$gpo'->>'actor'='true'
                         then (e.method->'$principals'->>'SubjectDomainName') || chr(92)
                           || (e.method->'$principals'->>'SubjectUserName') end as actor
-            from ({EntityShortSql.Source("$1", daily:false)}) e
-            join public.servers s on s.id=e.server_id and s.domain_id=e.domain_id and s.role='domain_controller'
-            join public.domains d on d.id=e.domain_id
-            where e.domain_id=$2 and e.time_created_utc>=$3 and e.time_created_utc<$4
-              and e.event_id in (5136,5137,5141,6144,6145,1058)
-              and ((e.event_id in (5136,5137,5141,6144,6145) and e.channel='Security'
-                    and lower(e.provider_name)='microsoft-windows-security-auditing' and e.server_id=any($5::bigint[]))
-                or (e.event_id=1058 and e.channel='System' and lower(e.provider_name)='microsoft-windows-grouppolicy'
-                    and e.server_id=any($6::bigint[])))
-              and e.method ? '$gpo' and (e.method->'$gpo'->'ids') ? $7
-              and (e.event_id in (6144,6145) or e.method->'$gpo'->>'domain'=lower(rtrim(d.fqdn,'.')))
+            from public.domains d
+            cross join (values
+                (5136,'Security','microsoft-windows-security-auditing'),
+                (5137,'Security','microsoft-windows-security-auditing'),
+                (5141,'Security','microsoft-windows-security-auditing'),
+                (6144,'Security','microsoft-windows-security-auditing'),
+                (6145,'Security','microsoft-windows-security-auditing'),
+                (1058,'System','microsoft-windows-grouppolicy')
+            ) k(kind,channel,provider)
+            cross join lateral (
+                (select h.event_id as id, h.event_kind as event_id, h.time_created_utc, k.channel,
+                        nullif(h.method->>'$server_id','')::bigint as server_id, h.method
+                 from event_hot h
+                 where h.domain_id=$2 and h.event_kind in (5136,5137,5141,6144,6145,1058) and h.event_kind=k.kind
+                   and h.time_created_utc>=$1 and h.time_created_utc>=$3 and h.time_created_utc<$4
+                   and h.method ? '$gpo' and (h.method->'$gpo'->'ids') ? $7
+                   and h.method->>'$channel'=k.channel and lower(h.method->>'$provider')=k.provider
+                   and (nullif(h.method->>'$server_id','')::bigint+0)=any(case when k.channel='Security' then $5::bigint[] else $6::bigint[] end)
+                   and exists (select 1 from public.servers sc
+                       where sc.id=(nullif(h.method->>'$server_id','')::bigint+0)
+                         and sc.domain_id=h.domain_id and sc.role='domain_controller')
+                   and (k.kind in (6144,6145) or h.method->'$gpo'->>'domain'=lower(rtrim(d.fqdn,'.')))
+                 order by h.time_created_utc desc, h.event_id desc limit $10)
+                union all
+                (select h.event_id as id, h.event_kind as event_id, h.time_created_utc, k.channel,
+                        nullif(h.method->>'$server_id','')::bigint as server_id, h.method
+                 from event_cold_facts h
+                 where h.domain_id=$2 and h.event_kind in (5136,5137,5141,6144,6145,1058) and h.event_kind=k.kind
+                   and {EntityShortSql.ColdFactVisibility("$1")} and h.time_created_utc>=$3 and h.time_created_utc<$4
+                   and h.method ? '$gpo' and (h.method->'$gpo'->'ids') ? $7
+                   and h.method->>'$channel'=k.channel and lower(h.method->>'$provider')=k.provider
+                   and (nullif(h.method->>'$server_id','')::bigint+0)=any(case when k.channel='Security' then $5::bigint[] else $6::bigint[] end)
+                   and exists (select 1 from public.servers sc
+                       where sc.id=(nullif(h.method->>'$server_id','')::bigint+0)
+                         and sc.domain_id=h.domain_id and sc.role='domain_controller')
+                   and (k.kind in (6144,6145) or h.method->'$gpo'->>'domain'=lower(rtrim(d.fqdn,'.')))
+                 order by h.time_created_utc desc, h.event_id desc limit $10)
+            ) e
+            join public.servers s on s.id=e.server_id and s.domain_id=$2 and s.role='domain_controller'
+            where d.id=$2
+              and ((k.channel='Security' and cardinality($5::bigint[])>0)
+                or (k.channel='System' and cardinality($6::bigint[])>0))
             order by e.time_created_utc desc, e.id desc limit $10
             """;
 
@@ -101,7 +140,7 @@ internal sealed partial class GpoReadStore : IGpoPolicyEvents
             return new("restricted", []);
         await using var db = await connections.OpenAsync(ct);
         await using var transaction = await db.BeginTransactionAsync(ct);
-        await AdJson.ReadAsync(db, "set transaction read only; set local jit=off; set local statement_timeout='2s'", ct);
+        await AdJson.ReadAsync(db, "set transaction read only; set local jit=off", ct);
         var controllers = await AdJson.ReadAsync(db, """
             select id, is_active from public.servers where domain_id=$1 and role='domain_controller'
             """, ct, domain);

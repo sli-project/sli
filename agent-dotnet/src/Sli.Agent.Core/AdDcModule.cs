@@ -16,13 +16,17 @@ public sealed record CollectResult(Sample? Sample, string? CatchUpChannel);
 /// </summary>
 public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource source, EventCatalog catalog,
     IReadOnlySet<Guid>? backupKeys = null, Func<IReadOnlySet<Guid>?>? lapsSchema = null,
-    Func<LocalController?>? localController = null, DcLogonSessions? sessions = null)
+    Func<LocalController?>? localController = null, DcLogonSessions? sessions = null, bool history = false)
 {
     public const string ModuleId = "sli.windows.ad-dc";
+    public const string HistoryModuleId = FilePacketQueue.HistoryModuleId;
     public const string PackId = "sli.windows.ad-dc";
     public const string EnvelopeChannel = "ad-dc";
 
-    public AdDcConfig Config { get; } = config;
+    public AdDcConfig Config { get; } = history && (string.IsNullOrEmpty(config.HistoryBeforeUtc) || !Iso8601.TryParseUtc(config.HistoryBeforeUtc, out _))
+        ? throw new AgentException("agent_ad_dc_config_invalid") : config;
+    public bool History { get; } = history;
+    public string EffectiveModuleId => History ? HistoryModuleId : ModuleId;
 
     private readonly DcLogonSessions _sessions = sessions ?? new();
 
@@ -37,7 +41,9 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         if (captured is not null && captured.Generation != hostId) throw new AgentException("agent_ad_dc_cursor_invalid");
         var state = DcCursor.Parse(before);
         var shape = Config.RotationChannels;
-        var enabled = shape.Where(channel => Config.Channels[channel]).ToList();
+        string ExpectedGeneration(string ch) => Config.ChannelGenerations.TryGetValue(ch, out var configured) ? configured : hostId;
+        bool IsComplete(string ch) => History && state.Progress.TryGetValue(ch, out var p) && p.Complete == true && p.Generation == ExpectedGeneration(ch);
+        var enabled = shape.Where(channel => Config.Channels[channel] && (!History || !DcCursor.Optional(channel)) && !IsComplete(channel)).ToList();
         if (enabled.Count == 0) return new CollectResult(null, null);
 
         // Keep the policy's wire format unless the saved cursor needs the wider rotation.
@@ -60,17 +66,34 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             .First(candidate => enabled.Contains(order[candidate]));
         if (channelOverride is not null)
         {
-            if (!enabled.Contains(channelOverride)) throw new AgentException("agent_ad_dc_channel_invalid");
+            if (History || !enabled.Contains(channelOverride)) throw new AgentException("agent_ad_dc_channel_invalid");
             index = order.ToList().IndexOf(channelOverride);
         }
         var channel = order[index];
-        var generation = Config.ChannelGenerations.TryGetValue(channel, out var configured) ? configured : hostId;
+        var generation = ExpectedGeneration(channel);
         var known = state.Progress.TryGetValue(channel, out var existing);
         var progress = known ? existing! : ChannelProgress.Start(generation);
         var reset = progress.Generation != generation;
         if (reset) progress = ChannelProgress.Start(generation);
-        if ((!known || reset) && Config.InitialReadHours is { } hours)
-            progress = progress with { SinceUtc = Iso8601.Format(now - TimeSpan.FromHours(hours)) };
+        if (!known || reset)
+        {
+            if (History)
+            {
+                var beforeUtc = Config.HistoryBeforeUtc!;
+                string? sinceUtc = Config.InitialReadHours is { } hours
+                    ? Iso8601.Format(Iso8601.ParseUtc(beforeUtc) - TimeSpan.FromHours(hours))
+                    : null;
+                progress = progress with { BeforeUtc = beforeUtc, SinceUtc = sinceUtc };
+            }
+            else if (Config.InitialReadHours is { } hours)
+            {
+                progress = progress with { SinceUtc = Iso8601.Format(now - TimeSpan.FromHours(hours)) };
+            }
+        }
+        else if (History && progress.BeforeUtc != Config.HistoryBeforeUtc)
+        {
+            throw new AgentException("agent_ad_dc_cursor_invalid");
+        }
 
         var afterId = progress.RecordId;
         var start = progress;
@@ -97,8 +120,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         }
         if (batch.Rows.Count > limit) throw new AgentException("agent_ad_dc_range_invalid");
 
-        if (channel == "Security" && (reset || batch.BookmarkRecovered)) _sessions.Clear();
-        var controller = new Lazy<LocalController?>(() => localController?.Invoke());
+        if (!History && channel == "Security" && (reset || batch.BookmarkRecovered)) _sessions.Clear();
+        var controller = History ? null : new Lazy<LocalController?>(() => localController?.Invoke());
         var records = new List<PacketRecord>();
         var matchedKeys = new HashSet<Guid>();
         var matchedAttributes = new HashSet<Guid>();
@@ -163,34 +186,34 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             }
             string? provider = parsed["provider_name"]?.GetValue<string>();
             int? code = eventIdValue is { } catalogId && catalogId >= int.MinValue && catalogId <= int.MaxValue ? (int)catalogId : null;
-            if (channel == "Security" && localController is not null)
+            if (!History && channel == "Security" && localController is not null)
                 _sessions.Observe(native, code);
             if (code is 4692 or 4693 && channel == DcDpapiAudit.Channel)
             {
-                var reduced = allowed && Config.AllowEventIds is not null ? DcDpapiAudit.Minimize(native) : null;
+                var reduced = !History && allowed && Config.AllowEventIds is not null ? DcDpapiAudit.Minimize(native) : null;
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
             if (code is int integrityId && HostIntegrityAudit.Matches(integrityId, channel, provider))
             {
-                var reduced = allowed && Config.AllowEventIds is not null ? HostIntegrityAudit.Minimize(native) : null;
+                var reduced = !History && allowed && Config.AllowEventIds is not null ? HostIntegrityAudit.Minimize(native) : null;
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
             if (channel == "Security" && (code == 5156 || code is int firewallId && DcFirewallAudit.Matches(firewallId, channel, provider)))
             {
-                var reduced = allowed && Config.AllowEventIds is not null ? DcFirewallAudit.Minimize(native) : null;
+                var reduced = !History && allowed && Config.AllowEventIds is not null ? DcFirewallAudit.Minimize(native) : null;
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
             if (channel is DcFirewallAudit.Channel or DcCursor.PrintAdmin && Config.AllowEventIds is null) allowed = false;
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
-            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, backupKeys, out var matchedKey,
-                code == 4662 ? lapsSchema?.Invoke() : null, out var matchedAttribute, out var keyOnly))
+            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, History ? null : backupKeys, out var matchedKey,
+                !History && code == 4662 ? lapsSchema?.Invoke() : null, out var matchedAttribute, out var keyOnly))
             {
-                if (keyOnly && channel == "Security" && provider == DcDpapiAudit.Provider
-                    && DcBackupKeyAudit.IsSelfRead(native, matchedKey, controller.Value, _sessions))
+                if (!History && keyOnly && channel == "Security" && provider == DcDpapiAudit.Provider
+                    && DcBackupKeyAudit.IsSelfRead(native, matchedKey, controller!.Value, _sessions))
                 {
                     filtered++;
                     progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
@@ -261,9 +284,14 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             if (pendingCount == 0) _pending.Remove(channel);
             else _pending[channel] = (progress, progress.Bookmark, pendingCount);
         }
+        if (History && readError is null && batch.Rows.Count == 0)
+        {
+            _pending.Remove(channel);
+            progress = progress with { Complete = true };
+        }
         state.Progress[channel] = progress;
         state.Next = (index + 1) % count;
-        var catchUp = readError is null && (payloadFull || batch.Rows.Count == limit) ? channel : null;
+        var catchUp = !History && readError is null && (payloadFull || batch.Rows.Count == limit) ? channel : null;
         var after = state.ToCursor();
 
         // Any extra channels needed to represent the saved cursor remain disabled.
@@ -298,7 +326,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         if (CanonicalJson.Length(payload) > AdDcConfig.MaxPayloadBytes) throw new AgentException("agent_ad_dc_event_size_limit");
 
         var gap = reset || readError is not null || batch.BookmarkRecovered || oversized.Count > 0;
-        var sample = new Sample(ModuleId, hostId, EnvelopeChannel, hostId, before, after, payload,
+        var sample = new Sample(EffectiveModuleId, hostId, EnvelopeChannel, hostId, before, after, payload,
             PolicyRevision: Config.PolicyRevision,
             ContinuityState: gap ? "gap" : filtered > 0 ? "filtered" : "not_proven",
             FilteredCount: filtered,

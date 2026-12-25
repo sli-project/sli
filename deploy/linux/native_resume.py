@@ -18,6 +18,7 @@ TRANSACTIONS = Path('/var/lib/sli/transactions')
 UPGRADE = Path('/usr/lib/sli/native_upgrade.py')
 DPKG_LOCK = Path('/var/lib/dpkg/lock-frontend')
 KIT_LOCK = Path('/run/sli-beta-kit.lock')
+OPERATION_LOCK = Path('/var/backups/sli/native/.backup.lock')
 VERSION = re.compile(r'[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13')
 _COMMAND_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C.UTF-8'}
 
@@ -67,13 +68,32 @@ def latest():
     return path, journal, result
 
 
-def finished(journal, result):
+def expected_version(journal):
+    if journal.get('status') in {'rolled_back', 'aborted_before_checkpoint'}:
+        version = journal.get('previous_version')
+        return version if isinstance(version, str) and VERSION.fullmatch(version) else None
+    return journal.get('target_version')
+
+
+def journal_finished(journal, result):
     return (
         result.get('terminal') is True
         and journal.get('services_restored') is True
         and journal.get('step') == 'after'
         and result.get('package_reconciliation_required') is not True
     )
+
+
+def finished(journal, result, pkg=None):
+    if not journal_finished(journal, result):
+        return False
+    pkg_status, pkg_version = package_state() if pkg is None else pkg
+    if pkg_status in {None, 'not-installed', 'config-files'}:
+        return True
+    if pkg_status == 'installed':
+        expected = expected_version(journal)
+        return expected is None or pkg_version == expected
+    return False
 
 
 def package_state():
@@ -87,6 +107,22 @@ def package_state():
     if len(parts) != 2 or not parts[0] or not parts[1]:
         return None, None
     return parts[0], parts[1]
+
+
+def wait_operation_lock():
+    import fcntl
+
+    if OPERATION_LOCK.is_symlink():
+        raise RuntimeError('native_path_untrusted')
+    parent = OPERATION_LOCK.parent
+    for item in (parent, *parent.parents):
+        if item.is_symlink():
+            raise RuntimeError('native_path_untrusted')
+    if not parent.is_dir():
+        return
+    with OPERATION_LOCK.open('a') as op_lock:
+        fcntl.flock(op_lock, fcntl.LOCK_EX)
+        fcntl.flock(op_lock, fcntl.LOCK_UN)
 
 
 def _status_label(item):
@@ -118,17 +154,29 @@ def resume():
             fcntl.lockf(dpkg_lock, fcntl.LOCK_EX)
             fcntl.lockf(dpkg_lock, fcntl.LOCK_UN)
 
+        wait_operation_lock()
+
         item = latest()
-        if item is None or finished(item[1], item[2]):
+        pkg = package_state() if item is not None else (None, None)
+        if item is None or finished(item[1], item[2], pkg):
             status = _status_label(item)
             print(f'Interrupted SLI upgrade finished (status={status}). / '
                   f'Прерванное обновление SLI завершено (status={status}).', flush=True)
             return 0
 
-        _, journal, _ = item
-        target_version = journal['target_version']
-        if journal.get('status') not in {'rolled_back', 'aborted_before_checkpoint'}:
-            pkg_status, pkg_version = package_state()
+        _, journal, result = item
+        pkg_status, pkg_version = pkg
+        if journal_finished(journal, result):
+            expected = expected_version(journal)
+            if pkg_status in {'unpacked', 'half-configured'} and pkg_version == expected:
+                subprocess.run(
+                    ['/usr/bin/dpkg', '--force-confdef', '--force-confold', '--configure', '-a'],
+                    env={**_COMMAND_ENV, 'DEBIAN_FRONTEND': 'noninteractive'},
+                    check=False,
+                )
+                item = latest()
+        elif journal.get('status') not in {'rolled_back', 'aborted_before_checkpoint'}:
+            target_version = journal['target_version']
             if pkg_status in {'unpacked', 'half-configured'} and pkg_version == target_version:
                 subprocess.run(
                     ['/usr/bin/dpkg', '--force-confdef', '--force-confold', '--configure', '-a'],
@@ -137,7 +185,8 @@ def resume():
                 )
                 item = latest()
 
-        if item is not None and not finished(item[1], item[2]):
+        if item is not None and not journal_finished(item[1], item[2]):
+            wait_operation_lock()
             _, journal, _ = item
             target_version = journal['target_version']
             action = 'resume-package' if journal.get('status') == 'committed' else 'recover-package-install'

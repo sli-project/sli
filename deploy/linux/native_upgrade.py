@@ -218,7 +218,7 @@ def recover_service_failure(unit, transaction):
         path = native.CGROUP_ROOT / group.lstrip('/')
         if path.exists() and any(item.read_text().strip() for item in path.rglob('cgroup.procs')):
             return None
-    with operation_lock(native.ROOT):
+    with operation_lock(native.ROOT, wait=True):
         journal = Journal(journal.path)
         value = journal.value
         code = 'operation_stalled' if fields.get('Result') == 'watchdog' else 'native_upgrade_service_failed'
@@ -1077,7 +1077,10 @@ def package_transaction(version):
 def package_reconciled(journal):
     from deploy.linux import native_runtime as runtime
 
-    result = runtime.document(journal.path / 'result.json')
+    try:
+        result = runtime.document(journal.path / 'result.json')
+    except FileNotFoundError:
+        return False
     return (journal.value.get('services_restored') is True and result.get('status') == 'rolled_back'
             and result.get('terminal') is True and result.get('package_reconciliation_required') is False)
 
@@ -1302,7 +1305,7 @@ def resume_package(version):
     if value['status'] == 'aborted_before_checkpoint':
         from deploy.linux import native_backup as native
 
-        with operation_lock(native.ROOT):
+        with operation_lock(native.ROOT, wait=True):
             require(runtime.release()[0].name == value['previous'], 'native_upgrade_intent_mismatch')
             restart_aborted_prepare(journal)
         return journal.value
@@ -1316,7 +1319,7 @@ def resume_package(version):
         if journal.value['status'] == 'rolled_back':
             from deploy.linux import native_backup as native
 
-            with operation_lock(native.ROOT):
+            with operation_lock(native.ROOT, wait=True):
                 finish_rollback(journal)
             reconcile(version)
         return journal.value
@@ -2055,7 +2058,7 @@ def configure_package(release, version):
         if (install.SECRETS / 'tls_ca_next').exists():
             print(install.TLS_ROLLOVER_NOTICE, flush=True)
         return
-    with operation_lock(native.ROOT):
+    with operation_lock(native.ROOT, wait=True):
         try:
             with install.setup_deadline():
                 _configure_package(journal, release)
@@ -2093,7 +2096,7 @@ def recover_package_install(version):
     """The kit calls this after APT has released its package manager locks."""
     from deploy.linux import native_backup as native, native_runtime as runtime
 
-    with operation_lock(native.ROOT):
+    with operation_lock(native.ROOT, wait=True):
         journal = latest_package_transaction(version)
         if (journal is None or journal.value['status'] == 'committed'
                 or any(event['phase'] == 'committed' for event in journal.value.get('events', []))):
@@ -2116,7 +2119,7 @@ def recover_package_install(version):
     except Exception:
         # Downgrading partially unpacked packages may itself stop the .NET
         # target. Recheck it even when package reconciliation failed.
-        with operation_lock(native.ROOT):
+        with operation_lock(native.ROOT, wait=True):
             current = package_transaction(version)
             require(current.path == journal.path and runtime.release()[0].name == current.value['previous'],
                     'native_upgrade_reconciliation_required')
@@ -2131,7 +2134,7 @@ def reconcile(version, *, after_failed_apt=False):
     from deploy.linux.native_setup import setup_lock
 
     with setup_lock(), ExitStack() as operation:
-        operation.enter_context(operation_lock(native.ROOT))
+        operation.enter_context(operation_lock(native.ROOT, wait=True))
         journal = package_transaction(version)
         require(journal.value['status'] == 'rolled_back' and journal.value['step'] == 'after',
                 'native_upgrade_reconciliation_required')
@@ -2169,7 +2172,7 @@ def reconcile(version, *, after_failed_apt=False):
                 install.command(['apt-get', '-y', '--allow-downgrades', '--no-remove', *options,
                                  'install', *packages.values()], timeout=1200, env=env)
         finally:
-            operation.enter_context(operation_lock(native.ROOT))
+            operation.enter_context(operation_lock(native.ROOT, wait=True))
             current = package_transaction(version)
             require(current.path == journal.path and current.value == journal.value
                     and install.trusted(result_path) == result, 'native_upgrade_reconciliation_required')

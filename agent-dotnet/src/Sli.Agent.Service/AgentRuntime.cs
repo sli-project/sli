@@ -463,6 +463,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         if (result.DisabledModules.Contains(moduleId) && !policy.UnsupportedModules.Contains(moduleId)) item["enabled"] = false;
                     }
                     policy=AgentPolicy.Parse(assignment,_identity.AgentId,_catalog);
+                    moduleErrors = policy.ModuleErrors();
                 }
             }
             if (state == "drain" && _queue.Pending().Count == 0)
@@ -555,6 +556,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             var yieldWorkstationCapture = workstationEventsActive && _yieldWorkstationCaptureForInventory;
             _yieldWorkstationCaptureForInventory = false;
             bool workstationNeedsInterval = false;
+            bool historyComplete = false;
+            bool historyNeedsInterval = false;
+            bool historyYielded = false;
+            long? dcCaptureStarted = null;
             Action? captureMoreDc = null;
             if (!eventActive || policy.AdDc is null)
             {
@@ -594,6 +599,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows(), sigma: sigma) : null;
                 var deadline = Stopwatch.StartNew();
                 var dcStarted = clock.GetTimestamp();
+                dcCaptureStarted = dcStarted;
                 string? workstationChannel = null;
                 bool extendDc = dc is not null && !dcChanged && DcCatchUpPending && wasContinuingDc && !failed && error is null;
                 var regularLimit = Math.Min(CaptureRunner.MaxBurst, policy.Control.BatchSize);
@@ -691,6 +697,43 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 _lastCapture = clock.GetUtcNow();
                 _lastCapturePolicy = capturePolicy;
                 if (dc is not null) _dcCaptureRevision = policy.Revision;
+            }
+            if (eventActive && policy.AdDc is not null && policy.AdDcHistory is not null && !DcCatchUpPending && error is null && !failed)
+            {
+                var historyPending = _queue.Pending().Count(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId);
+                var historyBudget = AdDcConfig.HistoryMaxBatchSize - historyPending;
+                if (historyBudget > 0)
+                {
+                    var historyStarted = dcCaptureStarted ?? clock.GetTimestamp();
+                    var historySource = eventSource ?? (OperatingSystem.IsWindows() ? new EventLogBookmarkSource(_catalog, filterSecurity: true) : null);
+                    var historyModule = new AdDcModule(sourceHostId, AdDcConfig.ParseHistory(policy.AdDcHistory, _catalog), historySource!, _catalog, history: true);
+                    CapturedPosition? historyPosition = null;
+                    try
+                    {
+                        for (var step = 0; step < historyBudget; step++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (clock.GetElapsedTime(historyStarted) >= CaptureRunner.WallBudget) break;
+                            var observed = clock.GetUtcNow();
+                            var result = historyModule.Collect(historyPosition ?? Position(FilePacketQueue.HistoryModuleId), observed);
+                            if (result.Sample is null)
+                            {
+                                historyComplete = true;
+                                break;
+                            }
+                            var packet = _queue.Capture(_identity.Signer, _identity.AgentId, result.Sample, clock.GetUtcNow());
+                            captured++;
+                            historyPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
+                            if (result.Sample.Payload["context"]?["ad_dc"]?["read_error"] is not null)
+                            {
+                                historyNeedsInterval = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch (QueueFullException) { historyYielded = true; }
+                    catch (Exception exception) when (Skip(exception, "agent_ad_dc_history_failed")) { historyNeedsInterval = true; }
+                }
             }
             bool capturedWorkstationEvents = workstationEventsActive && captured > 0;
             bool capturedHardware = false;
@@ -863,7 +906,12 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     // Deferred software blocks delivery of the following workstation sequence.
                     var workstationCanContinue = workstationEventsActive && !workstationNeedsInterval && (softwareAssigned
                         || !pending.Any(packet => WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)));
+                    var historyCanContinue = eventActive && policy.AdDc is not null && policy.AdDcHistory is not null
+                        && !historyNeedsInterval && !fileAuditDeferred
+                        && _attempts.Count + 1 < policy.Control.RateLimitPerMinute;
                     ContinueImmediately = workstationCanContinue && _workstationCatchUpChannels.Count > 0
+                        || historyCanContinue && (!historyComplete && !historyYielded
+                            || pending.Any(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId))
                         || pending.Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
                         || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId
                         || softwareAssigned && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)
