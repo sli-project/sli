@@ -73,6 +73,11 @@ the update fails, record the reason code, check the `sli-upgrade-*` and
 sudo find /var/lib/sli/transactions -name result.json -printf '%T@ %p\n' | sort -nr | head
 ```
 
+After a power loss during an upgrade, SLI continues by itself at the next boot
+and either finishes the upgrade or returns to the previous version. Follow its
+progress with `sudo journalctl -u sli-upgrade-resume.service`. Use the manual
+steps below only if that unit reports a failure.
+
 Wait for APT to exit before resuming a transaction or reconciling packages.
 Use the target version from the installer's printed recovery command and
 confirm it against `target_version` in that transaction's `journal.json`. In a

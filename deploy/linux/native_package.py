@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 ID = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13")
 HELPERS = ("native_host.py", "native_runtime.py", "native_install.py", "native_backup.py", "native_upgrade.py",
-           "operation_wait.py", "native_remove.py", "native_update.py",
+           "operation_wait.py", "native_remove.py", "native_update.py", "native_resume.py",
            "native_clickhouse_endpoint.py", "native_setup.py", "native_diagnostics.py", "native_preinstall.py", "native_pins.json", "secrets-manifest.json", "backup_policy.py")
 
 

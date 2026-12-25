@@ -614,6 +614,47 @@ def test_package_launcher_uses_previous_recovery_when_current_is_unsealed(saved,
     assert calls[0][1][-2:] == ['resume-package', '2.0-1~deb13']
 
 
+def test_launch_accepts_recover_package_install_for_dotnet_coordinator(tmp_path, monkeypatch):
+    candidate = tmp_path / 'releases/new'
+    script = candidate / 'deploy/linux/native_upgrade.py'
+    script.parent.mkdir(parents=True)
+    script.write_bytes(b'# candidate coordinator\n')
+    script_sha = hashlib.sha256(script.read_bytes()).hexdigest()
+    manifest_sha = 'a' * 64
+
+    helper = tmp_path / 'native_runtime.py'
+    helper.write_text(
+        'import json\n'
+        'def release(): raise AssertionError("current must not be read")\n'
+        'def document(path): return json.loads(path.read_bytes())\n'
+        'def trusted(path): return path.read_bytes()\n'
+    )
+    helper.with_name('native_install.py').write_text(
+        'from pathlib import Path\n'
+        f'def inventory(name): assert name == "new"; return Path({str(candidate)!r}), {{"python": "/pinned/python"}}, {manifest_sha!r}\n'
+        'def environment(): return {"SLI_DEPLOYMENT_MODE": "native"}\n'
+    )
+    transactions = tmp_path / 'transactions'
+    write(transactions / TX / 'journal.json', {
+        'schema_version': 1, 'target_version': '2.0-1~deb13', 'previous': 'old',
+        'created_at_utc': '2026-12-25T00:00:00+00:00', 'status': 'migrating',
+        'dotnet_coordinator': True, 'coordinator_release': 'new',
+        'coordinator_manifest_sha256': manifest_sha, 'coordinator_sha256': script_sha,
+    })
+    monkeypatch.setattr(upgrade, 'RUNTIME_HELPER', helper)
+    monkeypatch.setattr(upgrade, 'TRANSACTIONS', transactions)
+    monkeypatch.setattr(upgrade.os, 'geteuid', lambda: 0)
+    original = Path.lstat
+    monkeypatch.setattr(Path, 'lstat', lambda path: SimpleNamespace(st_uid=0, st_mode=0o100755)
+                        if path in (helper, *helper.parents) else original(path))
+    calls = []
+    monkeypatch.setattr(upgrade.os, 'execve', lambda *args: calls.append(args))
+    assert upgrade.main(['launch', 'recover-package-install', '2.0-1~deb13']) == 0
+    assert calls == [('/pinned/python', ['/pinned/python', '-I', '-B', str(script),
+                                         'recover-package-install', '2.0-1~deb13'],
+                      {'SLI_DEPLOYMENT_MODE': 'native'})]
+
+
 def test_sync_tree_fsyncs_files_and_directories(tmp_path, monkeypatch):
     from deploy.linux import operation_wait
 

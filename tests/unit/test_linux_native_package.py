@@ -333,6 +333,14 @@ def test_package_split_exact_dependencies_and_previous_retention(payload, dotnet
     assert "usr/lib/sli/native_backup.py" in captured["sli-host"]
     assert 'native_backup.py launch "$@"' in captured["sli-host"]["usr/sbin/sli-native-backup"]
     assert "usr/lib/sli/native_upgrade.py" in captured["sli-host"]
+    assert "usr/lib/sli/native_resume.py" in captured["sli-host"]
+    assert "usr/lib/systemd/system/sli-upgrade-resume.service" in captured["sli-host"]
+    assert "usr/lib/systemd/system/multi-user.target.d/50-sli-upgrade-resume.conf" in captured["sli-host"]
+    resume_unit = captured["sli-host"]["usr/lib/systemd/system/sli-upgrade-resume.service"]
+    assert "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_resume.py\n" in resume_unit
+    assert "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n" in resume_unit
+    resume_dropin = captured["sli-host"]["usr/lib/systemd/system/multi-user.target.d/50-sli-upgrade-resume.conf"]
+    assert resume_dropin == "[Unit]\nWants=sli-upgrade-resume.service\n"
     assert 'native_upgrade.py launch "$@"' in captured["sli-host"]["usr/sbin/sli-native-upgrade"]
     for files in captured.values():
         for name, body in files.items():
