@@ -13,7 +13,8 @@ import { Note } from "./gate";
 import { AgentCollectionControls } from "./agent-collection-controls";
 import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
-import { AgentAuditPlanControls, templateFailure } from "./agent-audit-plan";
+import { templateFailure } from "./agent-audit-plan";
+import { AgentAuditTable } from "./agent-audit-table";
 import { WorkstationAuditPlanControls } from "./workstation-audit-plan";
 import { CertificateAuthorityStatus } from "./certificate-authority-status";
 import { AgentNpsAudit } from "./agent-nps-audit";
@@ -586,7 +587,7 @@ function AgentsContent() {
         {access?.platform_owner && selected.delivery_diagnostics?.items.some((item) => !item.resolved_at_utc && ["agent_sequence_gap", "agent_cursor_mismatch"].includes(item.error_code)) ? <AgentSequenceRecovery agentId={selected.id} hostName={agentHostName(selected)} canRecover active={selected.status === "active"} timeZone={timeZone}/> : null}
       </section> : null}
       {activeCardTab === "audit" ? <section>
-        {dcAudit ? <AgentAuditPlanControls key={selected.id} agent={selected}
+        {dcAudit ? <AgentAuditTable key={selected.id} agent={selected}
           enable={params.get("configure") === "audit" && params.get("agent_id") === selected.id ? params.get("enable") ?? "" : ""}
           options={inventory.data?.pages[0]?.audit_plan_options ?? card.data?.audit_plan_options}
           canManage={Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))} busy={action.isPending} timeZone={timeZone}
@@ -604,6 +605,7 @@ function AgentsContent() {
             || selected.workstation_firewall_collection_suspended))
           && (access?.platform_owner || access?.capabilities.includes("access.manage"))
           ? <FirewallAuditPlanControls sessionKey={sessionKey} agent={selected} busy={action.isPending} timeZone={timeZone}
+            onlyWhenActionNeeded={auditRole === "domain_controller"}
             onSaved={async () => {
               void client.invalidateQueries({ queryKey: ["setup-status"] });
               await client.invalidateQueries({ queryKey: ["admin-agents"] });
@@ -622,8 +624,8 @@ function AgentsContent() {
           onSaved={async () => { await client.invalidateQueries({ queryKey: ["admin-agents"] }); }}/> : null}
         {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit
           ? <p>{t("agents.auditWhy.role.unassigned")}</p> : null}
-        {dcAudit || workstationAudit ? <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
-          diagnosticsOnly={Boolean(workstationAudit)} busy={action.isPending} timeZone={timeZone} applying={selectedApplying}
+        {workstationAudit ? <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
+          diagnosticsOnly busy={action.isPending} timeZone={timeZone} applying={selectedApplying}
           savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/> : null}
       </section> : null}
       {activeCardTab === "history" ? <AgentHistory key={selected.id} agent={selected} timeZone={timeZone}/> : null}

@@ -65,6 +65,7 @@ type FirewallAuditProps = {
   timeZone: string;
   sessionKey: string;
   busy?: boolean;
+  onlyWhenActionNeeded?: boolean;
   onSaved: () => Promise<unknown>;
 };
 
@@ -75,7 +76,7 @@ export function FirewallAuditPlanControls(props: FirewallAuditProps) {
   return <FirewallAuditForm key={identity} {...props} identity={identity}/>;
 }
 
-function FirewallAuditForm({ agent, timeZone, onSaved, identity, busy: parentBusy }: FirewallAuditProps & { identity: string }) {
+function FirewallAuditForm({ agent, timeZone, onSaved, identity, busy: parentBusy, onlyWhenActionNeeded = false }: FirewallAuditProps & { identity: string }) {
   const [collection, setCollection] = useState<string[]>();
   const [expansions, setExpansions] = useState<string[]>([]);
   const [settings, setSettings] = useState<string[]>();
@@ -143,6 +144,16 @@ function FirewallAuditForm({ agent, timeZone, onSaved, identity, busy: parentBus
     } else {
       setError(reasonText(code?.replace(/^agent_firewall_audit_/, "") ?? ""));
     }
+  }
+
+  const hasAgentFirewallAction = Boolean(
+    agent.firewall_audit_restore_incompatible || agent.workstation_firewall_collection_suspended,
+  );
+  const hasPlanFirewallAction = Boolean(
+    plan && ((plan.active_settings?.length ?? 0) > 0 || plan.restore_required || plan.older_collection_suspended),
+  );
+  if (onlyWhenActionNeeded && !hasAgentFirewallAction && !hasPlanFirewallAction && !saved) {
+    return null;
   }
 
   return <section className="sli-agent-audit-plan" aria-label={t("agents.firewallAudit.title")}>
