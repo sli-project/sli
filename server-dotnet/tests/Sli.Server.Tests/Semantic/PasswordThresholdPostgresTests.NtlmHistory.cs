@@ -173,7 +173,9 @@ public sealed partial class PasswordThresholdPostgresTests
         var livePass = (await new DetectionSql(liveWorker, passTx).Rows("select * from public.password_threshold_pass539(@s,'qw.password-spray',@now,true)",
             ct, ("s", scope.Document), ("now", now))).Single();
         Assert.Equal(3000000, livePass["end_id"]!.GetValue<long>());
-        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, now, ct));
+        // Dated so that the day of seeded failures is older than the first pass reaches:
+        // only the due row and the late event enter it.
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, now.AddHours(3), ct));
         Assert.Equal(4L, await progressCount.ExecuteScalarAsync(ct));
         await using var untouched = new NpgsqlCommand("""
             select exists(select 1 from password_threshold_deferred539 where native_id=2000003 and not live)
