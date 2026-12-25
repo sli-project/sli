@@ -212,6 +212,7 @@ const resourceAuditReasons: Record<string, MessageKey> = {
   management_disabled: "file-audit.resources.managementOff",
   native_unavailable: "file-audit.screen.audit_unreadable",
   coverage_incomplete: "file-audit.screen.inventory_incomplete",
+  inventory_limit: "file-audit.screen.too_many_files",
   share_read_unavailable: "file-audit.resources.shareUnavailable",
   share_path_mismatch: "file-audit.resources.shareUnavailable",
   directory_root_invalid: "file-audit.resources.shareUnavailable",
@@ -243,7 +244,8 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
     const code = receipt.reason_code?.split(":")[0] ?? "";
     if (receipt.state === "verified" && row.audit_state === "disabled" && row.audit_reason === "policy_not_assigned")
       return null;
-    const reason = Object.hasOwn(resourceAuditReasons, code) ? resourceAuditReasons[code]
+    // For a check this code means an oversized page, so its general result stays.
+    const reason = Object.hasOwn(resourceAuditReasons, code) && !(checkResult && code === "inventory_limit") ? resourceAuditReasons[code]
       : receipt.state === "verified" ? "file-audit.audit.check_confirmed"
       : receipt.state === "partial" ? "file-audit.screen.check_partial" : "file-audit.screen.audit_failed";
     const requirement = receipt.check_agent_requirement;

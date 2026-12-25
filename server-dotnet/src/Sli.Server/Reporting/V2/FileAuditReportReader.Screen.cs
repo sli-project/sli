@@ -162,7 +162,12 @@ public sealed partial class FileAuditReportReader
                     auditState = error ? "error" : restoring ? "restoring" : "applying";
                 }
                 else if (assigned && (changing && !restoring && verified || retained is not null))
-                    auditState = "enabled";
+                {
+                    // A folder kept through another folder's turn-off may not be verified.
+                    bool held = !(changing && !restoring && verified) && Text(retained, "state") != "verified";
+                    auditState = held ? "error" : "enabled";
+                    if (held) reason ??= Text(retained, "reason_code");
+                }
                 root["audit_state"] = auditState;
                 root["audit_checked_at"] = (receipt?["observed_at_utc"] ?? retained?["observed_at_utc"])?.DeepClone();
                 root["audit_reason"] = reason ?? (!assigned && auditState == "disabled" ? "policy_not_assigned" : null);

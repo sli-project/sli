@@ -239,11 +239,23 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         {
             string scope = S(root["collection_scope_id"]);
             var receipt = state?["scopes"]?[scope] ?? state?["permissions_retained"]?[scope];
-            if (receipt?["state"]?.ToString() == "verified" && state?["request"]?["command"]?["action"]?.ToString() != "check")
+            string? status = receipt?["state"]?.ToString();
+            if (status == "verified" && state?["request"]?["command"]?["action"]?.ToString() != "check")
                 retained[scope] = new JsonObject { ["state"] = "verified",
-                    ["observed_at_utc"] = (receipt["observed_at_utc"] ?? state?["reported_at"])?.DeepClone() };
+                    ["observed_at_utc"] = (receipt!["observed_at_utc"] ?? state?["reported_at"])?.DeepClone() };
             else if (remaining is not null)
-                throw new AgentControlException("file_audit_resource_conflict", 409);
+            {
+                // A folder that is not verified must not hold the others. It stays listed as it is,
+                // so ownership is not forgotten; a check's "verified" does not prove it is applied.
+                var held = new JsonObject { ["state"] = status is null or "verified" ? "pending" : status };
+                if (status is not (null or "verified"))
+                {
+                    if (receipt!["reason_code"] is JsonNode reason) held["reason_code"] = reason.DeepClone();
+                    if ((receipt["observed_at_utc"] ?? state?["reported_at"]) is JsonNode observed)
+                        held["observed_at_utc"] = observed.DeepClone();
+                }
+                retained[scope] = held;
+            }
         }
         config["roots"] = roots;
         var commandScopes = new JsonArray(roots.Select(root => root!["collection_scope_id"]!)
