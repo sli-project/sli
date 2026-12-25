@@ -378,9 +378,13 @@ public sealed class NativeFileAuditApi : IFileAuditApi
         public void SetSacl(string value)
         {
             var sd=new RawSecurityDescriptor(value == "" ? "S:" : value); var acl=sd.SystemAcl;
+            // An empty list on an open object needs the flag: a null list protects it, which
+            // cuts it off from inherited auditing. Lists with entries are written as before.
+            var unprotect=(sd.ControlFlags&ControlFlags.SystemAclProtected) == 0 && (acl is null || acl.Count == 0);
+            if (unprotect) acl=new RawAcl(GenericAcl.AclRevision,0);
             var bytes=acl is null ? null : new byte[acl.BinaryLength]; if (bytes is not null) acl!.GetBinaryForm(bytes,0);
             // MAXIMUM_ALLOWED pins the target without triggering uncontrolled propagation to descendants.
-            uint status = SetSecurityInfo(Handle,1,8,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,bytes);
+            uint status = SetSecurityInfo(Handle,1,unprotect ? 8u | 0x10000000u : 8u,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,bytes);
             if (status != 0) throw new FileAuditNativeReadException("file_audit_sacl_write_failed", status);
         }
         public long? LastWriteTime => GetFileInformationByHandle(Handle,out var info)

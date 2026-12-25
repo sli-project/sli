@@ -137,7 +137,8 @@ public static class FileAuditResult
             var snapshot=snapshots.OfType<JsonObject>().FirstOrDefault(x=>S(x["collection_scope_id"])==S(row["collection_scope_id"]));
             if(snapshot is null || Flag(snapshot["has_more"])
                 || S(command["action"])!="restore" && !Number(snapshot["unread_objects"],0,0)
-                || !Flag(snapshot["share"]!["complete"]) || !Flag(snapshot["local_groups"]!["complete"])) return false;
+                // Turning off a deleted or removed share does not need it.
+                || S(command["action"])!="restore" && !Flag(snapshot["share"]!["complete"]) || !Flag(snapshot["local_groups"]!["complete"])) return false;
             if(S(command["action"])!="restore" && snapshot["objects"]!.AsArray().Any(o=>Flag(o!["sacl_missing"]))) return false;
             if(S(command["action"])=="restore" && Flag(body["ownership_remaining"])) return false;
         }

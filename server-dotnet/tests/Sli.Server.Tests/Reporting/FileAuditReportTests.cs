@@ -417,7 +417,9 @@ public sealed partial class FileAuditReportTests
         Assert.True(row["audit_can_restore"]!.GetValue<bool>());
         Assert.NotNull(row["audit_revision"]);
 
-        await audit.TurnOff("C");
+        // The share is gone, so the agent turns the folder off without reading it.
+        await audit.Change("restore", "C");
+        await audit.Report("C", share: false);
         var rows = await audit.Rows();
         Assert.Equal("enabled", rows["A"]["audit_state"]!.ToString());
         Assert.Equal("enabled", rows["B"]["audit_state"]!.ToString());
@@ -663,7 +665,7 @@ public sealed partial class FileAuditReportTests
         }
 
         // One agent report per folder, as the agent sends them.
-        public async Task Report(string name, string state = "verified", string reason = "inventory_limit")
+        public async Task Report(string name, string state = "verified", string reason = "inventory_limit", bool share = true)
         {
             string scope = Scope(name);
             var request = (await Stored())["request"]!;
@@ -683,7 +685,7 @@ public sealed partial class FileAuditReportTests
                 ["scan_id"] = AuthAudit.Uuid5(id + scope + observed).ToString(), ["page_number"] = 0, ["has_more"] = false,
                 ["completeness"] = state == "verified" ? "complete" : "partial", ["unread_objects"] = 0,
                 ["share"] = new JsonObject { ["name"] = root["share_name"]!.DeepClone(), ["path"] = root["path"]!.DeepClone(),
-                    ["dacl"] = "", ["complete"] = true },
+                    ["dacl"] = "", ["complete"] = share },
                 ["local_groups"] = new JsonObject { ["complete"] = true, ["groups"] = new JsonArray() },
                 ["objects"] = new JsonArray(new JsonObject { ["path"] = root["path"]!.DeepClone(), ["object_id"] = "fixture",
                     ["object_type"] = "directory", ["owner_sid"] = "S-1-5-18", ["dacl"] = "", ["sacl"] = "",

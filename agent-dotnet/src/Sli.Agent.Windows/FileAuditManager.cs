@@ -208,6 +208,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         FileAuditReadError? readError = null;
         string? preflightFailure = null;
         var stage = "audit_policy";
+        // Server folders that cannot be opened now. The others are applied and these are reported failed.
+        var broken = new Dictionary<string,string>(StringComparer.Ordinal);
         JsonObject? applyLocalGroups = null;
         JsonObject? auditReport = null;
         Exception? applyLocalGroupError = null;
@@ -237,17 +239,31 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     writable = false;
                 }
             }
-            if (writable)
+            // Turning off a server folder does not need its share.
+            if (writable && (action != "restore" || config.Workstation))
+            {
+                ExceptionDispatchInfo? first = null;
+                var firstStage = stage;
                 foreach (var root in selected.OfType<JsonObject>())
                 {
-                    stage = "share";
-                    if (!InventoryShare(root)["complete"]!.GetValue<bool>()) throw new AgentException("file_audit_share_unavailable");
-                    if (action == "restore") continue;
-                    stage = "directory";
-                    using var obj = api.Open(Text(root,"path"),Text(root,"path"));
-                    stage = "acl";
-                    if (Text(obj.Describe(),"object_type") != "directory") throw new AgentException("file_audit_root_invalid");
+                    try
+                    {
+                        stage = "share";
+                        if (!InventoryShare(root)["complete"]!.GetValue<bool>()) throw new AgentException("file_audit_share_unavailable");
+                        if (action == "restore") continue;
+                        stage = "directory";
+                        using var obj = api.Open(Text(root,"path"),Text(root,"path"));
+                        stage = "acl";
+                        if (Text(obj.Describe(),"object_type") != "directory") throw new AgentException("file_audit_root_invalid");
+                    }
+                    catch (Exception e) when (!config.Workstation && e is not OperationCanceledException)
+                    {
+                        if (first is null) { first = ExceptionDispatchInfo.Capture(e); firstStage = stage; }
+                        broken[Text(root,"collection_scope_id")] = FileAuditNativeReadException.Reason(stage, e);
+                    }
                 }
+                if (first is not null && broken.Count == selected.Count) { stage = firstStage; first.Throw(); }
+            }
             stage = "inventory";
             if (action == "apply" && state["active"] is not null && !JsonNode.DeepEquals(state["active"],selected)
                 && (config.Workstation || activeRoots.Any(root => !selected.Any(next => JsonNode.DeepEquals(root,next)))
@@ -407,10 +423,27 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             var policyOk = OwnedMasks().All(x => (actual.GetValueOrDefault(x.Key) & x.Value) == x.Value);
             if (auditReport?["windows_audit"]?["management_state"]?.ToString() is "unknown" or "blocked"
                 && !(api.AuditOwnership == "managed_by_gpo" && reason == "ok" && policyOk)) { writable=false; if (reason == "ok") reason="policy_blocked"; }
-            foreach (var root in selected.OfType<JsonObject>())
+            // A missing folder keeps the command open, so the others get their daily repeat here.
+            if (broken.Count > 0)
+                foreach (var old in state["walks"]!.AsObject().Where(walk => walk.Value?["done"]?.GetValue<bool>() == true
+                    && walk.Value["started"] is { } started && now - Iso8601.ParseUtc(started.ToString()) >= TimeSpan.FromDays(1))
+                    .Select(walk => walk.Key).ToArray())
+                    state["walks"]!.AsObject().Remove(old);
+            foreach (var root in selected.OfType<JsonObject>().OrderBy(root => broken.ContainsKey(Text(root,"collection_scope_id"))))
             {
                 var scopeId = Text(root,"collection_scope_id");
                 if (state["walks"]![scopeId]?["done"]?.GetValue<bool>() == true) continue;
+                // Sorted last: every other folder is done. One report names all of them.
+                if (broken.ContainsKey(scopeId))
+                {
+                    foreach (var (id, failure) in broken)
+                    {
+                        ForgetWalk(id);
+                        state["walks"]!.AsObject().Remove(id);
+                        report["scopes"]!.AsArray().Add(Failed(JsonValue.Create(id)!, failure));
+                    }
+                    break;
+                }
                 JsonObject scope, snapshot;
                 try
                 {
@@ -528,7 +561,11 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         if (walks[scopeId] is null) walks[scopeId]=new JsonObject { ["stack"]=new JsonArray(new JsonArray(rootPath,0)),["page"]=0,["done"]=false,["gaps"]=0,["started"]=Iso8601.Format(now),["sacl_missing"]=0 };
         var walk = walks[scopeId]!.AsObject(); var stack = walk["stack"]!.AsArray(); var rows = new JsonArray(); var seen=0; var gaps=0;
         setReadStage("share");
-        var share = InventoryShare(root);
+        var restoring = Text(cmd,"action") == "restore";
+        JsonObject share;
+        try { share = InventoryShare(root); }
+        catch (Exception e) when (restoring && !config.Workstation && e is not OperationCanceledException)
+        { share = new JsonObject { ["name"]=root["share_name"]!.DeepClone(),["path"]=rootPath,["dacl"]="",["complete"]=false }; }
         setReadStage("local_groups");
         string? inventoryFailure = null;
         var full = false;
@@ -747,7 +784,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         if (CanonicalJson.ToBytes(snapshot).Length > 48*1024) throw new AgentException("file_audit_snapshot_limit");
         if (full) return (new JsonObject { ["collection_scope_id"]=scopeId,["state"]="failed",["reason_code"]="inventory_limit" },snapshot);
         var missingAny = Text(cmd,"action") != "restore" && walk["sacl_missing"]?.GetValue<int>() > 0;
-        var incomplete = metadataIncomplete || !cleanup && walk["gaps"]!.GetValue<int>() > 0 || stack.Count > 0 || Text(cmd,"action") != "restore" && walk["sacl_missing"] is null;
+        // A removed share does not keep a server folder's turn-off open.
+        var incomplete = !groups["complete"]!.GetValue<bool>() || !share["complete"]!.GetValue<bool>() && !(restoring && !config.Workstation)
+            || !cleanup && walk["gaps"]!.GetValue<int>() > 0 || stack.Count > 0 || Text(cmd,"action") != "restore" && walk["sacl_missing"] is null;
         return (new JsonObject { ["collection_scope_id"]=scopeId,["state"]=incomplete || missingAny ? "partial" : "verified",["reason_code"]=(cleanup && !incomplete ? null : inventoryFailure) ?? (incomplete ? "coverage_incomplete" : missingAny ? "sacl_missing" : "ok") },snapshot);
     }
     internal static bool RestoredSacl(JsonNode row, JsonNode saved)
@@ -758,10 +797,16 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         // Only the auto-inherited flags may differ. Never normalize a protected ACL or any ACE.
         static string WithoutAutoInherited(string value) => Regex.Replace(value,
             @"^S:(?:P|AR|AI)+(?=\(|$|NO_ACCESS_CONTROL)", flags => flags.Value.Contains('P') ? "S:P" : "S:");
-        static bool Empty(string value) => value is "" or "S:" or "S:AI" or "S:NO_ACCESS_CONTROL" or "S:AINO_ACCESS_CONTROL";
+        static bool Empty(string value) => Regex.IsMatch(value, @"\A(S:(AR|AI)*(NO_ACCESS_CONTROL)?)?\z");
         return WithoutAutoInherited(actual) == WithoutAutoInherited(previous) || Empty(previous) && Empty(actual)
             && row["sacl_protected"]?.GetValue<bool>() == false;
     }
+
+    // Our own write closed this object: the journal then names that list as the applied one.
+    // A person's protection differs from what SLI recorded and is left alone.
+    private static bool ClosedByUs(JsonNode row, JsonNode saved) => row["sacl_protected"]?.GetValue<bool>() == true
+        && Text(row,"sacl") == Text(saved,"applied") && !Text(row,"sacl").Contains('(')
+        && !Regex.IsMatch(Text(saved,"previous"), @"\AS:(AR|AI)*P");
 
     internal static bool CanRestore(JsonNode row, JsonNode saved)
     {
@@ -926,11 +971,19 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     {
                         // Changed since the intent was saved: the next pass computes it again.
                         if (Text(row,"sacl") != before) { retry=true; continue; }
+                        var opened = (JsonObject)row.DeepClone();
+                        if (ClosedByUs(row,saved)) opened["sacl_protected"]=false;
                         obj.SetSacl(target);
                         var after = obj.Describe();
                         if (!RestoredSacl(after,goal) || Text(after,"object_id") != Text(saved,"object_id")
-                            || SecurityHash(after) != SecurityHash(row))
-                        { saved["phase"]="conflict"; continue; }
+                            || SecurityHash(after) != SecurityHash(opened))
+                        {
+                            // Keep the record so the next pass writes the open list once more.
+                            if (!merged && row["sacl_protected"]?.GetValue<bool>() == false && after["sacl_protected"]?.GetValue<bool>() == true
+                                && !Text(after,"sacl").Contains('('))
+                            { saved["previous"]=target; saved["applied"]=after["sacl"]!.DeepClone(); }
+                            saved["phase"]="conflict"; continue;
+                        }
                     }
                     if (merged) saved["phase"]="conflict";
                     else objects.Remove(path);

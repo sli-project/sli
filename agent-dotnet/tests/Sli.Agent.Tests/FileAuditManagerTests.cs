@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
@@ -920,6 +921,166 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
     internal static JsonObject Request(string action = "apply", string id = "one", JsonObject? config = null) => new() { ["config"]=config ?? Config(),["command"]=new JsonObject
     { ["contract_id"]="sli.file-audit.audit-command.v1",["command_id"]=id,["action"]=action,["policy_revision"]="1",["collection_scope_ids"]=new JsonArray("scope:one") } };
     private AgentPolicy Policy(JsonObject? request, bool manage = true) => new(1,new CollectionControl("active",60,32,120,10000000,manage,false),new JsonArray(),null,null,null) { FileAuditRequest = request };
+
+    private static readonly string[] Folders = ["a","b","c"];
+    private static string Folder(string name) => @"C:\" + name;
+    private static JsonObject ThreeFolders(string action, string id, params string[] selected)
+    {
+        var config = Config();
+        var roots = config["roots"]!.AsArray();
+        var model = roots[0]!.AsObject();
+        roots.Clear();
+        foreach (var name in Folders)
+        {
+            var root = model.DeepClone().AsObject();
+            root["collection_scope_id"] = "scope:" + name; root["share_name"] = name; root["path"] = Folder(name);
+            roots.Add(root);
+        }
+        var request = Request(action,id,config);
+        request["command"]!["collection_scope_ids"] = new JsonArray((selected.Length == 0 ? Folders : selected)
+            .Select(name => (JsonNode?)JsonValue.Create("scope:" + name)).ToArray());
+        return request;
+    }
+    private FakeFileApi ThreeFolderApi()
+    {
+        var api = new FakeFileApi(_dir) { Persistent=true };
+        foreach (var name in Folders) api.Nodes[Folder(name)] = new FakeFileApi.FakeObject(api,Folder(name));
+        return api;
+    }
+    // Delivers reports until every named folder has answered or the cycles run out.
+    private Dictionary<string,string> Cycles(FakeFileApi api, JsonObject request, DateTimeOffset now, int count = 4)
+    {
+        var answers = new Dictionary<string,string>();
+        var manager = new FileAuditManager(_dir,_files,api);
+        for (int i=0;i<count;i++)
+        {
+            var report = manager.Reconcile(Policy(request),new FakeAudit(),now).Report;
+            if (report is null) break;
+            foreach (var scope in report["scopes"]!.AsArray())
+                answers[scope!["collection_scope_id"]!.ToString()[6..]] = scope["state"]!.ToString() + "/" + scope["reason_code"]!.ToString().Split(':')[0];
+            manager.Acknowledge(report);
+        }
+        return answers;
+    }
+    private static bool Written(FakeFileApi api, string name) => api.Nodes[Folder(name)].Row["sacl"]!.ToString() != "S:old";
+    private string[] JournalRoots(FakeFileApi api) => api.Journal()["objects"]!.AsObject()
+        .Select(item => item.Value!["root"]!.ToString()).Distinct().Order().ToArray();
+
+    [Fact]
+    public void AFolderThatCannotBeOpenedDoesNotBlockTheOthersAndHealsByItself()
+    {
+        var api = ThreeFolderApi();
+        var apply = ThreeFolders("apply","apply");
+        api.MissingShares.Add("a");
+        var answers = Cycles(api,apply,Helpers.Now);
+        Assert.Equal("verified/ok",answers["b"]);
+        Assert.Equal("verified/ok",answers["c"]);
+        Assert.Equal("failed/share_read_unavailable",answers["a"]);
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c")); Assert.False(Written(api,"a"));
+        // The daily repeat of the healthy folders goes on beside the missing one.
+        Assert.Equal("verified/ok",Cycles(api,apply,Helpers.Now.AddDays(2))["b"]);
+
+        api.MissingShares.Clear();
+        var directory = api.Nodes[Folder("a")];
+        api.Nodes.Remove(Folder("a"));
+        Assert.Equal("failed/directory_open_unavailable",Cycles(api,apply,Helpers.Now.AddDays(2),1)["a"]);
+        api.Nodes[Folder("a")] = directory;
+        Assert.Equal("verified/ok",Cycles(api,apply,Helpers.Now.AddDays(2),1)["a"]);
+        Assert.True(Written(api,"a"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFolderCanBeTurnedOffWhenItsShareOrDirectoryIsGone(bool directoryGone)
+    {
+        var api = ThreeFolderApi();
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        Assert.True(Written(api,"a"));
+        var directory = api.Nodes[Folder("a")];
+        api.MissingShares.Add("a");
+        if (directoryGone) api.Nodes.Remove(Folder("a"));
+
+        var manager = new FileAuditManager(_dir,_files,api);
+        var report = manager.Reconcile(Policy(ThreeFolders("restore","off","a")),new FakeAudit(),Helpers.Now.AddMinutes(1)).Report!;
+
+        Assert.Equal("verified",Assert.Single(report["scopes"]!.AsArray())!["state"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.False(Assert.Single(report["snapshots"]!.AsArray())!["share"]!["complete"]!.GetValue<bool>());
+        if (!directoryGone) Assert.Equal("S:old",directory.Row["sacl"]!.ToString());
+        Assert.Equal(new[] { Folder("b"), Folder("c") },JournalRoots(api));
+        Assert.True(Written(api,"b")); Assert.True(Written(api,"c"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnObjectLeftProtectedByTheTurnOffIsNeverReportedAsTurnedOff(bool staysProtected)
+    {
+        var api = ThreeFolderApi();
+        var row = api.Nodes[Folder("a")].Row;
+        row["sacl"] = "S:AI";
+        Cycles(api,ThreeFolders("apply","apply"),Helpers.Now);
+        int writes = 0;
+        api.Written = path =>
+        {
+            if (path != Folder("a")) return;
+            bool closed = ++writes == 1 || staysProtected;
+            row["sacl"] = closed ? "S:PAINO_ACCESS_CONTROL" : "S:AINO_ACCESS_CONTROL";
+            row["sacl_protected"] = closed;
+        };
+        var answers = Cycles(api,ThreeFolders("restore","off","a"),Helpers.Now.AddMinutes(1),1);
+        Assert.Equal("blocked/restore_conflict",answers["a"]);
+        answers = Cycles(api,ThreeFolders("restore","off","a"),Helpers.Now.AddMinutes(2),3);
+        Assert.True(writes > 1);
+        Assert.Equal(!staysProtected,answers["a"].StartsWith("verified/",StringComparison.Ordinal));
+        Assert.Equal(staysProtected,JournalRoots(api).Contains(Folder("a")));
+    }
+
+    // Real NTFS: an empty list must leave the object open to inherited auditing.
+    [WindowsAdminFact]
+    [SupportedOSPlatform("windows")]
+    public void TurningAuditOffTwiceDoesNotCloseObjectsToInheritedAuditing()
+    {
+        var parent = Directory.CreateDirectory(Path.Combine(_dir,"audited")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(parent,"nested")).FullName;
+        var file = Path.Combine(nested,"file.txt"); File.WriteAllText(file,"x");
+        var closed = Directory.CreateDirectory(Path.Combine(parent,"closed")).FullName;
+        var api = new NativeFileAuditApi();
+        JsonObject Read(string path) { using var item = api.Open(path,parent); return item.Describe(); }
+        void Write(string path,string sacl) { using var item = api.Open(path,parent); item.SetSacl(sacl); }
+        var aces = new JsonArray(new JsonObject { ["sid"]="S-1-1-0",["flags"]=0x43,["mask"]=0x10000 });
+        Write(closed,"S:PNO_ACCESS_CONTROL");
+        Write(file,"S:AINO_ACCESS_CONTROL");
+        var before = new[] { parent, nested, file, closed }.ToDictionary(path => path, Read);
+
+        for (int cycle=0;cycle<2;cycle++)
+        foreach (var path in new[] { parent, nested, file, closed })
+        {
+            var previous = Read(path)["sacl"]!.ToString();
+            string planned;
+            using (var item = api.Open(path,parent)) planned = item.Plan(aces);
+            Write(path,planned);
+            var child = Read(file).ToJsonString();
+            Write(path,previous);
+            var after = Read(path);
+            Assert.Equal(before[path]["sacl_protected"]!.GetValue<bool>(),after["sacl_protected"]!.GetValue<bool>());
+            Assert.DoesNotContain("(",after["sacl"]!.ToString());
+            // Writing through the handle never reaches the objects below.
+            if (path != file) Assert.Equal(child,Read(file).ToJsonString());
+        }
+
+        // The agent holds the audit privilege only while it holds an object open.
+        using var privilege = api.Open(Directory.CreateDirectory(Path.Combine(_dir,"privilege")).FullName,_dir);
+        var folder = new DirectoryInfo(parent);
+        var security = folder.GetAccessControl(AccessControlSections.Audit);
+        security.AddAuditRule(new FileSystemAuditRule(new SecurityIdentifier("S-1-1-0"),FileSystemRights.Delete,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,PropagationFlags.None,AuditFlags.Success));
+        folder.SetAccessControl(security);
+        Assert.Contains("(",Read(nested)["sacl"]!.ToString());
+        Assert.Contains("(",Read(file)["sacl"]!.ToString());
+        Assert.DoesNotContain("(",Read(closed)["sacl"]!.ToString());
+    }
 
     [Theory]
     [InlineData(false)]
@@ -2252,8 +2413,10 @@ public sealed class FileAuditManagerTests(Xunit.Abstractions.ITestOutputHelper o
             var child=new FakeObject(this); child.Row["object_type"]="file"; child.Row["sacl"]=ChildSacl; child.Row["dacl"]=ChildDacl ?? Object.Row["dacl"]!.ToString();
             return child;
         }
+        public HashSet<string> MissingShares { get; } = new(StringComparer.OrdinalIgnoreCase);
         public JsonObject Share(string name,string root)
         {
+            if (MissingShares.Contains(name)) throw new FileAuditNativeReadException("file_audit_share_unavailable",2310);
             if (FailedRead == "share_path_mismatch") throw new AgentException("file_audit_share_root_mismatch");
             FailRead("share");
             return new() { ["name"]=name,["path"]=root,["dacl"]="D:(A;;FA;;;SY)",["complete"]=true };
