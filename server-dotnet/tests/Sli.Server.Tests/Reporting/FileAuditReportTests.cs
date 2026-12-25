@@ -369,6 +369,65 @@ public sealed partial class FileAuditReportTests
     }
 
     [Fact]
+    public async Task Accepting_the_current_state_of_a_turn_off_keeps_the_other_folders_audited()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A", "B", "C");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("apply", "B");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Change("apply", "C");
+        await audit.Report("A");
+        await audit.Report("B");
+        await audit.Report("C");
+        await audit.Change("restore", "C");
+        await audit.Report("C", "blocked", "restore_conflict");
+
+        CapabilityDecisionSet Rights(params string[] names)
+        {
+            var scopes = JsonSerializer.Serialize(new { mode = "restricted",
+                clauses = new[] { new { collection_scope_ids = names.Select(audit.Scope).ToArray() } } });
+            return new CapabilityDecisionSet(false, new HashSet<string>(), new HashSet<string>(),
+                [new CapabilityPolicy("file-audit.audit.manage", "allow", true, false, ReportFixture.J(scopes))],
+                new Dictionary<string, JsonElement>());
+        }
+        var refused = await Assert.ThrowsAsync<AgentControlException>(() => audit.AcceptCurrent(Rights("A", "C")));
+        Assert.Equal("file_audit_request_denied", refused.Message);
+
+        // The rights to all three folders are enough.
+        await audit.AcceptCurrent(Rights("A", "B", "C"));
+        var module = (await audit.Module())!;
+        Assert.True(module["enabled"]!.GetValue<bool>());
+        Assert.Equal([audit.Scope("A"), audit.Scope("B")], module["config"]!["roots"]!.AsArray()
+            .Select(root => root!["collection_scope_id"]!.ToString()));
+        await audit.Report("C");
+        var answer = await audit.Answer();
+        Assert.True(answer.Events);
+        Assert.True(answer.Activity);
+        Assert.Equal((true, true), await audit.Deliver("A"));
+        Assert.Equal((true, true), await audit.Deliver("B"));
+    }
+
+    [Fact]
+    public async Task Accepting_the_current_state_of_the_only_folder_leaves_the_assignment_as_it_was()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var audit = await FolderAudit.Start(ct, "A");
+        await audit.Change("apply", "A");
+        await audit.Report("A");
+        await audit.Change("restore", "A");
+        await audit.Report("A", "blocked", "restore_conflict");
+        var before = (await audit.Module())?.ToJsonString();
+
+        await audit.AcceptCurrent(quiet: false);
+
+        Assert.Equal(before, (await audit.Module())?.ToJsonString());
+        Assert.Equal("pending", (await audit.Stored())["state"]!.ToString());
+    }
+
+    [Fact]
     public async Task A_single_folder_at_the_journal_limit_delivers_its_events()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -652,6 +711,20 @@ public sealed partial class FileAuditReportTests
                 await tx.CommitAsync(ct);
             }
             await QuietCheckIn();
+        }
+
+        public async Task AcceptCurrent(CapabilityDecisionSet? access = null, bool quiet = true)
+        {
+            await using (var tx = await db.BeginTransactionAsync(ct))
+            {
+                await control.AcceptCurrent(db, tx, new JsonObject { ["action"] = "accept_current", ["agent_id"] = Agent.ToString("D"),
+                    ["expected_revision"] = await Revision(), ["confirm"] = true,
+                    ["command_id"] = (await Stored())["request"]!["command"]!["command_id"]!.DeepClone() },
+                    new Principal("session", 1, "admin"), access ?? new CapabilityDecisionSet(true, new HashSet<string>(),
+                        new HashSet<string>(), [], new Dictionary<string, JsonElement>()), ct);
+                await tx.CommitAsync(ct);
+            }
+            if (quiet) await QuietCheckIn();
         }
 
         public async Task<string[]> RootsAfterRolledBack(string action, string name)

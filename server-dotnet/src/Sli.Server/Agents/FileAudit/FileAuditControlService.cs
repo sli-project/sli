@@ -97,8 +97,19 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
             retry["enabled"] = true;
             retry["activate_collection"] = true;
         }
+        JsonArray? remaining = null;
+        if (S(cmd["action"]) == "restore" && state["permissions_retained"] is JsonObject)
+        {
+            var roots = config["roots"]!.AsArray();
+            RequireScopes(access,principal,id,Source(agent),roots.OfType<JsonObject>().Select(root => S(root["collection_scope_id"])));
+            var selected = cmd["collection_scope_ids"]!.AsArray();
+            var others = new JsonArray(roots.Where(root => !selected.Any(scope => JsonNode.DeepEquals(scope,root!["collection_scope_id"])))
+                .Select(root => root!.DeepClone()).ToArray());
+            // The assignment of the other folders must carry the new command's revision.
+            if (others.Count > 0) remaining = others;
+        }
         var resource = state["permissions_retained"] is JsonObject retained
-            ? new ResourceChange(null,retained) : null;
+            ? new ResourceChange(remaining,retained) : null;
         return await Enqueue(db,tx,retry,principal,access,ct,resource,priorId);
     }
 
