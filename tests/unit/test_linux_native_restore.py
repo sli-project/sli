@@ -451,6 +451,72 @@ def test_clean_restore_retries_an_interrupted_recovery_seal(tmp_path, monkeypatc
     assert not staging.exists()
 
 
+def test_preserve_recovery_without_staging_retries_unsealed_and_keeps_sealed_tree(tmp_path, monkeypatch):
+    from deploy.linux import operation_wait
+
+    release = tmp_path / 'releases' / 'beta1-bbbbbbbbbbbb'
+    release.mkdir(parents=True)
+    runtimes = tmp_path / 'runtimes'
+    python = runtimes / 'test' / 'bin' / 'python3.14'
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b'synthetic executable')
+    python.chmod(0o755)
+    manifest = {'schema_version': 1, 'python': str(python)}
+    units = tmp_path / 'units'
+    units.mkdir()
+    (units / 'sli-test.service').write_text('synthetic unit')
+    recovery = tmp_path / 'recovery'
+    state = tmp_path / 'state'
+    state.mkdir()
+    (state / 'installed.json').write_text(json.dumps({'installed_at_utc': '2026-12-25T00:00:00+00:00'}))
+
+    def trusted(path):
+        if path.is_relative_to(release / 'deploy/linux'):
+            return b'synthetic helper'
+        return path.read_bytes()
+
+    def directory(path, *args, exist_ok=True):
+        path.mkdir(parents=True, exist_ok=exist_ok)
+
+    monkeypatch.setattr(restore.install, 'trusted', trusted)
+    monkeypatch.setattr(restore.install, 'ensure_directory', directory)
+    monkeypatch.setattr(restore.upgrade, 'ensure_directory', directory)
+    monkeypatch.setattr(restore.install, 'atomic', lambda path, value: path.write_text(json.dumps(value)))
+    monkeypatch.setattr(restore.install, 'STATE', state)
+    monkeypatch.setattr(restore.install, 'RUNTIMES', runtimes)
+    monkeypatch.setattr(restore.install, 'RECOVERY', recovery)
+    monkeypatch.setattr(restore.upgrade, 'RECOVERY', recovery)
+    monkeypatch.setattr(restore.upgrade, 'UNITS', units)
+    monkeypatch.setattr(restore.upgrade, 'OVERRIDES', tmp_path / 'no-overrides')
+    monkeypatch.setattr(restore.upgrade, 'sync_tree', lambda *args, **kwargs: None)
+    manifest['python_sha256'] = restore.upgrade.digest(python)
+    inventory = release / 'native-runtime.json'
+    inventory.write_text(json.dumps(manifest))
+    digest = restore.upgrade.digest(inventory)
+
+    def interrupted_copy(source, destination):
+        shutil.copytree(source, destination)
+        raise RuntimeError('interrupted')
+
+    monkeypatch.setattr(restore.native, 'copy_private', interrupted_copy)
+    with pytest.raises(RuntimeError, match='^interrupted$'):
+        restore.install.preserve_recovery(release, manifest, digest)
+    assert (recovery / release.name / 'release').is_dir()
+    assert not (recovery / release.name / 'recovery.json').exists()
+
+    monkeypatch.setattr(restore.native, 'copy_private', shutil.copytree)
+    restore.install.preserve_recovery(release, manifest, digest)
+
+    saved, seal = restore.upgrade.verify_recovery(release.name)
+    assert seal['manifest_sha256'] == digest
+    seal_bytes = (saved / 'recovery.json').read_bytes()
+
+    # A sealed recovery tree must never be removed on a repeat call.
+    monkeypatch.setattr(operation_wait, 'remove_tree', lambda path: pytest.fail('sealed recovery must not be removed'))
+    restore.install.preserve_recovery(release, manifest, digest)
+    assert (saved / 'recovery.json').read_bytes() == seal_bytes
+
+
 @pytest.mark.parametrize('fresh, staged', [(True, False), (False, False), (True, True), (False, True)])
 def test_restore_returns_files_settings_and_original_agent_trust(tmp_path, monkeypatch, fresh, staged):
     companion = tmp_path / 'companion'

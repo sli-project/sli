@@ -2200,7 +2200,7 @@ def launch(candidate, transaction, *, action='prepare', arguments=None):
     # Dispatch pending package work with its retained previous coordinator,
     # independently of the current pointer and the newly unpacked host helper.
     pending = []
-    if action in {'resume-package', 'configure-package', 'prepare-package', 'check-package', 'reconcile'} and arguments:
+    if action in {'resume-package', 'recover-package-install', 'configure-package', 'prepare-package', 'check-package', 'reconcile'} and arguments:
         version = arguments[-1]
         if TRANSACTIONS.exists():
             for path in TRANSACTIONS.iterdir():
@@ -2299,7 +2299,7 @@ def main(argv=None):
         require(os.geteuid() == 0, 'native_root_required')
         os.umask(0o022)
         if args.action == 'launch':
-            if args.arguments[0] in {'reconcile', 'resume-package', 'rollback', 'purge-old-release-packages'}:
+            if args.arguments[0] in {'reconcile', 'recover-package-install', 'resume-package', 'rollback', 'purge-old-release-packages'}:
                 launch(None, None, action=args.arguments[0], arguments=args.arguments[1:])
                 if purge:
                     return 0

@@ -345,6 +345,9 @@ def cleanup_recovery(release, *, recovery=Path('/var/lib/sli/recovery'), runtime
     root = recovery / release
     seal = root / 'recovery.json'
     trusted(seal)
+    if not seal.exists():
+        # An unsealed tree has no accepted inventory; the coordinator verifies the retained previous release itself.
+        return
     value = json.loads(seal.read_bytes())
     python = Path(value['python'])
     if (value.get('schema_version') != 1 or value.get('release') != release
