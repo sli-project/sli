@@ -88,6 +88,40 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
       </Button>);
   }
 
+  async function persistSetting(key: string, value: unknown): Promise<{ ok: true; savedText: string } | { ok: false; error: string }> {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const result = await api.savePluginSetting(data.plugin_id, key, value);
+      const queryKey = ["plugin-settings", data.plugin_id];
+      await client.cancelQueries({ queryKey, exact: true });
+      client.setQueryData<PluginSettings>(queryKey, previous => previous ? {
+        ...previous, values: { ...previous.values, [key]: properties[key]["x-secret"] ? null : result.value },
+      } : previous);
+      setDraft(previous => {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      });
+      if (key === "ad.password_max_age_days")
+        void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.infrastructure"] });
+      if (["ad.password_max_age_days", "ad.inactivity_days", adExceptionsKey].includes(key))
+        void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.users.v2"] });
+      const savedText = t("pluginPage.savedAt", { time: formatDateTime(new Date().toISOString(), timeZone, { timeOnly: true }) });
+      setMessage(savedText);
+      return { ok: true, savedText };
+    } catch (failure) {
+      const errKey = failure instanceof ApiResponseError && failure.status === 403 ? "pluginPage.checks.saveDenied"
+        : failure instanceof ApiResponseError && failure.code === "invalid_plugin_setting_value" ? "pluginPage.invalid" : "pluginPage.saveFailed";
+      const errText = t(errKey, { label: labelFor(key) });
+      setError(errText);
+      return { ok: false, error: errText };
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return <form className="sli-ds-form" noValidate onSubmit={async event => {
     event.preventDefault();
     if (disabled || !changed.length) return;
@@ -100,36 +134,9 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
       setError(t("pluginPage.invalid", { label: labelFor(invalid) }));
       return;
     }
-    setBusy(true);
-    setError("");
-    setMessage("");
-    let saving = changed[0];
-    try {
-      for (const key of changed) {
-        saving = key;
-        const result = await api.savePluginSetting(data.plugin_id, key, pending[key]);
-        const queryKey = ["plugin-settings", data.plugin_id];
-        await client.cancelQueries({ queryKey, exact: true });
-        client.setQueryData<PluginSettings>(queryKey, previous => previous ? {
-          ...previous, values: { ...previous.values, [key]: properties[key]["x-secret"] ? null : result.value },
-        } : previous);
-        setDraft(previous => {
-          const next = { ...previous };
-          delete next[key];
-          return next;
-        });
-        if (key === "ad.password_max_age_days")
-          void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.infrastructure"] });
-        if (["ad.password_max_age_days", "ad.inactivity_days", adExceptionsKey].includes(key))
-          void client.invalidateQueries({ queryKey: ["report-v2", "data", "ad.users.v2"] });
-      }
-      setMessage(t("pluginPage.savedAt", { time: formatDateTime(new Date().toISOString(), timeZone, { timeOnly: true }) }));
-    } catch (failure) {
-      const key = failure instanceof ApiResponseError && failure.status === 403 ? "pluginPage.checks.saveDenied"
-        : failure instanceof ApiResponseError && failure.code === "invalid_plugin_setting_value" ? "pluginPage.invalid" : "pluginPage.saveFailed";
-      setError(t(key, { label: labelFor(saving) }));
-    } finally {
-      setBusy(false);
+    for (const key of changed) {
+      const result = await persistSetting(key, pending[key]);
+      if (!result.ok) break;
     }
   }}>
     {!enabled ? <p role="status">{t("pluginPage.checks.moduleOff")}</p> : null}
@@ -145,16 +152,13 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
           return <div key={rule.rule_id} role="listitem" className="sli-ds-form__check"
               aria-label={rule.rule_id === "live_spray" || rule.rule_id === "live_brute" ? name : undefined}>
               <div>
-                {scoped ? <WorkstationRule node={properties[workstationLogonPolicyKey]} value={current(workstationLogonPolicyKey)}
-                  disabled={disabled} onChange={value => {
-                    const next = workstationLogonPolicy(value);
-                    edit(workstationLogonPolicyKey, next?.policies.length === 0 && configured && policy?.enabled === undefined
-                      ? { ...next, enabled: true } : value);
-                  }}/>
+                {scoped ? <WorkstationRule value={current(workstationLogonPolicyKey)}
+                  disabled={disabled} readOnly={!enabled || !canEdit} onSave={next => persistSetting(workstationLogonPolicyKey, next)}/>
                   : sentence && ruleFields.length === Object.keys(sentence.fields).length
                     ? t(sentence.sentence).split(/\{(\w+)\}/).map((part, index) => index % 2 ? numberField(sentence.fields[part]) : part)
                     : name}
-                {rule.core_settings.includes(workingTimeKey) || scoped && !configured ? <WorkingHours active={active}/> : null}
+                {rule.core_settings.includes(workingTimeKey) || scoped
+                  ? <WorkingHours active={active} exceptionCount={scoped ? (policy?.policies.length ?? 0) : 0}/> : null}
               </div>
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
               <span>{active && enabled && rule.problem && (ad || fileAudit || workstation)
@@ -228,12 +232,14 @@ function OpenProblems({ selector, timeZone }: { selector: ProblemSelector; timeZ
     : <a href={`/app/report/security.problems?${route}`}>{label}</a>;
 }
 
-function WorkingHours({ active }: { active: boolean }) {
+function WorkingHours({ active, exceptionCount = 0 }: { active: boolean; exceptionCount?: number }) {
   const settings = useQuery({ queryKey: ["platform-settings"], queryFn: api.platformSettings, enabled: active, retry: false });
   if (settings.isError) return <span className="sli-ds-form__context">{t("pluginPage.hoursFailed")}</span>;
   if (!settings.data) return null;
   const schedule = effectiveWorkingTime(settings.data.items);
   return <a className="sli-ds-form__context" href={workingTimeHref}>{schedule
-    ? t("pluginPage.checks.workingTime", { schedule: scheduleLabel(schedule) })
+    ? exceptionCount > 0
+      ? t("stationHours.summaryWithExceptions", { schedule: scheduleLabel(schedule), count: formatNumber(exceptionCount) })
+      : t("pluginPage.checks.workingTime", { schedule: scheduleLabel(schedule) })
     : t("pluginPage.checks.noWorkingTime")}</a>;
 }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Npgsql;
 using Sli.Server.Infrastructure;
 using Sli.Server.Reporting;
@@ -703,5 +704,116 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             Assert.True(JsonNode.DeepEquals(firstCounts![view], report["journal_event_count"]));
             return page;
         }
+    }
+
+    [Fact]
+    public async Task Network_event_probe_and_candidates_respect_reader_and_filter_scope()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into domains(id,forest_id,fqdn,netbios_name,domain_sid)
+                select 2,forest_id,'other.example.test','OTHER','S-1-5-21-100000001-200000002-300000003-2' from domains where id=1;
+                insert into servers(id,domain_id,hostname,fqdn,role) values
+                    (900001,1,'dc01','dc01.example.test','domain_controller'),
+                    (900003,1,'dc03','dc03.example.test','domain_controller'),
+                    (900002,2,'dc02','dc02.other.example.test','domain_controller');
+                select create_event_storage_partitions(current_date-1,current_date);
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                values (5102,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours 1 minute',
+                    5156,2,null,null,null,'dc02.other.example.test',
+                    '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}','{"SourceAddress":"192.0.2.55"}');
+                """, ct);
+
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var db = new CountingSession(session);
+        async Task<JsonObject> Read(Func<ReportQuery, string> scope, long? domainFilter = null, long? serverFilter = null)
+        {
+            var sql = new ReportQuery();
+            db.Statements.Clear();
+            return await JournalPage.ReadAsync(db, sql, scope(sql), new JsonObject(),
+                ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+                new Dictionary<string, string>
+                {
+                    ["time_from"] = day.AddHours(11).ToString("O", CultureInfo.InvariantCulture),
+                    ["time_to"] = day.AddHours(12).ToString("O", CultureInfo.InvariantCulture),
+                },
+                new JournalOptions(true, null, null, "all", "", "", domainFilter)
+                    { ServerId = serverFilter, SourceIp = "192.0.2.55", PageOnly = true, Part = JournalPart.Rows },
+                30, day.AddDays(-13), ct);
+        }
+
+        // 5156 exists only in closed domain 2: domain 1 reader must not enable the 5156 branch.
+        var closedDomain = await Read(sql => " where event.domain_id=" + sql.Parameter(1L));
+        Assert.Empty(closedDomain.Array("items"));
+        Assert.Equal(0L, closedDomain["filtered_count"]!.GetValue<long>());
+        Assert.Equal(0L, closedDomain["journal_event_count"]!.GetValue<long>());
+        Assert.Equal(0L, closedDomain["journal_counts"]!["all"]!.GetValue<long>());
+        Assert.DoesNotContain(db.Statements, s => s.Sql.Contains("short_events", StringComparison.Ordinal)
+            && s.Sql.Contains("h.event_kind=5156", StringComparison.Ordinal));
+        Assert.DoesNotContain(db.Statements, s => s.Sql.Contains("array(select id from domains)", StringComparison.Ordinal));
+
+        // Unrestricted reader filtering by domain 1 must also skip 5156 when only domain 2 has it.
+        var filteredDomain = await Read(_ => "", domainFilter: 1L);
+        Assert.Empty(filteredDomain.Array("items"));
+        Assert.Equal(0L, filteredDomain["filtered_count"]!.GetValue<long>());
+        Assert.DoesNotContain(db.Statements, s => s.Sql.Contains("short_events", StringComparison.Ordinal)
+            && s.Sql.Contains("h.event_kind=5156", StringComparison.Ordinal));
+
+        // Add a 5156 event on closed server 900003 in domain 1: server-900001 reader still sees no 5156.
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                values (5103,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours 2 minutes',
+                    5156,1,null,null,null,'dc03.example.test',
+                    '{"$server_id":900003,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}','{"SourceAddress":"192.0.2.55"}');
+                """, ct);
+
+        var closedServer = await Read(sql => " where event.server_id=" + sql.Parameter(900001L));
+        Assert.Empty(closedServer.Array("items"));
+        Assert.Equal(0L, closedServer["filtered_count"]!.GetValue<long>());
+        Assert.Equal(0L, closedServer["journal_event_count"]!.GetValue<long>());
+        Assert.DoesNotContain(db.Statements, s => s.Sql.Contains("short_events", StringComparison.Ordinal)
+            && s.Sql.Contains("h.event_kind=5156", StringComparison.Ordinal));
+
+        // Add a 5156 event on server 900001 in domain 1.
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                values (5101,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours 3 minutes',
+                    5156,1,null,null,null,'dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}','{"SourceAddress":"192.0.2.55"}');
+                """, ct);
+
+        // Domain 1 reader finds domain 1's 5156 events, and the candidate names only domain 1.
+        var domainOne = await Read(sql => " where event.domain_id=" + sql.Parameter(1L));
+        Assert.Equal(new long[] { 5101, 5103 }, domainOne.Array("items").Select(r => r!["id"]!.GetValue<long>()));
+        var domainPage = db.Statements.First(s => s.Sql.Contains("short_events", StringComparison.Ordinal));
+        Assert.DoesNotContain("array(select id from domains)", domainPage.Sql, StringComparison.Ordinal);
+        var domainMatch = Regex.Match(domainPage.Sql, @"h\.event_kind=5156 and h\.domain_id=any\(@p(\d+)\)");
+        Assert.True(domainMatch.Success);
+        Assert.Equal(new long[] { 1 }, domainPage.Values[int.Parse(domainMatch.Groups[1].Value, CultureInfo.InvariantCulture)] as long[]);
+
+        // Server 900001 reader finds only 5101, and the candidate limits both domain and server.
+        var serverOne = await Read(sql => " where event.server_id=" + sql.Parameter(900001L));
+        Assert.Equal(5101L, Assert.Single(serverOne.Array("items"))!["id"]!.GetValue<long>());
+        var serverPage = db.Statements.First(s => s.Sql.Contains("short_events", StringComparison.Ordinal));
+        var serverMatch = Regex.Match(serverPage.Sql,
+            @"h\.event_kind=5156 and h\.domain_id=any\(@p(\d+)\) and \(h\.method->>'\$server_id'\)::bigint=any\(@p(\d+)\)");
+        Assert.True(serverMatch.Success);
+        Assert.Equal(new long[] { 1 }, serverPage.Values[int.Parse(serverMatch.Groups[1].Value, CultureInfo.InvariantCulture)] as long[]);
+        Assert.Equal(new long[] { 900001 }, serverPage.Values[int.Parse(serverMatch.Groups[2].Value, CultureInfo.InvariantCulture)] as long[]);
+
+        // Unrestricted reader finds 5156 events in both domains.
+        var unrestricted = await Read(_ => "");
+        Assert.Equal(new long[] { 5101, 5103, 5102 }, unrestricted.Array("items").Select(r => r!["id"]!.GetValue<long>()));
+        Assert.Contains(db.Statements, s => s.Sql.Contains("short_events", StringComparison.Ordinal)
+            && s.Sql.Contains("h.domain_id=any(array(select id from domains))", StringComparison.Ordinal));
     }
 }

@@ -329,18 +329,82 @@ internal static partial class JournalPage
         // An unindexed JSON alternative inside a bitmap OR can turn even an
         // absent address into a full scan. Probe the domain/kind/time indexes
         // once before including the native network-event fallback.
-        bool networkEvents = true;
-        if (accounts && options.SourceIp is not null && options.Finding is null && !options.SourceExport)
+        bool networkEvents = false;
+        long[]? networkDomains = null;
+        long[]? networkServers = null;
+        if (accounts && options.SourceIp is not null && options.Finding is null)
         {
-            networkEvents = (await db.QueryAsync("""
-                select exists(select 1 from domains d where
-                    exists(select 1 from event_hot h where h.domain_id=d.id and h.event_kind=5156
-                        and h.time_created_utc>=@p0 and h.time_created_utc<@p1)
-                    or exists(select 1 from event_cold_facts h where h.domain_id=d.id and h.event_kind=5156
-                        and h.time_created_utc>=@p0 and h.time_created_utc<@p1)) as network_events
-                """, [start, end], ct)).Single().Flag("network_events");
+            bool restricted = scope.Length > 0 || options.Domain is not null || options.ServerId is not null || server.Length > 0;
+            if (!restricted)
+            {
+                networkEvents = (await db.QueryAsync("""
+                    select exists(select 1 from domains d where
+                        exists(select 1 from event_hot h where h.domain_id=d.id and h.event_kind=5156
+                            and h.time_created_utc>=@p0 and h.time_created_utc<@p1)
+                        or exists(select 1 from event_cold_facts h where h.domain_id=d.id and h.event_kind=5156
+                            and h.time_created_utc>=@p0 and h.time_created_utc<@p1)) as network_events
+                    """, [start, end], ct)).Single().Flag("network_events");
+            }
+            else if (technical || server.Length == 0)
+            {
+                var probeValues = new List<object?>(sql.Values);
+                string ProbeParameter(object? value)
+                {
+                    string key = "@p" + probeValues.Count;
+                    probeValues.Add(value);
+                    return key;
+                }
+                var filterPredicates = new List<string>();
+                if (server.Length > 0) filterPredicates.Add($"lower(server.hostname)=lower({ProbeParameter(server)})");
+                if (options.Domain is { } filterDomain)
+                {
+                    if (overviewDomain is not null && archivedWorkstationDomains is not null)
+                        filterPredicates.Add($"event.domain_id={overviewDomain} or (server.role='workstation' and event.domain_id in {archivedWorkstationDomains})");
+                    else
+                        filterPredicates.Add($"event.domain_id={ProbeParameter(filterDomain)}");
+                }
+                if (options.ServerId is { } filterServer) filterPredicates.Add($"event.server_id={ProbeParameter(filterServer)}");
+                string allowedWhere = scope + (filterPredicates.Count == 0 ? "" :
+                    (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", filterPredicates.Select(p => "(" + p + ")")));
+                string probeStart = ProbeParameter(start);
+                string probeEnd = ProbeParameter(end);
+                var probe = (await db.QueryAsync($"""
+                    with allowed_servers as materialized (
+                        select server.domain_id,server.id as server_id
+                        from servers server
+                        cross join lateral (select server.id as server_id,server.domain_id,'Security'::text as channel) event
+                        cross join lateral (select event.channel as value) channel
+                        {allowedWhere}
+                    ),
+                    allowed_domains as materialized (
+                        select a.domain_id,
+                               array_agg(a.server_id order by a.server_id) as server_ids,
+                               count(*)=(select count(*) from servers all_s where all_s.domain_id=a.domain_id) as full_domain
+                        from allowed_servers a
+                        group by a.domain_id
+                    )
+                    select
+                        coalesce((select jsonb_agg(domain_id order by domain_id) from allowed_domains),'[]'::jsonb) as domains,
+                        coalesce((select jsonb_agg(server_id order by server_id) from allowed_servers),'[]'::jsonb) as servers,
+                        coalesce((select bool_and(full_domain) from allowed_domains),true) as full_domains,
+                        exists(select 1 from allowed_domains d where
+                            exists(select 1 from event_hot h where h.domain_id=d.domain_id and h.event_kind=5156
+                                and h.time_created_utc>={probeStart} and h.time_created_utc<{probeEnd}
+                                and (d.full_domain or (h.method->>'$server_id')::bigint=any(d.server_ids)))
+                            or exists(select 1 from event_cold_facts h where h.domain_id=d.domain_id and h.event_kind=5156
+                                and h.time_created_utc>={probeStart} and h.time_created_utc<{probeEnd}
+                                and (d.full_domain or (h.method->>'$server_id')::bigint=any(d.server_ids)))) as network_events
+                    """, probeValues, ct)).Single();
+                networkEvents = probe.Flag("network_events");
+                if (networkEvents)
+                {
+                    networkDomains = probe.Array("domains").Select(n => n!.GetValue<long>()).ToArray();
+                    if (!probe.Flag("full_domains"))
+                        networkServers = probe.Array("servers").Select(n => n!.GetValue<long>()).ToArray();
+                }
+            }
         }
-        var candidates = FilterCandidates(options, technical, accounts, recorderIdsForFilter, networkEvents, sql.Parameter);
+        var candidates = FilterCandidates(options, technical, accounts, recorderIdsForFilter, networkEvents, networkDomains, networkServers, sql.Parameter);
         bool plainFeed = options.View == "all" && options.Expand is null && options.Before is null && !workstation && !options.SourceExport
             && options.SourceInstanceId is null && options.ServerId is null && options.SourceIp is null
             && options.Computer is null && options.EventCode is null && !hasDefinitionFilters && filters.Count == 0
@@ -1705,7 +1769,7 @@ internal static partial class JournalPage
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
                 indexedSearch ? search : "", exactIp, hotIpRows, excludeProcesses, longSearch ? searched : null,
-                technical, accounts, recorderIdsForFilter, networkEvents, ct);
+                technical, accounts, recorderIdsForFilter, networkEvents, networkDomains, networkServers, ct);
         }
         else if (overview is not null)
         {
@@ -1957,7 +2021,7 @@ internal static partial class JournalPage
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
         bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
         long[]? searchKinds, bool countedFailures, string search, string? exactIp, bool probeIpBucket, bool excludeProcesses, SearchMatches? longSearch,
-        bool technical, bool accounts, long[] recorderIds, bool networkEvents, CancellationToken ct)
+        bool technical, bool accounts, long[] recorderIds, bool networkEvents, long[]? networkDomains, long[]? networkServers, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -2142,7 +2206,7 @@ internal static partial class JournalPage
         }
         if (options.SourceIp is not null || options.Computer is not null)
         {
-            var candidates = FilterCandidates(options, technical, accounts, recorderIds, networkEvents, Value);
+            var candidates = FilterCandidates(options, technical, accounts, recorderIds, networkEvents, networkDomains, networkServers, Value);
             if (options.Finding is null)
             {
                 eventText += $" and ({candidates.Hot})";
@@ -2714,7 +2778,8 @@ internal static partial class JournalPage
         $"({(folded ? column : Fold(column))}) collate \"C\" like ('%'||{Fold(pattern)}||'%') collate \"C\" escape chr(92)";
 
     private static (string Hot, string Cold, string Daily, string Counted) FilterCandidates(
-        JournalOptions options, bool technical, bool accounts, long[] recorders, bool networkEvents, Func<object?, string> parameter)
+        JournalOptions options, bool technical, bool accounts, long[] recorders, bool networkEvents,
+        long[]? networkDomains, long[]? networkServers, Func<object?, string> parameter)
     {
         const string daily = "public.journal_daily_search712(d.actor,d.target,d.source,d.computer,d.method)";
         string hot = "true", cold = "true", groups = "true", counted = "true";
@@ -2728,10 +2793,14 @@ internal static partial class JournalPage
             // Both kind indexes start with domain_id. Even an all-domain read can
             // use them because RecorderJoin requires a registered domain.
             string pending = " or h.journal_search is null";
-            if (networkEvents) pending += " or (h.event_kind=5156"
-                + " and h.domain_id=any(array(select id from domains))"
-                + $" and ({AddressText(ValidatedAddress("btrim(h.fields->>'SourceAddress')"))}={address}"
-                + $" or {AddressText(ValidatedAddress("btrim(h.source)"))}={address}))";
+            if (networkEvents)
+            {
+                string domainScope = networkDomains is null ? "array(select id from domains)" : parameter(networkDomains);
+                string serverScope = networkServers is null ? "" : $" and (h.method->>'$server_id')::bigint=any({parameter(networkServers)})";
+                pending += $" or (h.event_kind=5156 and h.domain_id=any({domainScope}){serverScope}"
+                    + $" and ({AddressText(ValidatedAddress("btrim(h.fields->>'SourceAddress')"))}={address}"
+                    + $" or {AddressText(ValidatedAddress("btrim(h.source)"))}={address}))";
+            }
             hot = StoredSearch("h", pattern, address) + pending;
             cold = Like("h.journal_search", pattern) + pending;
             if (!ip.Contains(':'))
