@@ -982,6 +982,8 @@
     "config/postgres_migrations/758_notify_audit_change.sql": "1e5e857b874fea2ff874a4b0cb9cd2711bf469800807ceb67b313ab84839fcad",
     "config/postgres_migrations/759_password_first_pass.rollback.sql": "8952631a3a972087284ac1a195ebeb0f7a2445cef599ac19cd55ed11c0b406e9",
     "config/postgres_migrations/759_password_first_pass.sql": "5356d2891d8b57bee0f0a9fd91a792937ad0c28fc51d4a571aea784b5a07df60",
+    "config/postgres_migrations/760_agent_dc_gap_list.rollback.sql": "26e2eb9e59cecf265643737d3920107c01af7e9df5e2414e4518d85b2e85b03d",
+    "config/postgres_migrations/760_agent_dc_gap_list.sql": "601d0333f1d1361604e684564c2c61dd4df07bc49eef7ac0213df1764cdcd7ce",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

@@ -94,18 +94,6 @@ export function AgentDcGapHistory({ agentId, sessionKey, timeZone }: Props) {
         <p role="alert">{t("agents.dcGaps.loadError")}</p>
         <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
       </div>
-      : rows.length === 0 && hasMore ? (
-        nextPageError ? <div className="sli-agent-dc-gaps__error">
-          <p role="alert">{t("agents.dcGaps.loadError")}</p>
-          <Button onClick={() => void query.fetchNextPage()}>{t("state.retry")}</Button>
-        </div>
-        : <div className="sli-agent-dc-gaps__actions">
-          <p role="status">{t("agents.dcGaps.partial")}</p>
-          <Button disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
-            {t(query.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}
-          </Button>
-        </div>
-      )
       : <>
         <DataTable
           rows={rows}

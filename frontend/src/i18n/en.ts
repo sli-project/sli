@@ -2341,7 +2341,6 @@ export const en: Record<MessageKey, string> = {
   "agents.dcGaps.col.reason": "Reason",
   "agents.dcGaps.empty": "No gaps",
   "agents.dcGaps.loadError": "Collection gaps did not load",
-  "agents.dcGaps.partial": "Earlier receipts were not checked yet.",
   "agents.dcGaps.reason.recovered": "Agent resumed reading from saved position",
   "agents.dcGaps.reason.oversized": "Oversized event skipped",
   "agents.dcGaps.reason.readError": "Log read error",

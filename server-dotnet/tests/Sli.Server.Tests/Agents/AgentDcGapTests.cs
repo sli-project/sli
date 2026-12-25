@@ -127,6 +127,18 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         return value;
     }
 
+    private static async Task<JsonElement> Days(NpgsqlConnection app, DateTimeOffset now, CancellationToken ct,
+        string? cursor = null)
+    {
+        await using var tx = await app.BeginTransactionAsync(ct);
+        var parameters = new Dictionary<string,StringValues> { ["agent_id"] = Agent.ToString(), ["days"] = "7" };
+        if (cursor is not null) parameters["cursor"] = cursor;
+        var value = await AgentDcGapHistory.ReadAsync(app, tx, new QueryCollection(parameters),
+            new AgentControlAudit(), "session:1", now, ct);
+        await tx.CommitAsync(ct);
+        return value;
+    }
+
     [Fact]
     public async Task Signed_receipts_survive_upgrade_duplicate_retry_cleanup_and_rollback()
     {
@@ -167,11 +179,20 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         var old = await History(app,now.AddMinutes(2),ct);
         Assert.False(old.GetProperty("supported").GetBoolean());
         Assert.Equal(5,Assert.Single(old.GetProperty("items").EnumerateArray()).GetProperty("unknown").GetInt32());
+        var unsupported = await Days(app, now.AddMinutes(2), ct);
+        Assert.False(unsupported.GetProperty("supported").GetBoolean());
+        Assert.Empty(unsupported.GetProperty("items").EnumerateArray());
+        Assert.False(unsupported.GetProperty("has_more").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, unsupported.GetProperty("next_cursor").ValueKind);
         const string signed = "select jsonb_agg(jsonb_build_array(envelope,receipt,envelope_sha256) order by sequence)::text from sli_agent_receipts";
         var original = await Scalar(db,signed,ct);
         await fixture.Pg.ApplyFileAsync(migration,null,ct);
         Assert.Equal(original,await Scalar(db,signed,ct));
         Assert.Equal(false,await Scalar(db,"select convalidated from pg_constraint where conname='sli_agent_receipts_dc_gap607_check'",ct));
+        var legacy = await Days(app, now.AddMinutes(2), ct);
+        Assert.True(legacy.GetProperty("supported").GetBoolean());
+        Assert.Empty(legacy.GetProperty("items").EnumerateArray());
+        Assert.False(legacy.GetProperty("has_more").GetBoolean());
         var packet = collector.Next(new([Row(7,large:true), Row(8,large:true)], true));
         await Receive(packet,"retry_later",bound: 1);
         await Receive(packet,abort:true);
@@ -333,8 +354,101 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         await Get(token,HttpStatusCode.NotFound,id:(Guid)(await Scalar(db,"select id from sli_agents where key_fingerprint=repeat('a',64)",ct))!);
     }
 
+    private static IEnumerable<JsonElement> PlanNodes(JsonElement plan)
+    {
+        yield return plan;
+        if (!plan.TryGetProperty("Plans", out var children)) yield break;
+        foreach (var child in children.EnumerateArray())
+            foreach (var node in PlanNodes(child))
+                yield return node;
+    }
+
     [Fact]
-    public async Task Days_history_supports_periods_keyset_pagination_ties_deletes_and_index_plan()
+    public async Task Gap_list_index_upgrades_759_and_rolls_back_without_changing_receipts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await fixture.RollbackAfterAsync(759, ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        const string version = "select max(version) from public.schema_migrations";
+        const string indexed = "select to_regclass('public.sli_agent_receipts_dc_gap_list760') is not null";
+        Assert.Equal(759, await Scalar(db, version, ct));
+        Assert.Equal(false, await Scalar(db, indexed, ct));
+        await SeedTiedGaps(db, Iso8601.Truncate(DateTimeOffset.UtcNow), ct);
+        const string receipts = "select jsonb_agg(to_jsonb(r) order by sequence)::text from public.sli_agent_receipts r";
+        var original = await Scalar(db, receipts, ct);
+        var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/760_agent_dc_gap_list.sql");
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(760, await Scalar(db, version, ct));
+        Assert.Equal(true, await Scalar(db, indexed, ct));
+        Assert.Equal(original, await Scalar(db, receipts, ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(759, await Scalar(db, version, ct));
+        Assert.Equal(false, await Scalar(db, indexed, ct));
+        Assert.Equal(original, await Scalar(db, receipts, ct));
+    }
+
+    private static async Task SeedTiedGaps(NpgsqlConnection db, DateTimeOffset receivedAt, CancellationToken ct)
+    {
+        await using var seed = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint,assigned_modules) values
+            (@agent,@host,repeat('2',64),'["sli.windows.ad-dc"]');
+            insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at,dc_gap607)
+            select @agent,'sli.windows.ad-dc',n,gen_random_uuid(),repeat('3',64),
+                jsonb_build_object('module_id','sli.windows.ad-dc','channel','ad-dc','continuity_state','gap',
+                    'record_count',1,'filtered_count',0,'lost_count',0,
+                    'cursor_after',jsonb_build_object('strategy','bookmark','token','{"channels":{"Security":{}},"next":1}')),
+                '{"status":"committed"}'::jsonb,@received,@code
+            from generate_series(1,101) n;
+            """, db);
+        seed.Parameters.AddWithValue("agent", Agent);
+        seed.Parameters.AddWithValue("host", Host);
+        seed.Parameters.AddWithValue("received", receivedAt.UtcDateTime);
+        seed.Parameters.AddWithValue("code", (short)AgentDcGap.Transport);
+        await seed.ExecuteNonQueryAsync(ct);
+    }
+
+    [Fact]
+    public async Task Days_history_pages_101_tied_gaps_even_if_the_boundary_is_deleted()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
+        var received = now.AddDays(-1);
+        await SeedTiedGaps(db, received, ct);
+        var expected = (Guid[])(await Scalar(db, "select array_agg(packet_id order by packet_id desc) from sli_agent_receipts", ct))!;
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        var first = await Days(app, now, ct);
+        var ids = first.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("packet_id").GetGuid()).ToArray();
+        Assert.Equal(expected[..100], ids);
+        Assert.True(first.GetProperty("has_more").GetBoolean());
+        var cursor = first.GetProperty("next_cursor").GetString();
+        Assert.Equal($"{Iso8601.Format(received)}|{ids[^1]:D}", cursor);
+        var second = await Days(app, now, ct, cursor);
+        Assert.Equal(expected[100], Assert.Single(second.GetProperty("items").EnumerateArray()).GetProperty("packet_id").GetGuid());
+        Assert.False(second.GetProperty("has_more").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, second.GetProperty("next_cursor").ValueKind);
+
+        await using (var delete = new NpgsqlCommand("delete from sli_agent_receipts where packet_id=@id", db))
+        {
+            delete.Parameters.AddWithValue("id", ids[^1]);
+            Assert.Equal(1, await delete.ExecuteNonQueryAsync(ct));
+        }
+        var afterDelete = await Days(app, now, ct, cursor);
+        Assert.Equal(expected[100], Assert.Single(afterDelete.GetProperty("items").EnumerateArray()).GetProperty("packet_id").GetGuid());
+
+        var exact = await Days(app, now, ct);
+        Assert.Equal(100, exact.GetProperty("items").GetArrayLength());
+        Assert.False(exact.GetProperty("has_more").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, exact.GetProperty("next_cursor").ValueKind);
+    }
+
+    [Fact]
+    public async Task Days_history_reads_only_coded_gaps_among_20000_ordinary_receipts()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -386,26 +500,20 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
             with v as (insert into auth_users(username,password_hash,role) values ('gap-days-viewer','synthetic','viewer') returning id)
             insert into auth_sessions(user_id,token_hash,expires_at) select id,@hash,now()+interval '1 hour' from v;
 
-            -- 6,005 recent non-gap receipts so page 1 has zero gaps but must return a continuation cursor.
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
-            select @agent,'sli.windows.ad-dc',n,gen_random_uuid(),repeat('3',64),
+            select @agent,'sli.windows.ad-dc',30000+n,gen_random_uuid(),repeat('3',64),
                 '{"continuity_state":"filtered"}'::jsonb,'{"status":"committed"}'::jsonb,
-                @now - interval '1 minute' - n * interval '10 milliseconds'
-            from generate_series(1,6005) n;
+                @now - n * interval '30 seconds'
+            from generate_series(1,20000) n;
 
             -- Gap A (1 day ago, PowerShell, bookmark_recovered + 1 oversized record, explicit observed_at_utc).
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at,dc_gap607)
             values (@agent,'sli.windows.ad-dc',7000,@gap_a_packet,repeat('4',64),@gap_a_env::jsonb,'{"status":"committed"}'::jsonb,@gap_a_at,@gap_a_code);
 
-            -- 6,005 receipts with identical received_at timestamp, including two committed gaps at opposite packet_id ends.
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at,dc_gap607)
             values
                 (@agent,'sli.windows.ad-dc',8001,@tie_high_packet,repeat('5',64),@tie_env::jsonb,'{"status":"committed"}'::jsonb,@tie_at,@tie_code),
                 (@agent,'sli.windows.ad-dc',8002,@tie_low_packet,repeat('5',64),@tie_env::jsonb,'{"status":"committed"}'::jsonb,@tie_at,@tie_code);
-            insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
-            select @agent,'sli.windows.ad-dc',8002 + n,gen_random_uuid(),repeat('6',64),
-                '{"continuity_state":"filtered"}'::jsonb,'{"status":"committed"}'::jsonb,@tie_at
-            from generate_series(1,6003) n;
 
             -- Gap B (8 days ago, Security read_error, no observed_at_utc): visible in 30d only, not in 7d.
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at,dc_gap607)
@@ -437,11 +545,10 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         // Verify index-bounded plans for both initial and continuation queries.
         foreach (bool hasCursor in new[] { false, true })
         {
-            string query = AgentDcGapHistory.ListQuery(true, hasCursor);
-            Assert.DoesNotContain("sli_agent_packet_inbox", query);
+            string query = AgentDcGapHistory.ListQuery(hasCursor);
             await using var plan = new NpgsqlCommand("explain (analyze, buffers, format json) " + query, db);
             plan.Parameters.AddWithValue("agent", Agent);
-            plan.Parameters.AddWithValue("start", now.AddDays(-30).UtcDateTime);
+            plan.Parameters.AddWithValue("start", now.AddDays(-7).UtcDateTime);
             plan.Parameters.AddWithValue("end", now.UtcDateTime);
             if (hasCursor)
             {
@@ -449,8 +556,14 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
                 plan.Parameters.AddWithValue("cursor_packet", tieHighPacket);
             }
             string text = (string)(await plan.ExecuteScalarAsync(ct))!;
-            Assert.Contains("sli_agent_receipts_collection_health", text);
-            Assert.DoesNotContain("Seq Scan", text);
+            using var result = JsonDocument.Parse(text);
+            var nodes = PlanNodes(result.RootElement[0].GetProperty("Plan")).ToArray();
+            var scan = Assert.Single(nodes, node => node.TryGetProperty("Index Name", out var index)
+                && index.GetString() == "sli_agent_receipts_dc_gap_list760");
+            Assert.Equal(hasCursor ? 1d : 3d, scan.GetProperty("Actual Rows").GetDouble());
+            Assert.DoesNotContain(nodes, node => node.GetProperty("Node Type").GetString() == "Seq Scan");
+            Assert.DoesNotContain(nodes, node => node.TryGetProperty("Rows Removed by Filter", out var removed)
+                && removed.GetDouble() > 0);
         }
 
         var token = await fixture.SeedOwnerAsync(ct);
@@ -494,32 +607,12 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         }
         Assert.Equal(0L, await Scalar(db, "select count(*) from sli_agent_audit where action='agent_list'", ct));
 
-        // Walk all 7-day pages: page 1 has 0 gaps (6,000 non-gap receipts) + cursor; delete boundary receipt before page 2.
-        var seen7 = new List<JsonNode>();
         var page = await Get(token, extra: "&days=7");
         Assert.Equal(7, page["days"]!.GetValue<int>());
         Assert.True(page["supported"]!.GetValue<bool>());
-        Assert.Empty(page["items"]!.AsArray());
-        Assert.True(page["has_more"]!.GetValue<bool>());
-        string toUtc = page["to_utc"]!.ToString();
-        string? cursor = page["next_cursor"]?.ToString();
-        Assert.False(string.IsNullOrEmpty(cursor));
-        Guid boundaryPacket = Guid.Parse(cursor!.Split('|')[1]);
-        await using (var del = new NpgsqlCommand("delete from sli_agent_receipts where packet_id=@id", db))
-        {
-            del.Parameters.AddWithValue("id", boundaryPacket);
-            Assert.Equal(1, await del.ExecuteNonQueryAsync(ct));
-        }
-
-        int pageCount = 1;
-        while (cursor is not null)
-        {
-            page = await Get(token, extra: "&days=7&to=" + Uri.EscapeDataString(toUtc) + "&cursor=" + Uri.EscapeDataString(cursor));
-            pageCount++;
-            foreach (var item in page["items"]!.AsArray()) seen7.Add(item!);
-            cursor = page["has_more"]!.GetValue<bool>() ? page["next_cursor"]?.ToString() : null;
-            Assert.True(pageCount <= 5);
-        }
+        Assert.False(page["has_more"]!.GetValue<bool>());
+        Assert.Null(page["next_cursor"]);
+        var seen7 = page["items"]!.AsArray().Select(item => item!).ToArray();
         var ids7 = seen7.Select(item => Guid.Parse(item["packet_id"]!.ToString())).ToList();
         Assert.Equal(new[] { gapAPacket, tieHighPacket, tieLowPacket }, ids7);
         Assert.Equal(Iso8601.Format(gapAObserved), seen7[0]["observed_at_utc"]!.ToString());
@@ -530,18 +623,10 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         Assert.True(seen7[1]["transport_gap"]!.GetValue<bool>());
         Assert.True(seen7[2]["transport_gap"]!.GetValue<bool>());
 
-        // Walk all 30-day pages: includes 8-day-old Gap B with null observed_at_utc.
-        var seen30 = new List<JsonNode>();
         page = await Get(token, extra: "&days=30");
-        toUtc = page["to_utc"]!.ToString();
-        foreach (var item in page["items"]!.AsArray()) seen30.Add(item!);
-        cursor = page["has_more"]!.GetValue<bool>() ? page["next_cursor"]?.ToString() : null;
-        while (cursor is not null)
-        {
-            page = await Get(token, extra: "&days=30&to=" + Uri.EscapeDataString(toUtc) + "&cursor=" + Uri.EscapeDataString(cursor));
-            foreach (var item in page["items"]!.AsArray()) seen30.Add(item!);
-            cursor = page["has_more"]!.GetValue<bool>() ? page["next_cursor"]?.ToString() : null;
-        }
+        Assert.False(page["has_more"]!.GetValue<bool>());
+        Assert.Null(page["next_cursor"]);
+        var seen30 = page["items"]!.AsArray().Select(item => item!).ToArray();
         var ids30 = seen30.Select(item => Guid.Parse(item["packet_id"]!.ToString())).ToList();
         Assert.Equal(new[] { gapAPacket, tieHighPacket, tieLowPacket, gapBPacket }, ids30);
         Assert.Null(seen30[3]["observed_at_utc"]);

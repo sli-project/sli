@@ -2337,7 +2337,6 @@ export const ru = {
   "agents.dcGaps.col.reason": "Причина",
   "agents.dcGaps.empty": "Разрывов нет",
   "agents.dcGaps.loadError": "Разрывы сбора не загрузились",
-  "agents.dcGaps.partial": "Более ранние квитанции ещё не проверены.",
   "agents.dcGaps.reason.recovered": "Агент продолжил чтение с сохранённого места",
   "agents.dcGaps.reason.oversized": "Слишком большое событие пропущено",
   "agents.dcGaps.reason.readError": "Ошибка чтения журнала",

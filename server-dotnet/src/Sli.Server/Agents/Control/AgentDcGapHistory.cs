@@ -62,48 +62,29 @@ internal static class AgentDcGapHistory
         left join gaps g on true order by g.received_at desc
         """;
 
-    // Keyset continuation over (received_at desc, packet_id desc) using the
-    // sli_agent_receipts_collection_health index (agent_id, received_at desc) include (packet_id, ...).
-    internal static string ListQuery(bool supported, bool hasCursor) => $$"""
-        with candidates as materialized (
-            select packet_id,module_id,received_at from public.sli_agent_receipts
+    private const int PageSize = 100;
+
+    // Count one extra key for continuation. Only fetch envelopes for the returned page.
+    internal static string ListQuery(bool hasCursor) => $$"""
+        with gaps as materialized (
+            select packet_id,received_at,dc_gap607
+            from public.sli_agent_receipts
             where agent_id=@agent and received_at>=@start and received_at<@end
-            {{(hasCursor ? "and received_at<=@cursor_at and (received_at<@cursor_at or packet_id<@cursor_packet)" : "")}}
-            order by received_at desc,packet_id desc limit {{Limit + 1}}
-        ), recent as materialized (
-            select packet_id,module_id,received_at from candidates
-            order by received_at desc,packet_id desc limit {{Limit}}
-        ), boundary as (
-            select received_at,packet_id from recent
-            order by received_at asc,packet_id asc limit 1
-        ), dc as materialized (
-            select c.packet_id,c.received_at,r.code,
-                   case when r.envelope->>'continuity_state'='gap' then r.envelope end as gap
-            from recent c cross join lateral (
-                select envelope,receipt,{{(supported ? "dc_gap607" : "null::smallint")}} as code
-                from public.sli_agent_receipts where packet_id=c.packet_id offset 0
-            ) r
-            where c.module_id='sli.windows.ad-dc' and r.receipt->>'status'='committed'
-        ), gaps as (
-            select packet_id,received_at,gap->>'observed_at_utc' as observed_at_utc,code,
-                   gap->>'record_count' as records,
-                   gap->>'filtered_count' as filtered,
-                   gap->'lost_count'='null'::jsonb as unknown_loss,
-                   gap->'lost_count'='0'::jsonb as zero_loss,
-                   case when code is null then gap#>>'{cursor_after,token}' end as legacy_cursor
-            from dc where gap is not null
+              and dc_gap607 is not null and module_id='sli.windows.ad-dc'
+              and receipt->>'status'='committed'
+              {{(hasCursor ? "and (received_at,packet_id)<(@cursor_at,@cursor_packet)" : "")}}
+            order by received_at desc,packet_id desc limit {{PageSize + 1}}
+        ), page as materialized (
+            select *,count(*) over ()>{{PageSize}} as has_more from gaps
+            order by received_at desc,packet_id desc limit {{PageSize}}
         )
-        select counts.capped,counts.boundary_at,counts.boundary_packet,
-               g.packet_id,g.received_at,g.observed_at_utc,g.code,
-               g.records,g.filtered,g.unknown_loss,g.zero_loss,g.legacy_cursor
-        from (
-            select count(*)>{{Limit}} as capped,
-                   (select received_at from boundary) as boundary_at,
-                   (select packet_id from boundary) as boundary_packet
-            from candidates
-        ) counts
-        left join gaps g on true
-        order by g.received_at desc,g.packet_id desc
+        select p.packet_id,p.received_at,p.has_more,p.dc_gap607,
+               r.envelope->>'observed_at_utc',r.envelope->>'record_count',r.envelope->>'filtered_count',
+               r.envelope->'lost_count'='null'::jsonb,r.envelope->'lost_count'='0'::jsonb
+        from page p cross join lateral (
+            select envelope from public.sli_agent_receipts where packet_id=p.packet_id offset 0
+        ) r
+        order by p.received_at desc,p.packet_id desc
         """;
 
     private static bool TryParseCursor(string raw, out DateTimeOffset receivedAt, out Guid packetId)
@@ -241,12 +222,11 @@ internal static class AgentDcGapHistory
             supported = reader.GetBoolean(0);
         }
 
-        bool capped = false;
-        DateTime? boundaryAt = null;
-        Guid? boundaryPacket = null;
+        string? nextCursor = null;
         var items = new List<object>();
-        await using (var command = new NpgsqlCommand(ListQuery(supported, hasCursor), db, tx) { CommandTimeout = 3 })
+        if (supported)
         {
+            await using var command = new NpgsqlCommand(ListQuery(hasCursor), db, tx) { CommandTimeout = 3 };
             command.Parameters.AddWithValue("agent", agent);
             command.Parameters.AddWithValue("start", start.UtcDateTime);
             command.Parameters.AddWithValue("end", end.UtcDateTime);
@@ -258,25 +238,19 @@ internal static class AgentDcGapHistory
             await using var reader = await command.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                capped = reader.GetBoolean(0);
-                if (!reader.IsDBNull(1) && !reader.IsDBNull(2))
-                {
-                    boundaryAt = DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc);
-                    boundaryPacket = reader.GetGuid(2);
-                }
-                if (reader.IsDBNull(3)) continue;
-                Guid packetId = reader.GetGuid(3);
-                var receivedAt = new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc), TimeSpan.Zero);
-                string? observedAt = Iso8601.TryParseUtc(reader[5] as string, out var parsedObserved)
+                Guid packetId = reader.GetGuid(0);
+                string receivedAt = Iso8601.Format(reader.GetDateTime(1));
+                if (items.Count == PageSize - 1 && reader.GetBoolean(2))
+                    nextCursor = $"{receivedAt}|{packetId:D}";
+                short? code = ValidatedCode(reader.GetInt16(3),
+                    reader[5] as string, reader[6] as string, reader[7] is true, reader[8] is true);
+                string? observedAt = Iso8601.TryParseUtc(reader[4] as string, out var parsedObserved)
                     ? Iso8601.Format(parsedObserved) : null;
-                short? code = ValidatedCode(reader.IsDBNull(6) ? null : reader.GetInt16(6),
-                    reader[7] as string, reader[8] as string, reader[9] is true, reader[10] is true);
-                string? channel = code.HasValue ? AgentDcGap.Channel(code.Value) : AgentDcGap.LegacyChannel(reader[11] as string);
                 items.Add(new {
                     packet_id = packetId,
                     observed_at_utc = observedAt,
-                    received_at_utc = Iso8601.Format(receivedAt),
-                    channel,
+                    received_at_utc = receivedAt,
+                    channel = code.HasValue ? AgentDcGap.Channel(code.Value) : null,
                     read_error = code is short v1 && (v1 & AgentDcGap.ReadError) != 0,
                     channel_reset = code is short v2 && (v2 & AgentDcGap.Reset) != 0,
                     bookmark_recovered = code is short v3 && (v3 & AgentDcGap.Recovered) != 0,
@@ -286,15 +260,12 @@ internal static class AgentDcGapHistory
             }
         }
         await audit.AppendAsync(db, tx, "agent_list", actor, "agents", new { }, ct);
-        string? nextCursor = capped && boundaryAt is DateTime at && boundaryPacket is Guid id
-            ? $"{Iso8601.Format(new DateTimeOffset(at, TimeSpan.Zero))}|{id:D}"
-            : null;
         return JsonSerializer.SerializeToElement(new {
             days,
             from_utc = Iso8601.Format(start),
             to_utc = Iso8601.Format(end),
             supported,
-            has_more = capped && nextCursor is not null,
+            has_more = nextCursor is not null,
             next_cursor = nextCursor,
             items,
         });

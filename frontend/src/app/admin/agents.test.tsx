@@ -300,7 +300,7 @@ it("formats last Security event in the selected timezone across midnight and sho
   }
 });
 
-it("handles gap history error retry, sparse pagination without false empty, and cancels on period, agent, and access changes", async () => {
+it("retries gap history, appends older gaps, and cancels on period, agent, and access changes", async () => {
   const dc2: AgentItem = {
     ...gapAgent,
     id: "00000000-0000-4000-8000-000000000009",
@@ -308,14 +308,20 @@ it("handles gap history error retry, sparse pagination without false empty, and 
     host_name: "dc2.example.test",
   };
   state.list.mockResolvedValue({ items: [gapAgent, dc2] });
-  // 1) Initial error -> Retry -> sparse page (has_more=true, items=[]) must NOT show "No gaps" -> load more -> gap row.
+  // Retry returns the first gaps. Loading more keeps the existing rows.
   state.agentDcGapHistory.mockReset()
     .mockRejectedValueOnce(new Error("network"))
     .mockResolvedValueOnce({
       ...emptyGapPage(7),
       has_more: true,
       next_cursor: "2026-12-14T09:00:00Z|00000000-0000-4000-8000-000000000201",
-      items: [],
+      items: [{
+        packet_id: "00000000-0000-4000-8000-000000000201",
+        observed_at_utc: "2026-12-14T08:59:00Z",
+        received_at_utc: "2026-12-14T09:00:00Z",
+        channel: "System",
+        read_error: true, channel_reset: false, bookmark_recovered: false, transport_gap: false, oversized_records: 0,
+      }],
     })
     .mockResolvedValueOnce({
       ...emptyGapPage(7),
@@ -337,10 +343,12 @@ it("handles gap history error retry, sparse pagination without false empty, and 
   const drawer = within(await openCard("dc1.example.test"));
   expect(await drawer.findByText(t("agents.dcGaps.loadError"))).toBeTruthy();
   fireEvent.click(drawer.getByRole("button", { name: t("state.retry") }));
-  expect(await drawer.findByText(t("agents.dcGaps.partial"))).toBeTruthy();
+  expect(await drawer.findByText(t("agents.dcGaps.reason.readError"))).toBeTruthy();
   expect(drawer.queryByText(t("agents.dcGaps.empty"))).toBeNull();
   fireEvent.click(drawer.getByRole("button", { name: t("table.loadMore") }));
   expect(await drawer.findByText(t("agents.dcGaps.reason.reset"))).toBeTruthy();
+  expect(drawer.getByText(t("agents.dcGaps.reason.readError"))).toBeTruthy();
+  expect(drawer.queryByRole("button", { name: t("table.loadMore") })).toBeNull();
   expect(state.agentDcGapHistory).toHaveBeenNthCalledWith(
     3,
     gapAgent.id,
