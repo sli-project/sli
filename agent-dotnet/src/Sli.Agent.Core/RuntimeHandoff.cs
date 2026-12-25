@@ -19,7 +19,7 @@ public sealed record RuntimeHandoff(string SourceHostId, IReadOnlyDictionary<str
             var result = new Dictionary<string, CapturedPosition>();
             foreach (var (module, value) in cursors)
             {
-                if (module is not (AdDcModule.ModuleId or WorkstationsModule.ModuleId or FileAuditPolicy.ModuleId or NpsPolicy.Nps or NpsPolicy.Accounting)
+                if (module is not (AdDcModule.ModuleId or FilePacketQueue.HistoryModuleId or WorkstationsModule.ModuleId or FileAuditPolicy.ModuleId or NpsPolicy.Nps or NpsPolicy.Accounting)
                     || value is not JsonObject cursor || !JsonRead.TryString(cursor["generation"], out var generation)
                     || generation.Length is < 1 or > 512) throw new FormatException();
                 result[module] = new CapturedPosition(generation, Cursor.FromJson(cursor["cursor_after"]));

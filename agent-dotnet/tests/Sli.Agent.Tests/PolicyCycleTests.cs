@@ -1325,7 +1325,7 @@ public sealed class PolicyCycleTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, true, FilePacketQueue.HistoryModuleId)]
+    [InlineData(true, true, "sli.future-collector")]
     [InlineData(false, true, "sli.future-collector")]
     [InlineData(false, false, "sli.future-collector")]
     public async Task UnsupportedModuleDoesNotStopCollectionOrQueuedDelivery(bool live, bool reportModules, string moduleId)
@@ -1540,4 +1540,309 @@ public sealed class PolicyCycleTests : IDisposable
     [InlineData("{\"state\":\"unknown\"}")]
     [InlineData("{\"unexpected\":1}")]
     public void CollectionPolicyRejectsInvalidTypesAndUnknownKeys(string json) => Assert.Throws<AgentException>(() => CollectionControl.Parse(JsonNode.Parse(json)));
+
+    private sealed class TimeWindowEventLog
+    {
+        private readonly List<(long Id, string Channel, DateTimeOffset Time, string Xml)> _events = [];
+
+        public void Add(long id, string channel, DateTimeOffset time, int fillerLength = 0)
+        {
+            var filler = fillerLength > 0 ? new string('x', fillerLength) : "v";
+            var xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='Microsoft-Windows-Security-Auditing'/>"
+                + $"<EventID>4624</EventID><EventRecordID>{id}</EventRecordID><Channel>{channel}</Channel>"
+                + $"<Computer>dc.example.test</Computer><TimeCreated SystemTime='{Iso8601.Format(time)}'/></System>"
+                + $"<EventData><Data Name='A'>{filler}</Data></EventData></Event>";
+            _events.Add((id, channel, time, xml));
+        }
+
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit)
+        {
+            var hasBookmark = progress.Bookmark.Length > 0;
+            DateTimeOffset? since = !hasBookmark && progress.SinceUtc is not null ? Iso8601.ParseUtc(progress.SinceUtc) : null;
+            DateTimeOffset? before = progress.BeforeUtc is not null ? Iso8601.ParseUtc(progress.BeforeUtc) : null;
+            var rows = _events
+                .Where(ev => ev.Channel == channel
+                    && (progress.RecordId is not { } after || ev.Id > after)
+                    && (since is not { } from || ev.Time >= from)
+                    && (before is not { } to || ev.Time < to))
+                .OrderBy(ev => ev.Id)
+                .Take(limit)
+                .Select(ev => new EventRow(ev.Xml, $"bookmark-{ev.Id}", ev.Id))
+                .ToList();
+            return new SourceBatch(rows);
+        }
+    }
+
+    private void ConfigureDcWithHistory(string beforeUtc, object? initialHistoryHours = null, int liveHours = 1,
+        int intervalSeconds = 120, int batchSize = 32, int rateLimit = 100, long spoolMaxBytes = 67108864, bool twoChannels = false)
+    {
+        var channels = new JsonObject
+        {
+            ["Security"] = true,
+            ["System"] = twoChannels,
+            ["Directory Service"] = false,
+        };
+        var liveConfig = new JsonObject
+        {
+            ["source_name"] = "dc.example.test",
+            ["connect_address"] = "localhost",
+            ["batch_size"] = batchSize,
+            ["initial_read_hours"] = liveHours,
+            ["channels"] = channels.DeepClone(),
+        };
+        var historyConfig = new JsonObject
+        {
+            ["source_name"] = "dc.example.test",
+            ["connect_address"] = "localhost",
+            ["batch_size"] = batchSize,
+            ["history_before_utc"] = beforeUtc,
+            ["initial_read_hours"] = initialHistoryHours is int hours ? JsonValue.Create(hours) : JsonValue.Create("all"),
+            ["channels"] = channels.DeepClone(),
+        };
+        _assignment["collection_policy"] = new JsonObject
+        {
+            ["state"] = "active",
+            ["interval_seconds"] = intervalSeconds,
+            ["batch_size"] = batchSize,
+            ["rate_limit_per_minute"] = rateLimit,
+            ["spool_max_bytes"] = spoolMaxBytes,
+        };
+        _assignment["assigned_modules"] = new JsonArray(
+            new JsonObject { ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = liveConfig },
+            new JsonObject { ["module_id"] = FilePacketQueue.HistoryModuleId, ["enabled"] = true, ["config"] = historyConfig });
+    }
+
+    [Fact]
+    public async Task DcLiveAndHistoryCaptureNewEventsFirstThenOldEventsOnceEachUntilComplete()
+    {
+        var cutoff = Helpers.Now.AddHours(-1);
+        var log = new TimeWindowEventLog();
+        for (long i = 1; i <= 1000; i++)
+            log.Add(i, "Security", cutoff.AddHours(-2).AddSeconds(i));
+        for (long i = 1001; i <= 1005; i++)
+            log.Add(i, "Security", cutoff.AddMinutes(10).AddSeconds(i - 1000));
+        _source.ReadOverride = log.Read;
+        ConfigureDcWithHistory(Iso8601.Format(cutoff), initialHistoryHours: "all", liveHours: 1, rateLimit: 100, twoChannels: true);
+
+        var runtime = Runtime();
+        for (var cycle = 0; cycle < 400; cycle++)
+        {
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            Assert.False(status.DeliveryFailed);
+            if (!runtime.ContinueImmediately)
+            {
+                if (status.Pending == 0 && _requests.Any(r => r.Path == AgentHttpClient.PacketsPath
+                    && r.Body!["envelope"]!["module_id"]!.GetValue<string>() == FilePacketQueue.HistoryModuleId))
+                    break;
+                _clock.Now = _clock.Now.AddMinutes(1);
+            }
+        }
+
+        var packets = _requests.Where(r => r.Path == AgentHttpClient.PacketsPath).Select(r => SignedPacket.FromJson(r.Body)).ToList();
+        var livePackets = packets.Where(p => p.Envelope.ModuleId == AdDcModule.ModuleId).ToList();
+        var historyPackets = packets.Where(p => p.Envelope.ModuleId == FilePacketQueue.HistoryModuleId).ToList();
+
+        Assert.NotEmpty(livePackets);
+        Assert.NotEmpty(historyPackets);
+        // The 5 new events are in the very first delivered packet before any history packet.
+        Assert.Equal(AdDcModule.ModuleId, packets[0].Envelope.ModuleId);
+        var firstRecords = packets[0].Payload["records"]!.AsArray().Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        Assert.Equal([1001L, 1002L, 1003L, 1004L, 1005L], firstRecords);
+
+        // Every event 1..1005 is captured exactly once across live and history.
+        var liveIds = livePackets.SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        var historyIds = historyPackets.SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        Assert.Equal(Enumerable.Range(1001, 5).Select(i => (long)i), liveIds);
+        Assert.Equal(Enumerable.Range(1, 1000).Select(i => (long)i), historyIds);
+
+        // Sequences are contiguous and independent per module.
+        Assert.Equal(Enumerable.Range(1, livePackets.Count).Select(i => (long)i), livePackets.Select(p => p.Envelope.Sequence));
+        Assert.Equal(Enumerable.Range(1, historyPackets.Count).Select(i => (long)i), historyPackets.Select(p => p.Envelope.Sequence));
+
+        // Final history cursor marks every enabled channel complete, and another cycle produces no more history packets.
+        var finalCursor = DcCursor.Parse(historyPackets[^1].Envelope.CursorAfter);
+        Assert.True(finalCursor.Progress["Security"].Complete);
+        Assert.True(finalCursor.Progress["System"].Complete);
+        Assert.False(runtime.ContinueImmediately);
+
+        var historyBefore = historyPackets.Count;
+        _clock.Now = _clock.Now.AddSeconds(runtime.IntervalSeconds);
+        var afterComplete = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(afterComplete.ErrorCode);
+        await runtime.RunCycleAsync(CancellationToken.None);
+        var historyAfter = _requests.Count(r => r.Path == AgentHttpClient.PacketsPath
+            && r.Body!["envelope"]!["module_id"]!.GetValue<string>() == FilePacketQueue.HistoryModuleId);
+        Assert.Equal(historyBefore, historyAfter);
+    }
+
+    [Fact]
+    public async Task DcLiveBurstDuringHistoryPausesHistoryUntilLiveIsDrainedThenResumes()
+    {
+        var cutoff = Helpers.Now.AddHours(-1);
+        var log = new TimeWindowEventLog();
+        for (long i = 1; i <= 40; i++)
+            log.Add(i, "Security", cutoff.AddHours(-2).AddSeconds(i));
+        log.Add(41, "Security", cutoff.AddMinutes(5));
+        _source.ReadOverride = log.Read;
+        ConfigureDcWithHistory(Iso8601.Format(cutoff), initialHistoryHours: "all", liveHours: 1, intervalSeconds: 60, batchSize: 4, rateLimit: 200);
+
+        var runtime = Runtime();
+        // Cycle 1: live captures event 41 (not saturated), history captures 4 packets (events 1..16).
+        Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+        // Cycle 2: delivers live(41) + history(1..16), captures history(17..32).
+        Assert.Null((await runtime.RunCycleAsync(CancellationToken.None)).ErrorCode);
+
+        // Inject a live burst of 40 new events (batch_size=4 => multiple live cycles to drain).
+        for (long i = 42; i <= 81; i++)
+            log.Add(i, "Security", cutoff.AddMinutes(10).AddSeconds(i));
+        _clock.Now = _clock.Now.AddSeconds(runtime.IntervalSeconds);
+
+        // First burst cycle: delivers previous history packets, then live captures 4 packets (42..57) with DcCatchUpPending=true.
+        // History must capture nothing while live is draining.
+        var burstCycle1 = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(burstCycle1.ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+        var historyDeliveredBeforeBurstDrain = _requests.Count(r => r.Path == AgentHttpClient.PacketsPath
+            && r.Body!["envelope"]!["module_id"]!.GetValue<string>() == FilePacketQueue.HistoryModuleId);
+        Assert.Equal(8, historyDeliveredBeforeBurstDrain); // 1..32 delivered before live burst took over
+
+        // Next cycle: delivers live burst packets (42..57), live still draining (58..73), still zero new history packets.
+        var burstCycle2 = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(burstCycle2.ErrorCode);
+        Assert.True(runtime.ContinueImmediately);
+        Assert.Equal(8, _requests.Count(r => r.Path == AgentHttpClient.PacketsPath
+            && r.Body!["envelope"]!["module_id"]!.GetValue<string>() == FilePacketQueue.HistoryModuleId));
+
+        // Finish draining live and the remaining history (33..40 + completion).
+        for (var i = 0; i < 20; i++)
+        {
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            if (!runtime.ContinueImmediately && status.Pending == 0) break;
+        }
+
+        var packets = _requests.Where(r => r.Path == AgentHttpClient.PacketsPath).Select(r => SignedPacket.FromJson(r.Body)).ToList();
+        var liveIds = packets.Where(p => p.Envelope.ModuleId == AdDcModule.ModuleId)
+            .SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        var historyIds = packets.Where(p => p.Envelope.ModuleId == FilePacketQueue.HistoryModuleId)
+            .SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+
+        Assert.Equal(Enumerable.Range(41, 41).Select(i => (long)i), liveIds);
+        Assert.Equal(Enumerable.Range(1, 40).Select(i => (long)i), historyIds);
+
+        // Verify no history packet was delivered between the start of the live burst and its end.
+        var burstStart = packets.FindIndex(p => p.Envelope.ModuleId == AdDcModule.ModuleId
+            && p.Payload["records"]!.AsArray().Any(r => r!["record_id"]!.GetValue<long>() == 42));
+        var burstEnd = packets.FindIndex(p => p.Envelope.ModuleId == AdDcModule.ModuleId
+            && p.Payload["records"]!.AsArray().Any(r => r!["record_id"]!.GetValue<long>() == 81));
+        Assert.True(burstStart >= 0 && burstEnd > burstStart);
+        Assert.All(packets.Skip(burstStart).Take(burstEnd - burstStart + 1),
+            p => Assert.Equal(AdDcModule.ModuleId, p.Envelope.ModuleId));
+    }
+
+    [Fact]
+    public async Task DcHistoryRestartInTheMiddleContinuesWithoutLossOrRepeats()
+    {
+        var cutoff = Helpers.Now.AddHours(-1);
+        var log = new TimeWindowEventLog();
+        for (long i = 1; i <= 40; i++)
+            log.Add(i, "Security", cutoff.AddHours(-2).AddSeconds(i));
+        log.Add(41, "Security", cutoff.AddMinutes(5));
+        _source.ReadOverride = log.Read;
+        ConfigureDcWithHistory(Iso8601.Format(cutoff), initialHistoryHours: "all", liveHours: 1, rateLimit: 200);
+
+        // Run two cycles so half of history is captured/delivered.
+        Assert.Null((await Runtime().RunCycleAsync(CancellationToken.None)).ErrorCode);
+        Assert.Null((await Runtime().RunCycleAsync(CancellationToken.None)).ErrorCode);
+
+        // Simulate process restart in the middle of history.
+        _runtime!.Dispose();
+        _runtime = null;
+
+        var restarted = Runtime();
+        for (var i = 0; i < 30; i++)
+        {
+            var status = await restarted.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            if (!restarted.ContinueImmediately && status.Pending == 0) break;
+        }
+
+        var packets = _requests.Where(r => r.Path == AgentHttpClient.PacketsPath).Select(r => SignedPacket.FromJson(r.Body)).ToList();
+        var livePackets = packets.Where(p => p.Envelope.ModuleId == AdDcModule.ModuleId).ToList();
+        var historyPackets = packets.Where(p => p.Envelope.ModuleId == FilePacketQueue.HistoryModuleId).ToList();
+        var historyIds = historyPackets.SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        var liveIds = livePackets.SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+
+        Assert.Equal([41L], liveIds);
+        Assert.Equal(Enumerable.Range(1, 40).Select(i => (long)i), historyIds);
+        Assert.Equal(Enumerable.Range(1, livePackets.Count).Select(i => (long)i), livePackets.Select(p => p.Envelope.Sequence));
+        Assert.Equal(Enumerable.Range(1, historyPackets.Count).Select(i => (long)i), historyPackets.Select(p => p.Envelope.Sequence));
+    }
+
+    [Fact]
+    public async Task DcHistoryYieldsWhenDiskQueueIsFullAndLiveIsNotLost()
+    {
+        var cutoff = Helpers.Now.AddHours(-1);
+        var log = new TimeWindowEventLog();
+        for (long i = 1; i <= 12; i++)
+            log.Add(i, "Security", cutoff.AddHours(-2).AddSeconds(i), fillerLength: 8000);
+        log.Add(13, "Security", cutoff.AddMinutes(5), fillerLength: 8000);
+        _source.ReadOverride = log.Read;
+        // Minimum spool (64 KiB) holds the live packet (~18 KiB) and at most 1-2 large history packets.
+        ConfigureDcWithHistory(Iso8601.Format(cutoff), initialHistoryHours: "all", liveHours: 1, rateLimit: 200, spoolMaxBytes: 65536);
+
+        var runtime = Runtime();
+        var first = await runtime.RunCycleAsync(CancellationToken.None);
+        Assert.Null(first.ErrorCode);
+        Assert.False(first.DeliveryFailed);
+        Assert.True(first.Captured >= 1);
+        Assert.True(runtime.ContinueImmediately);
+
+        for (var i = 0; i < 30; i++)
+        {
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            if (!runtime.ContinueImmediately && status.Pending == 0) break;
+        }
+
+        var packets = _requests.Where(r => r.Path == AgentHttpClient.PacketsPath).Select(r => SignedPacket.FromJson(r.Body)).ToList();
+        Assert.Equal(AdDcModule.ModuleId, packets[0].Envelope.ModuleId);
+        var liveIds = packets.Where(p => p.Envelope.ModuleId == AdDcModule.ModuleId)
+            .SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        var historyIds = packets.Where(p => p.Envelope.ModuleId == FilePacketQueue.HistoryModuleId)
+            .SelectMany(p => p.Payload["records"]!.AsArray()).Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
+        Assert.Equal([13L], liveIds);
+        Assert.Equal(Enumerable.Range(1, 12).Select(i => (long)i), historyIds);
+    }
+
+    [Fact]
+    public async Task InvalidDcHistoryConfigAllowsLiveCollectionAndReportsHistoryModuleError()
+    {
+        ConfigureSingleRecordAdCapture();
+        _assignment[AgentPolicy.ModuleReportingSupported] = true;
+        _assignment["assigned_modules"]!.AsArray().Add(new JsonObject
+        {
+            ["module_id"] = FilePacketQueue.HistoryModuleId,
+            ["enabled"] = true,
+            ["config"] = new JsonObject
+            {
+                ["source_name"] = "dc.example.test",
+                ["connect_address"] = "localhost",
+                ["history_before_utc"] = "not-utc",
+            },
+        });
+
+        var cycle = await Runtime().RunCycleAsync(CancellationToken.None);
+        Assert.Null(cycle.ErrorCode);
+        Assert.False(cycle.DeliveryFailed);
+        Assert.True(cycle.CollectionActive);
+        Assert.Equal(1, cycle.Captured);
+
+        var status = JsonNode.Parse(File.ReadAllText(Path.Combine(_options.StateDir, "status.json")))!;
+        Assert.Equal("agent_ad_dc_config_invalid", status["module_errors"]?[FilePacketQueue.HistoryModuleId]?.GetValue<string>());
+        var report = Assert.Single(_requests, r => r.Path == "/api/v1/agent/policy-report").Body!;
+        Assert.Equal("agent_ad_dc_config_invalid", report["module_errors"]?[FilePacketQueue.HistoryModuleId]?.GetValue<string>());
+        Assert.Contains(report["supported_modules"]!.AsArray(), item => item?.ToString() == FilePacketQueue.HistoryModuleId);
+    }
 }

@@ -98,11 +98,13 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     private const string HeartbeatModuleId = "sli.heartbeat";
     private static readonly string[] SupportedModules =
     [
-        HeartbeatModuleId, AdDcModule.ModuleId, WorkstationsModule.ModuleId, SnapshotPolicy.Ad, SnapshotPolicy.Gpo,
+        HeartbeatModuleId, AdDcModule.ModuleId, FilePacketQueue.HistoryModuleId, WorkstationsModule.ModuleId, SnapshotPolicy.Ad, SnapshotPolicy.Gpo,
         FileAuditPolicy.ModuleId, NpsPolicy.Nps, NpsPolicy.Accounting,
     ];
 
+    public JsonObject? AdDcHistory { get; init; }
     public IReadOnlyList<string> UnsupportedModules { get; init; } = [];
+    public IReadOnlyDictionary<string, string> ModuleConfigErrors { get; init; } = new Dictionary<string, string>();
     public IReadOnlyDictionary<string, SnapshotPolicy> Snapshots { get; init; } = new Dictionary<string, SnapshotPolicy>();
     public FileAuditPolicy? FileAudit { get; init; }
     public JsonObject? FileAuditRequest { get; init; }
@@ -170,7 +172,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         if (control.WorkstationAuditGroups is not null && !supportsWorkstationAudit)
             throw new AgentException("agent_collection_policy_invalid");
         if (body["assigned_modules"] is not JsonArray modules || modules.Count > 64) throw new AgentException("agent_module_config_invalid");
-        JsonObject? dc = null, workstation = null;
+        JsonObject? dc = null, dcHistoryRaw = null, workstation = null;
         FileAuditPolicy? fileAudit = null;
         var snapshots = new Dictionary<string, SnapshotPolicy>();
         var nps = new Dictionary<string, NpsPolicy>();
@@ -203,6 +205,10 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 dc = config;
             }
+            else if (moduleId == FilePacketQueue.HistoryModuleId)
+            {
+                dcHistoryRaw = config;
+            }
             else if (moduleId == WorkstationsModule.ModuleId)
             {
                 var parsed = WorkstationPolicy.Parse(config);
@@ -226,6 +232,21 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             else throw new AgentException(UnsupportedModuleCode);
         }
         if (dc is not null && workstation is not null) throw new AgentException("agent_channel_owner_conflict");
+        JsonObject? dcHistory = null;
+        var configErrors = new Dictionary<string, string>();
+        if (dc is not null && dcHistoryRaw is not null)
+        {
+            try
+            {
+                var parsed = AdDcConfig.ParseHistory(dcHistoryRaw, catalog);
+                dcHistoryRaw["batch_size"] = Math.Min(Math.Min(parsed.BatchSize, control.BatchSize), AdDcConfig.HistoryMaxBatchSize);
+                dcHistory = dcHistoryRaw;
+            }
+            catch (AgentException exception)
+            {
+                configErrors[FilePacketQueue.HistoryModuleId] = exception.Code;
+            }
+        }
         if (firewallPlan && !(supportsDcAudit || supportsWorkstationAudit)
             || firewallSelection is not null && (!Guid.TryParseExact(agentId, "D", out var registration) || registration == Guid.Empty)
             || firewallSelection is { Length: > 0 } && !(dc is not null && firewall || workstation is not null && supportsWorkstationAudit))
@@ -258,7 +279,8 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 : [],
             DcPatchReportV1 = supportsDcAudit && body["dc_patch_report_v1"] is JsonValue patch
                 && patch.TryGetValue<bool>(out var supportsPatch) && supportsPatch,
-            Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
+            Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, AdDcHistory = dcHistory,
+            UnsupportedModules = unsupported, ModuleConfigErrors = configErrors,
             FileAuditActivity = body["file_audit_activity"] is JsonValue activity
                 && activity.TryGetValue<bool>(out var enabledActivity) && enabledActivity,
             FileAuditRetryPagedApply = body["file_audit_retry_paged_apply"] is JsonValue retryApply
@@ -281,6 +303,11 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         return body;
     }
 
-    public JsonObject ModuleErrors() => new(UnsupportedModules.Select(module =>
-        KeyValuePair.Create(module, (JsonNode?)JsonValue.Create(UnsupportedModuleCode))));
+    public JsonObject ModuleErrors()
+    {
+        var errors = new JsonObject();
+        foreach (var module in UnsupportedModules) errors[module] = UnsupportedModuleCode;
+        foreach (var (module, code) in ModuleConfigErrors) errors[module] = code;
+        return errors;
+    }
 }
