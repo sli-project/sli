@@ -67,6 +67,8 @@ MESSAGES = {
     'native_setup_storage_conflict': 'The requested storage differs from the prepared volume. Rerun with the original storage settings.',
     'native_install_interrupted_requires_recovery': 'Automatic continuation is unsafe: the initial registry is incomplete, the owner is activated, or the saved installation does not match. Preserve data and state files. Run sudo journalctl -t sli-setup -u sli-ready.service -u sli-health.service -n 80 --no-pager for diagnosis; manual recovery is required, not a database reset.',
     'native_setup_not_staged': 'No beta release is staged. Install the complete matching deb kit with apt, then run sudo sli-setup.',
+    'native_reuse_previous_version_required': 'The retained data belongs to another SLI version. Install that version first, then upgrade.',
+    'native_removed_units_untrusted': 'The saved SLI service files were changed. Nothing was modified; check /var/lib/sli/state/removed-units.',
     'native_reuse_installation_required': 'Retained SLI installation is incomplete. Preserve databases, secrets and registry; restore the missing configuration/recovery / Сохранённая установка SLI неполная. Сохраните БД, секреты и registry; восстановите недостающие настройки/recovery.',
     'native_setup_secrets_failed': 'TLS or agent certificate creation failed. Check journalctl -t sli-setup and protected directory permissions; do not delete existing keys.',
     'native_agents_secrets_missing': 'Agent certificates are missing. Run sudo sli-setup to generate the initial CA, or restore the complete protected issuer bundle.',

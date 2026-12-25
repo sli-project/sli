@@ -535,3 +535,177 @@ def test_unprivileged_user_can_read_installed_helper_under_umask_077(tmp_path, m
     code = ('import os; os.setgroups([]); os.setgid(65534); os.setuid(65534); '
             'assert open("usr/lib/sli/native_host.py").read() == "# readable helper\\n"')
     subprocess.run([sys.executable, '-I', '-c', code], cwd=tmp_path, check=True)
+
+
+def _setup_removed_units(machine, monkeypatch, *, directory="/var/lib/sli-db", backup_mount=False):
+    def ensure_dir(path, mode=0o755):
+        missing = []
+        cursor = path
+        while cursor != machine.root and not cursor.exists():
+            missing.append(cursor)
+            cursor = cursor.parent
+        for item in reversed(missing):
+            item.mkdir(mode=mode)
+            item.chmod(mode)
+
+    def write_file(path, text, mode=0o644, dir_mode=0o755):
+        ensure_dir(path.parent, dir_mode)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(mode)
+
+    write_file(
+        machine.path(host.STATE + "/host-prepared.json"),
+        json.dumps({"version": 1, "mount": host.MOUNT, "uuid": None,
+                    "storage_mode": "directory", "directory": directory,
+                    "filesystem_uuid": DB_UUID}, sort_keys=True) + "\n",
+        mode=0o600, dir_mode=0o700,
+    )
+    write_file(machine.path("/etc/postgresql-common/createcluster.conf"), "create_main_cluster = false\n")
+    source = machine.path(directory)
+    write_file(source / "pgdata/18/main/PG_VERSION", "18\n")
+
+    archive = machine.path(host.STATE + "/removed-units/tmp-archive")
+    local_units = {
+        "sli-postgresql.service": host.units()["sli-postgresql.service"],
+        "sli-bootstrap-pg.service": host.units()["sli-bootstrap-pg.service"],
+        host.MOUNT_UNIT: host.directory_mount_unit(directory),
+        "sli-backup.timer.d/50-sli-settings.conf": (
+            "[Timer]\nOnCalendar=\nOnCalendar=*-*-* 03:00:00\nRandomizedDelaySec=0\nAccuracySec=1s\n"
+        ),
+    }
+    if backup_mount:
+        local_units["var-backups-sli.mount"] = (
+            "[Unit]\nDescription=SLI backup volume\n[Mount]\nWhat=/mnt/backups\n"
+            "Where=/var/backups/sli\nType=none\nOptions=bind\n"
+        )
+    vendor_units = {
+        "sli-ready.service": "[Unit]\nDescription=SLI ready\n",
+        "sli.target": "[Unit]\nDescription=SLI platform\n",
+        "sli-backup.timer": "[Unit]\nDescription=SLI backup timer\n",
+    }
+    for rel, body in local_units.items():
+        write_file(archive / "local" / rel, body, mode=0o644, dir_mode=0o700)
+    for rel, body in vendor_units.items():
+        write_file(archive / "vendor" / rel, body, mode=0o644, dir_mode=0o700)
+
+    state = {"mounted": False}
+    original_run = host.run
+
+    def fake_run(argv, **kw):
+        result = original_run(argv, **kw)
+        if argv == ["systemctl", "start", host.MOUNT_UNIT]:
+            state["mounted"] = True
+        return result
+
+    monkeypatch.setattr(host, "run", fake_run)
+    monkeypatch.setattr(
+        machine, "backup_mounted",
+        lambda src, dst: state["mounted"] and dst.is_dir() and src == source and dst == machine.path(host.MOUNT),
+    )
+    return SimpleNamespace(source=source, archive=archive, local_units=local_units,
+                           vendor_units=vendor_units, state=state)
+
+
+def test_restore_removed_units_restores_archive_and_starts_mount_last(machine, monkeypatch):
+    ctx = _setup_removed_units(machine, monkeypatch, backup_mount=True)
+    packaged = machine.path("/usr/lib/systemd/system/sli-ready.service")
+    packaged.parent.mkdir(parents=True, exist_ok=True)
+    packaged.write_text("# owned by newly installed package\n")
+    packaged.chmod(0o644)
+
+    backup_checked = []
+    monkeypatch.setattr(machine, "require_backup_mount", lambda: backup_checked.append(True))
+
+    written = []
+    original_write = machine.write
+
+    def record_write(name, body, mode=0o640, group_name="root"):
+        written.append(name)
+        return original_write(name, body, mode, group_name)
+
+    monkeypatch.setattr(machine, "write", record_write)
+
+    assert machine.restore_removed_units() is True
+    for rel, body in ctx.local_units.items():
+        target = machine.path(host.SYSTEMD_DIRECTORY + "/" + rel)
+        assert target.read_text() == body
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert packaged.read_text() == "# owned by newly installed package\n"
+    for rel in ("sli.target", "sli-backup.timer"):
+        target = machine.path("/usr/lib/systemd/system/" + rel)
+        assert target.read_text() == ctx.vendor_units[rel]
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert written[-2] == host.SYSTEMD_DIRECTORY + "/sli-postgresql.service"
+    assert written[-1] == host.SYSTEMD_DIRECTORY + "/" + host.MOUNT_UNIT
+    commands = [argv for argv, _ in machine.calls]
+    reload_idx = commands.index(["systemctl", "daemon-reload"])
+    mount_idx = commands.index(["systemctl", "start", host.MOUNT_UNIT])
+    backup_idx = commands.index(["systemctl", "start", "var-backups-sli.mount"])
+    assert reload_idx < mount_idx < backup_idx
+    assert backup_checked == [True]
+    assert (ctx.archive / "local/sli-postgresql.service").is_file()
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("wrong_mount_unit", "native_removed_units_untrusted"),
+    ("missing_pg_version", "native_database_mount_mismatch"),
+    ("foreign_mount_target", "native_existing_database"),
+    ("symlink_in_archive", "native_removed_units_untrusted"),
+])
+def test_restore_removed_units_refuses_unsafe_storage_or_archive(machine, monkeypatch, case, expected):
+    ctx = _setup_removed_units(machine, monkeypatch)
+    if case == "wrong_mount_unit":
+        (ctx.archive / "local" / host.MOUNT_UNIT).write_text(host.directory_mount_unit("/mnt/other"))
+    elif case == "missing_pg_version":
+        (ctx.source / "pgdata/18/main/PG_VERSION").unlink()
+    elif case == "foreign_mount_target":
+        mount_dir = machine.path(host.MOUNT)
+        mount_dir.mkdir(parents=True)
+        (mount_dir / "foreign").write_text("occupied\n")
+    else:
+        (ctx.archive / "local/sli-link.service").symlink_to(ctx.archive / "local/sli-postgresql.service")
+
+    with pytest.raises(host.HostError, match=expected):
+        machine.restore_removed_units()
+    systemd = machine.path(host.SYSTEMD_DIRECTORY)
+    assert not systemd.exists() or list(systemd.rglob("*")) == []
+
+
+def test_restore_removed_units_never_overwrites_conflicting_local_unit(machine, monkeypatch):
+    _setup_removed_units(machine, monkeypatch)
+    existing = machine.path(host.SYSTEMD_DIRECTORY + "/sli-bootstrap-pg.service")
+    existing.parent.mkdir(parents=True)
+    existing.write_text("# local administrator unit\n")
+    existing.chmod(0o644)
+
+    with pytest.raises(host.GuardError, match="native_existing_configuration_conflict"):
+        machine.restore_removed_units()
+    assert existing.read_text() == "# local administrator unit\n"
+
+
+def test_restore_removed_units_ignores_old_archive_when_units_present(machine, monkeypatch):
+    ctx = _setup_removed_units(machine, monkeypatch)
+    (ctx.archive / "local/sli-postgresql.service").write_text("# older archived unit\n")
+    (ctx.archive / "local" / host.MOUNT_UNIT).write_text(host.directory_mount_unit("/mnt/other"))
+    machine.write(host.SYSTEMD_DIRECTORY + "/sli-postgresql.service", host.units()["sli-postgresql.service"], 0o644)
+    machine.write(host.SYSTEMD_DIRECTORY + "/" + host.MOUNT_UNIT, host.directory_mount_unit("/var/lib/sli-db"), 0o644)
+    machine.calls.clear()
+    monkeypatch.setattr(machine, "write", lambda *a, **kw: pytest.fail("must not write when units are present"))
+
+    assert machine.restore_removed_units() is False
+    assert machine.calls == []
+
+
+def test_restore_removed_units_succeeds_on_retry_after_interruption(machine, monkeypatch):
+    ctx = _setup_removed_units(machine, monkeypatch)
+    # Simulate an interruption partway through writing the restored files.
+    for rel in ("sli-bootstrap-pg.service", "sli-backup.timer.d/50-sli-settings.conf"):
+        machine.write(host.SYSTEMD_DIRECTORY + "/" + rel, ctx.local_units[rel], 0o644)
+
+    assert machine.restore_removed_units() is True
+    for rel, body in ctx.local_units.items():
+        target = machine.path(host.SYSTEMD_DIRECTORY + "/" + rel)
+        assert target.read_text() == body
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert ctx.state["mounted"] is True
+    assert machine.restore_removed_units() is False
