@@ -36,9 +36,9 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         return row?.Id == 4624 ? row.ToXml() : null;
     }
 
-    private static (AgentShutdownStop.NeighbourRecord? Before, AgentShutdownStop.NeighbourRecord? After) FindShutdownNeighbours(long recordId) =>
-        (ReadShutdownNeighbour(AgentShutdownStop.BeforeQuery(recordId), reverse: true),
-         ReadShutdownNeighbour(AgentShutdownStop.AfterQuery(recordId), reverse: false));
+    private static (AgentShutdownStop.NeighbourRecord? Before, AgentShutdownStop.NeighbourRecord? After) FindShutdownNeighbours(long recordId, DateTimeOffset stopTimeUtc) =>
+        (ReadShutdownNeighbour(AgentShutdownStop.BeforeQuery(recordId, stopTimeUtc), reverse: true),
+         ReadShutdownNeighbour(AgentShutdownStop.AfterQuery(recordId, stopTimeUtc), reverse: false));
 
     private static AgentShutdownStop.NeighbourRecord? ReadShutdownNeighbour(string query, bool reverse)
     {

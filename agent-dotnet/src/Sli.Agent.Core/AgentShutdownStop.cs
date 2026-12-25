@@ -16,6 +16,7 @@ public static class AgentShutdownStop
     public const int ServiceStateEventId = 7036;
     public const string User32Provider = "User32";
     public const string EventLogProvider = "EventLog";
+    public static readonly TimeSpan MaxRequestToStop = TimeSpan.FromMinutes(60);
     public static readonly TimeSpan MaxStopToLogStop = TimeSpan.FromSeconds(60);
 
     private static readonly XNamespace Ns = EventXml.Namespace;
@@ -23,13 +24,13 @@ public static class AgentShutdownStop
     public sealed record StopRecord(long RecordId, DateTimeOffset TimeUtc);
     public sealed record NeighbourRecord(int EventId, string? Provider, long RecordId, DateTimeOffset TimeUtc);
 
-    public static string BeforeQuery(long recordId) =>
+    public static string BeforeQuery(long recordId, DateTimeOffset stopTimeUtc) =>
         FormattableString.Invariant(
-            $"*[System[EventRecordID < {recordId} and (EventID=1074 or EventID=1075 or EventID=6005 or EventID=6006)]]");
+            $"*[System[EventRecordID < {recordId} and TimeCreated[@SystemTime >= '{(stopTimeUtc - MaxRequestToStop).UtcDateTime:O}' and @SystemTime <= '{stopTimeUtc.UtcDateTime:O}'] and (EventID=1074 or EventID=1075 or EventID=6005 or EventID=6006)]]");
 
-    public static string AfterQuery(long recordId) =>
+    public static string AfterQuery(long recordId, DateTimeOffset stopTimeUtc) =>
         FormattableString.Invariant(
-            $"*[System[EventRecordID > {recordId} and (EventID=1074 or EventID=1075 or EventID=6005 or EventID=6006)]]");
+            $"*[System[EventRecordID > {recordId} and TimeCreated[@SystemTime >= '{stopTimeUtc.UtcDateTime:O}' and @SystemTime <= '{(stopTimeUtc + MaxStopToLogStop).UtcDateTime:O}'] and (EventID=1074 or EventID=1075 or EventID=6005 or EventID=6006)]]");
 
     public static bool IsWindowsShutdown(StopRecord stop, NeighbourRecord? before, NeighbourRecord? after)
     {
@@ -40,11 +41,14 @@ public static class AgentShutdownStop
             return false;
         if (after.EventId != 6006 || !string.Equals(after.Provider, EventLogProvider, StringComparison.OrdinalIgnoreCase))
             return false;
-        var delta = after.TimeUtc >= stop.TimeUtc ? after.TimeUtc - stop.TimeUtc : stop.TimeUtc - after.TimeUtc;
-        return delta <= MaxStopToLogStop;
+        if (before.TimeUtc > stop.TimeUtc || stop.TimeUtc - before.TimeUtc > MaxRequestToStop)
+            return false;
+        if (after.TimeUtc < stop.TimeUtc || after.TimeUtc - stop.TimeUtc > MaxStopToLogStop)
+            return false;
+        return true;
     }
 
-    public static string MarkXml(string xml, Func<long, (NeighbourRecord? Before, NeighbourRecord? After)> lookup)
+    public static string MarkXml(string xml, Func<long, DateTimeOffset, (NeighbourRecord? Before, NeighbourRecord? After)> lookup)
     {
         if (string.IsNullOrEmpty(xml)) return xml;
         string text = xml.StartsWith('\uFEFF') ? xml[1..] : xml;
@@ -90,12 +94,15 @@ public static class AgentShutdownStop
         string? timeText = (string?)system.Element(Ns + "TimeCreated")?.Attribute("SystemTime");
         if (!PythonIsoDateTime.TryParse(timeText, out var parsedTime) || !parsedTime.IsAware || !parsedTime.TryToUtc(out var stopTime))
             return CleanXml();
+        if (DateTimeOffset.TryParse(timeText, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var exactTime)
+            && Math.Abs(exactTime.UtcTicks - stopTime.UtcTicks) < 10)
+            stopTime = exactTime;
 
         NeighbourRecord? before;
         NeighbourRecord? after;
         try
         {
-            (before, after) = lookup(recordId);
+            (before, after) = lookup(recordId, stopTime);
         }
         catch
         {

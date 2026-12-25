@@ -112,18 +112,84 @@ public sealed class AgentShutdownStopTests
     }
 
     [Fact]
-    public void Backwards_clock_after_restart_still_matches_when_record_numbers_are_in_order()
+    public void Request_age_boundaries_are_enforced_inclusively_at_60_minutes()
+    {
+        var stop = new AgentShutdownStop.StopRecord(101, MeasuredStop);
+        var after = Event(6006, "EventLog", 102, Measured6006);
+
+        Assert.True(AgentShutdownStop.IsWindowsShutdown(stop,
+            Event(1074, "User32", 100, MeasuredStop.AddMinutes(-60)), after));
+        Assert.False(AgentShutdownStop.IsWindowsShutdown(stop,
+            Event(1074, "User32", 100, MeasuredStop.AddMinutes(-60).AddSeconds(-1)), after));
+        Assert.True(AgentShutdownStop.IsWindowsShutdown(stop,
+            Event(1074, "User32", 100, MeasuredStop), after));
+        Assert.False(AgentShutdownStop.IsWindowsShutdown(stop,
+            Event(1074, "User32", 100, MeasuredStop.AddSeconds(1)), after));
+
+        // MarkXml reflects the same exact 60-minute and 60-second bounds.
+        string xml = Build7036Xml(101, MeasuredStop,
+            "<EventData><Data Name='param1'>SLIAgentNet</Data><Data Name='param2'>stopped</Data></EventData>");
+        Assert.Single(FindShutdownNodes(EventXml.ParseBounded(AgentShutdownStop.MarkXml(xml,
+            (_, _) => (Event(1074, "User32", 100, MeasuredStop.AddMinutes(-60)), after)))));
+        Assert.Empty(FindShutdownNodes(EventXml.ParseBounded(AgentShutdownStop.MarkXml(xml,
+            (_, _) => (Event(1074, "User32", 100, MeasuredStop.AddMinutes(-60).AddSeconds(-1)), after)))));
+        Assert.Empty(FindShutdownNodes(EventXml.ParseBounded(AgentShutdownStop.MarkXml(xml,
+            (_, _) => (Event(1074, "User32", 100, MeasuredStop.AddSeconds(1)), after)))));
+    }
+
+    [Fact]
+    public void Stop_to_log_stop_boundaries_are_enforced_inclusively_at_60_seconds()
+    {
+        var stop = new AgentShutdownStop.StopRecord(101, MeasuredStop);
+        var before = Event(1074, "User32", 100, Measured1074);
+
+        Assert.True(AgentShutdownStop.IsWindowsShutdown(stop, before,
+            Event(6006, "EventLog", 102, MeasuredStop.AddSeconds(60))));
+        Assert.False(AgentShutdownStop.IsWindowsShutdown(stop, before,
+            Event(6006, "EventLog", 102, MeasuredStop.AddSeconds(61))));
+        Assert.True(AgentShutdownStop.IsWindowsShutdown(stop, before,
+            Event(6006, "EventLog", 102, MeasuredStop)));
+
+        string xml = Build7036Xml(101, MeasuredStop,
+            "<EventData><Data Name='param1'>SLIAgentNet</Data><Data Name='param2'>stopped</Data></EventData>");
+        Assert.Single(FindShutdownNodes(EventXml.ParseBounded(AgentShutdownStop.MarkXml(xml,
+            (_, _) => (before, Event(6006, "EventLog", 102, MeasuredStop.AddSeconds(60)))))));
+        Assert.Empty(FindShutdownNodes(EventXml.ParseBounded(AgentShutdownStop.MarkXml(xml,
+            (_, _) => (before, Event(6006, "EventLog", 102, MeasuredStop.AddSeconds(61)))))));
+    }
+
+    [Fact]
+    public void Unfinished_restart_from_morning_does_not_hide_evening_manual_stop()
+    {
+        var requestedAt = DateTimeOffset.Parse("2026-12-24T08:00:00Z");
+        var stoppedAt = DateTimeOffset.Parse("2026-12-24T18:00:00Z");
+        var logStoppedAt = DateTimeOffset.Parse("2026-12-24T18:00:30Z");
+
+        Assert.False(AgentShutdownStop.IsWindowsShutdown(
+            new AgentShutdownStop.StopRecord(101, stoppedAt),
+            Event(1074, "User32", 100, requestedAt),
+            Event(6006, "EventLog", 102, logStoppedAt)));
+
+        string xml = Build7036Xml(101, stoppedAt,
+            "<EventData><Data Name='param1'>SLIAgentNet</Data><Data Name='param2'>stopped</Data></EventData>");
+        string result = AgentShutdownStop.MarkXml(xml,
+            (_, _) => (Event(1074, "User32", 100, requestedAt), Event(6006, "EventLog", 102, logStoppedAt)));
+        Assert.Empty(FindShutdownNodes(EventXml.ParseBounded(result)));
+    }
+
+    [Fact]
+    public void Backwards_clock_and_out_of_order_records_are_not_windows_shutdown()
     {
         // Clock moved back by 3 hours between 1074 and the stop/6006 pair.
         var shiftedStop = MeasuredStop.AddHours(-3);
         var shifted6006 = Measured6006.AddHours(-3);
-        Assert.True(AgentShutdownStop.IsWindowsShutdown(
+        Assert.False(AgentShutdownStop.IsWindowsShutdown(
             new AgentShutdownStop.StopRecord(101, shiftedStop),
             Event(1074, "User32", 100, Measured1074),
             Event(6006, "EventLog", 102, shifted6006)));
 
         // Clock stepped backwards slightly between 7036 and 6006 (within 60 s).
-        Assert.True(AgentShutdownStop.IsWindowsShutdown(
+        Assert.False(AgentShutdownStop.IsWindowsShutdown(
             new AgentShutdownStop.StopRecord(101, MeasuredStop),
             Event(1074, "User32", 100, Measured1074),
             Event(6006, "EventLog", 102, MeasuredStop.AddSeconds(-2))));
@@ -140,6 +206,37 @@ public sealed class AgentShutdownStopTests
     }
 
     [Theory]
+    [InlineData("2026-12-24T18:19:11Z", "2026-12-24T17:19:11.0000000Z", "2026-12-24T18:19:11.0000000Z", "2026-12-24T18:20:11.0000000Z")]
+    [InlineData("2026-12-24T18:19:11.1234567Z", "2026-12-24T17:19:11.1234567Z", "2026-12-24T18:19:11.1234567Z", "2026-12-24T18:20:11.1234567Z")]
+    public void Queries_include_both_time_bounds_for_stop_times_without_fractions_and_with_seven_digits(
+        string systemTimeText, string expectedBeforeStart, string expectedStopUtc, string expectedAfterEnd)
+    {
+        string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='Service Control Manager'/><EventID>7036</EventID><EventRecordID>101</EventRecordID><TimeCreated SystemTime='{systemTimeText}'/><Channel>System</Channel><Computer>dc.example.test</Computer></System><EventData><Data Name='param1'>SLIAgentNet</Data><Data Name='param2'>stopped</Data></EventData></Event>";
+        DateTimeOffset? queriedTime = null;
+        string result = AgentShutdownStop.MarkXml(xml, (id, stopTime) =>
+        {
+            Assert.Equal(101L, id);
+            queriedTime = stopTime;
+            return (Event(1074, "User32", 100, stopTime.AddMinutes(-60)),
+                Event(6006, "EventLog", 102, stopTime.AddSeconds(60)));
+        });
+
+        Assert.NotNull(queriedTime);
+        Assert.Equal(expectedStopUtc, queriedTime.Value.UtcDateTime.ToString("O"));
+        Assert.Single(FindShutdownNodes(EventXml.ParseBounded(result)));
+
+        string beforeQuery = AgentShutdownStop.BeforeQuery(101, queriedTime.Value);
+        Assert.Contains("EventRecordID < 101", beforeQuery);
+        Assert.Contains($"@SystemTime >= '{expectedBeforeStart}'", beforeQuery);
+        Assert.Contains($"@SystemTime <= '{expectedStopUtc}'", beforeQuery);
+
+        string afterQuery = AgentShutdownStop.AfterQuery(101, queriedTime.Value);
+        Assert.Contains("EventRecordID > 101", afterQuery);
+        Assert.Contains($"@SystemTime >= '{expectedStopUtc}'", afterQuery);
+        Assert.Contains($"@SystemTime <= '{expectedAfterEnd}'", afterQuery);
+    }
+
+    [Theory]
     [InlineData("param1", "SLIAgentNet", "param2", "stopped")]
     [InlineData("param1", "SLI Agent .NET", "param2", "остановлена")]
     [InlineData("param1", "sli agent .net", "param2", "ОСТАНОВЛЕНО")]
@@ -150,13 +247,16 @@ public sealed class AgentShutdownStopTests
         string xml = Build7036Xml(101, MeasuredStop,
             $"<EventData><Data Name='{serviceKey}'>{service}</Data><Data Name='{stateKey}'>{state}</Data></EventData>");
         long? queriedRecord = null;
-        string marked = AgentShutdownStop.MarkXml(xml, id =>
+        DateTimeOffset? queriedTime = null;
+        string marked = AgentShutdownStop.MarkXml(xml, (id, stopTime) =>
         {
             queriedRecord = id;
+            queriedTime = stopTime;
             return (Event(1074, "User32", 100, Measured1074), Event(6006, "EventLog", 102, Measured6006));
         });
 
         Assert.Equal(101L, queriedRecord);
+        Assert.Equal(MeasuredStop, queriedTime);
         var root = EventXml.ParseBounded(marked);
         var marks = FindShutdownNodes(root);
         var mark = Assert.Single(marks);
@@ -178,7 +278,7 @@ public sealed class AgentShutdownStopTests
         string xml = Build7036Xml(101, MeasuredStop,
             $"<EventData><Data Name='param1'>{service}</Data><Data Name='param2'>{state}</Data></EventData>");
         bool called = false;
-        string result = AgentShutdownStop.MarkXml(xml, _ =>
+        string result = AgentShutdownStop.MarkXml(xml, (_, _) =>
         {
             called = true;
             return (Event(1074, "User32", 100, Measured1074), Event(6006, "EventLog", 102, Measured6006));
@@ -214,7 +314,7 @@ public sealed class AgentShutdownStopTests
             """;
         string xml = Build7036Xml(101, MeasuredStop, payload);
 
-        string result = AgentShutdownStop.MarkXml(xml, _ =>
+        string result = AgentShutdownStop.MarkXml(xml, (_, _) =>
         {
             if (lookupThrows) throw new InvalidOperationException("event log read failed");
             return decisionTrue
@@ -248,7 +348,7 @@ public sealed class AgentShutdownStopTests
             "<EventData><Data Name='param1'>OtherService</Data><Data Name='param2'>stopped</Data><Data Name='WindowsShutdown'>true</Data></EventData>");
         bool called = false;
 
-        string result = AgentShutdownStop.MarkXml(xml, _ =>
+        string result = AgentShutdownStop.MarkXml(xml, (_, _) =>
         {
             called = true;
             return (null, null);
