@@ -28,7 +28,7 @@ using FileAuditPolicy = Sli.Agent.Core.FileAuditPolicy;
 
 namespace Sli.Server.Tests.Agents;
 
-public class FileAuditConsumerDatabaseTests
+public partial class FileAuditConsumerDatabaseTests
 {
     private sealed class Clock(DateTimeOffset now):TimeProvider { public override DateTimeOffset GetUtcNow()=>now; }
     private static readonly Guid Agent=Guid.Parse("00000000-0000-4000-8000-000000000227");
@@ -1756,6 +1756,56 @@ public class FileAuditConsumerDatabaseTests
         await using (var tx = await app.BeginTransactionAsync(ct))
             Assert.False(await AgentPolicyAssignments.FileActivityAvailableAsync(app,tx,ct));
         Assert.Equal(projected, await Number(owner,"select count(*) from sli_plugin_file_audit.actions",ct));
+    }
+
+    [Fact]
+    public async Task An_apply_that_stops_at_the_inventory_limit_is_accepted_and_can_be_turned_off()
+    {
+        var ct=TestContext.Current.CancellationToken;
+        await using var fixture=new SqlPostgresFixture();
+        await fixture.StartAsync(ct,throughVersion:593);
+        await using var owner=await fixture.Pg.OpenAsync(ct);
+        await Register(owner,ct);
+        await PostCollectionPostgres.Sql(owner,"""
+            update sli_agents set collection_policy=jsonb_set(collection_policy,'{manage_windows_audit}','true');
+            insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
+            select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now(),
+                '[{"Name":"Files","Path":"C:\\Files"}]'::jsonb from public.sli_agents;
+            """,ct);
+        var (e,_,policy)=AgentFileAuditValidatorTests.ActionPacket("permissions",4670);
+        var identity=new AgentIdentity(Agent,AgentFileAuditValidatorTests.ActionHost,new string('a',64),"active");
+        var control=new FileAuditControlService(new AgentControlAudit());
+        var ingest=new FileAuditIngestService(null!);
+        var access=new CapabilityDecisionSet(true,new HashSet<string>(),new HashSet<string>(),[],new Dictionary<string,System.Text.Json.JsonElement>());
+        var principal=new Principal("session",1,"admin");
+        await using var app=new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using var tx=await app.BeginTransactionAsync(ct);
+        await control.Enqueue(app,tx,new JsonObject { ["agent_id"]=Agent.ToString(),["expected_revision"]=1,
+            ["config"]=policy.Value.DeepClone(),["enabled"]=true,["activate_collection"]=true,
+            ["command"]=new JsonObject { ["contract_id"]="sli.file-audit.audit-command.v1",["command_id"]="explicit-apply",
+                ["action"]="apply",["policy_revision"]="2",["collection_scope_ids"]=new JsonArray("scope:files") } },principal,access,ct);
+
+        var report=ReportForRoot(policy,"directory",DateTimeOffset.Parse(e.ObservedAtUtc));
+        report["scopes"]![0]=new JsonObject { ["collection_scope_id"]="scope:files",["state"]="failed",["reason_code"]="inventory_limit",
+            ["required_masks"]=new JsonObject(),["actual_masks"]=new JsonObject() };
+        var snapshot=report["snapshots"]![0]!.AsObject();
+        snapshot.Remove("snapshot_sha256");snapshot.Remove("snapshot_id");
+        snapshot["completeness"]="partial";
+        string digest=Packets.Digest(snapshot);
+        snapshot["snapshot_sha256"]=digest;
+        snapshot["snapshot_id"]=AuthAudit.Uuid5("explicit-apply"+digest).ToString();
+        Assert.Equal("accepted",(await ingest.Ingest(app,tx,identity,report,ct,()=>new MemoryStream()))["status"]!.ToString());
+
+        var status=await control.Status(app,tx,Agent.ToString(),principal,access,ct);
+        Assert.Equal("failed",status.GetProperty("state").GetString());
+        Assert.True(status.GetProperty("may_own_audit").GetBoolean());
+        // The folder row reads its reason from this stored receipt.
+        Assert.Equal(1,await Number(app,"select count(*) from sli_agents where file_audit->'scopes'->'scope:files'->>'reason_code'='inventory_limit' and file_audit->'scopes'->'scope:files'->>'state'='failed'",ct));
+        var off=await control.ChangeResources(app,tx,new JsonObject { ["agent_id"]=Agent.ToString(),
+            ["source_instance_id"]=AgentFileAuditValidatorTests.ActionHost.ToString(),["expected_revision"]=2,
+            ["action"]="restore",["collection_scope_ids"]=new JsonArray("scope:files") },principal,access,ct);
+        Assert.Equal("pending",off.GetProperty("state").GetString());
     }
 
     [Fact]

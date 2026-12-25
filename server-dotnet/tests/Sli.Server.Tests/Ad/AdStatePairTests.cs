@@ -148,6 +148,30 @@ public sealed class AdStatePairTests
     }
 
     [Fact]
+    public void Failed_pair_shows_the_known_time_of_another_partition()
+    {
+        var known = Assert.Single(Pairs(Dc(1), Dc(2), Link(1, 1, 1722, successAge: null), Link(1, 2, 1722, successAge: 3), Link(2, 1)),
+            r => r.Text("qualification") == "failed");
+        Assert.Equal(At.AddHours(-3), known.Time("last_success_utc"));
+        Assert.Equal("since", known.Text("actual_value"));
+        Assert.Equal(1722, known.Int("error_code"));
+        Assert.Equal(2, known["partitions"]!.AsArray().Count);
+
+        var never = Assert.Single(Pairs(Dc(1), Dc(2), Link(1, 1, 1722, successAge: null), Link(1, 2, 1722, successAge: null), Link(2, 1)),
+            r => r.Text("qualification") == "failed");
+        Assert.Equal("never", never.Text("actual_value"));
+    }
+
+    [Fact]
+    public void Failed_reading_keeps_the_known_error()
+    {
+        var row = Assert.Single(Pairs(Dc(1, "replication_unavailable"), Dc(2), Link(1, 1, 1722, age: 1)));
+        Assert.Equal("DC02 → DC01", row.Text("entity_name"));
+        Assert.Equal(1722, row.Int("error_code"));
+        Assert.Equal("failed", row.Text("qualification"));
+    }
+
+    [Fact]
     public void Lost_partitions_age_against_the_domain_snapshot_until_a_complete_read_removes_them()
     {
         var healthy = Pairs(Dc(1), Dc(2), Link(1, 1), Link(2, 1));

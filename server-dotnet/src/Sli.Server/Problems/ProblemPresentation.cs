@@ -509,6 +509,12 @@ public static class ProblemPresentation
             };
             parameters["quantity"] = PasswordQuantity(noun, count, language);
         }
+        if (rule == "semantic.qw.dc-sacl-changed" && suffix == "what" && parameters["target"] is not null &&
+            ProblemJson.Long(finding["presentation_facts"]?["objects"]) is var objects && objects > 1)
+        {
+            code += "_many";
+            parameters["count"] = objects;
+        }
         if (rule == "semantic.qw.audit-disabled" && suffix == "title" && parameters["category"] is null)
             return Message(RuleMessageCode(rule, "rule"), language);
         var message = Message(code, language, parameters);

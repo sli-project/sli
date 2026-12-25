@@ -68,7 +68,7 @@
     "control_id": "dc.sysvol",
     "category": "domain_controllers",
     "label": "Доступность SYSVOL",
-    "expected_condition": "Доступен",
+    "expected_condition": "Доступна",
     "authority": "collector_diagnostic",
     "basis": {
       "source": "microsoft",
@@ -81,7 +81,7 @@
     "control_id": "dc.netlogon",
     "category": "domain_controllers",
     "label": "Доступность NETLOGON",
-    "expected_condition": "Доступен",
+    "expected_condition": "Доступна",
     "authority": "collector_diagnostic",
     "basis": {
       "source": "microsoft",
@@ -107,7 +107,7 @@
     "control_id": "dc.replication",
     "category": "replication",
     "label": "Состояние репликации",
-    "expected_condition": "Метаданные соседей репликации доступны",
+    "expected_condition": "Соседи отвечают",
     "authority": "collector_diagnostic",
     "basis": {
       "source": "microsoft",

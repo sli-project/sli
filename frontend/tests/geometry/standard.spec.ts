@@ -527,7 +527,7 @@ for (const screen of screens) {
       const scroll = page.locator('.sli-ds-table__scroll').filter({ has: list });
       // The 1440px start screen fits all columns and gives spare width to the primary fact.
       const headers = list.getByRole('columnheader');
-      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(386);
+      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(374);
       expect(await list.evaluate(table => table.clientWidth)).toBe(1182);
       expect(await scroll.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
       expect(await scroll.evaluate(box => box.scrollWidth - box.querySelector('table')!.clientWidth)).toBeLessThanOrEqual(1);
@@ -549,15 +549,14 @@ for (const screen of screens) {
       const screenshot = testInfo.outputPath('problem-detail.png');
       await page.screenshot({ path: screenshot });
       await testInfo.attach('problem-detail.png', { path: screenshot, contentType: 'image/png' });
-      const state = detail.getByRole('button', { name: /Состояние$/ });
-      await state.click();
-      await page.getByRole('option', { name: 'Решена', exact: true }).click();
+      const resolve = detail.getByRole('button', { name: 'Решить', exact: true });
+      await resolve.click();
       const decision = page.getByRole('dialog', { name: 'Изменить состояние' });
       await decision.getByRole('button', { name: /Причина решения$/ }).click();
       await page.getByRole('option', { name: 'Реальная проблема (исправлено)', exact: true }).click();
       await decision.getByRole('button', { name: 'Сохранить решение' }).click();
       await expect(decision).toBeHidden();
-      await expect(state).toContainText('Решена');
+      await expect(detail.locator('[data-state="closed"]')).toContainText('Решена');
       expect(decisions).toEqual([{ ids: [1], state: 'closed', classification: 'fixed' }]);
     }
     if (isUsers) {
@@ -619,16 +618,17 @@ for (const width of [1920, 2560]) {
     await openProblem(0);
 
     await expect(main.getByRole('heading', { name: 'Изменены настройки учётной записи', level: 1 })).toBeInViewport({ ratio: 1 });
-    const close = main.getByRole('button', { name: 'Закрыть карточку' });
     const next = main.getByRole('button', { name: 'Следующая проблема' });
-    const defer = main.getByRole('button', { name: 'Отложить…', exact: true });
-    const state = main.getByRole('button', { name: /Состояние$/ });
+    const close = main.getByRole('button', { name: 'К списку' });
+    const take = main.getByRole('button', { name: 'Взять в работу', exact: true });
+    const defer = main.getByRole('button', { name: 'Отложить', exact: true });
+    const resolve = main.getByRole('button', { name: 'Решить', exact: true });
     const eventButtons = main.getByRole('button', { name: 'Неудачный вход · 4625', exact: true });
     await expect(eventButtons).toHaveCount(25);
-    const journal = main.getByRole('link', { name: 'Открыть в журнале' });
+    const journal = main.getByRole('link', { name: 'Все в Журнале →' });
     // The first problem has no queue_attack. Its evidence happens to contain 4625s.
     await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=1&domain=1&hide_open_problem_evidence=off&view=all');
-    const actions = [close, next, journal, defer, state];
+    const actions = [next, close, take, defer, resolve, journal];
     for (const action of actions) await expect(action).toBeInViewport({ ratio: 1 });
     const measurements = {
       width, height: 1080,
@@ -641,7 +641,7 @@ for (const width of [1920, 2560]) {
     await testInfo.attach('detail-geometry.json', { body: JSON.stringify(measurements, null, 2), contentType: 'application/json' });
     await page.screenshot({ path: testInfo.outputPath('synthetic-detail.png') });
     await expect(close).toBeFocused();
-    for (const action of actions.slice(1)) {
+    for (const action of [take, defer, resolve, journal]) {
       await page.keyboard.press('Tab');
       await expect(action).toBeFocused();
     }
@@ -980,7 +980,7 @@ for (const locale of ['ru', 'en']) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 1080 });
       const { unexpected } = await installStandardFixtures(page, 0, 1, { locale, theme: 'dark' });
       const russian = locale === 'ru';
-      const title = 'DNS';
+      const title = russian ? 'Регистрация контроллера в DNS' : 'Controller registration in DNS';
       const host = 'dc01.example.test';
       const value = russian ? 'Нет записи в DNS' : 'Not in DNS';
       const condition = russian ? 'Контроллер зарегистрирован в DNS' : 'Controller is registered in DNS';
@@ -1383,7 +1383,7 @@ for (const locale of ['en', 'ru']) {
     const save = page.getByRole('button', { name: ru ? 'Сохранить' : 'Save', exact: true });
     const end = page.getByRole('textbox', { name: ru ? 'Конец' : 'End time' });
     await expect(end).toBeEnabled();
-    await expect(page.getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
+    await expect(page.locator('#main').getByRole('link', { name: ru ? 'Файловые серверы' : 'File servers' })).toBeVisible();
     await expect(save).toHaveCount(0);
     const measure = () => page.locator('.sli-ds-form__rows').evaluate(form => {
       const box = (element: Element) => element.getBoundingClientRect();

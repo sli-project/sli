@@ -534,9 +534,11 @@ it("uses the same attack interval and sample in the row and preview", async () =
   show();
   const title = await screen.findByRole("link", { name: "Password spray" });
   expect(title.closest("tr")?.textContent).toContain("lasting 30 h 19 min");
+  expect(title.closest("tr")?.textContent).toContain("30 hr 19 min");
   fireEvent.click(title);
   const card = within(await screen.findByRole("dialog"));
-  expect(card.getByText(/lasting 30 h 19 min/)).toBeTruthy();
+  expect(card.getByText(/30 hr 19 min/)).toBeTruthy();
+  expect(card.queryByText(/lasting 30 h 19 min/)).toBeNull();
   expect(card.getByText(/and 299 more/)).toBeTruthy();
   expect(card.getByRole("link", { name: "192.0.2.83" }).getAttribute("href")).toBe("/app/entities/503");
 });

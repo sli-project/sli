@@ -25,7 +25,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
         bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false,
         bool certificateAuthority = false, bool workstationSysmon = false, bool backupKey = false, bool adws = false, bool templates = false,
-        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false, bool groupOff = false, bool firewallState = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false, bool groupOff = false, bool firewallState = false, bool firewallReport = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -101,19 +101,17 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         {
             bool verified = await AgentPolicyAssignments.FilePermissionsAvailableAsync(db,tx,ct)
                 && await AgentPolicyAssignments.FilePermissionsAllowedAsync(db,tx,identity.Id,null,true,ct);
-            if (!verified)
-            {
-                fileAssignment["enabled"]=false;
-                var applyScopes = fileAudit["permissions_scopes"] as JsonArray
-                    ?? new JsonArray(fileAudit["permissions_scope"]?.DeepClone());
-                if (applyScopes.Any(scope => scope is JsonValue value && value.TryGetValue<string>(out var id)
-                    && fileAudit["scopes"]?[id] is JsonObject receipt
-                    && receipt["state"]?.ToString() == "partial" && receipt["reason_code"]?.ToString() == "coverage_incomplete")
-                    && await AgentPolicyAssignments.FileActivityAvailableAsync(db,tx,ct))
-                    result["file_audit_retry_paged_apply"]=true;
-            }
+            if (!verified) fileAssignment["enabled"]=false;
             else if (await AgentPolicyAssignments.FileActivityAvailableAsync(db,tx,ct))
                 result["file_audit_activity"]=true;
+            // Collecting from the healthy folders must not stop the retry of a paged one.
+            var applyScopes = fileAudit["permissions_scopes"] as JsonArray
+                ?? new JsonArray(fileAudit["permissions_scope"]?.DeepClone());
+            if (applyScopes.Any(scope => scope is JsonValue value && value.TryGetValue<string>(out var id)
+                && fileAudit["scopes"]?[id] is JsonObject receipt
+                && receipt["state"]?.ToString() == "partial" && receipt["reason_code"]?.ToString() == "coverage_incomplete")
+                && await AgentPolicyAssignments.FileActivityAvailableAsync(db,tx,ct))
+                result["file_audit_retry_paged_apply"]=true;
         }
         await AgentPolicyAssignments.FilterAccountingCheckInAsync(db,tx,result,ct);
         var probe = agent["rights_probe"]!.AsObject();
@@ -179,6 +177,8 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             && agent["machine_role"]?.ToString() == "workstation"
             && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT"
             && AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId)?["enabled"]?.GetValue<bool>() == true;
+        if (firewallReport && workstationReady && !liveDc)
+            result[WorkstationDefender.FirewallRequest] = true;
         bool appControlCapable = appControl && workstationReady;
         TrackAuditSupport(WorkstationAppControl.Capability, appControlCapable);
         bool sigmaCapable = workstationReady && workstationSigma && !liveDc;
@@ -239,7 +239,11 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             && body?["windows_product_type"]?.ToString() == "LanmanNT"
             && body?["applied_policy_revision"]?.ToString() == agent["policy_revision"]?.ToString())
             change.Probe[AgentDcRoleConfirmation.Pending] = "report";
-        (change.Output["rights_probe"] as JsonObject)?.Remove(AgentDcRoleConfirmation.Pending);
+        if (change.Output["rights_probe"] is JsonObject outputProbe)
+        {
+            outputProbe.Remove(AgentDcRoleConfirmation.Pending);
+            outputProbe.Remove(WorkstationDefender.FirewallState);
+        }
         await using(var command=new NpgsqlCommand(change.AppliedRevision is null ? "update sli_agents set rights_probe=@probe where id=@id" :
             "update sli_agents set rights_probe=@probe,applied_policy_revision=@revision where id=@id",db,tx)) {
             command.Parameters.AddWithValue("probe",NpgsqlDbType.Jsonb,change.Probe.ToJsonString());

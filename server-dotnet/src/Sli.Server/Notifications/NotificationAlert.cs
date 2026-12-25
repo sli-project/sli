@@ -144,6 +144,19 @@ internal static class NotificationAlert
             if (await audit.ExecuteScalarAsync(ct) is string factsJson)
                 finding["presentation_facts"] = JsonNode.Parse(factsJson);
         }
+        if (rule == "semantic.qw.dc-sacl-changed")
+        {
+            await using var present = new NpgsqlCommand(
+                "select to_regprocedure('public.notification_sacl752(uuid,uuid)') is not null", db, tx);
+            if (await present.ExecuteScalarAsync(ct) is true)
+            {
+                await using var objects = new NpgsqlCommand("select public.notification_sacl752(@job,@lease)", db, tx);
+                objects.Parameters.AddWithValue("job", job.Id);
+                objects.Parameters.AddWithValue("lease", job.Lease);
+                if (await objects.ExecuteScalarAsync(ct) is string counted)
+                    finding["presentation_facts"] = JsonNode.Parse(counted);
+            }
+        }
         if (ProblemPresentation.IsSigmaProcessFinding(rule))
         {
             if (access is null) throw new UnauthorizedAccessException();

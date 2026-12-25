@@ -259,6 +259,12 @@
   background: var(--sli-row-separator);
   overflow: hidden;
 }
+.sli-ds-sev-row__bar-track > span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--sli-severity-color);
+}
 
 .sli-ds-sev-row__count {
   text-align: right;

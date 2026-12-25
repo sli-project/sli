@@ -27,7 +27,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     INpsEventSource? npsEventSource = null, IRadiusTailSource? radiusSource = null, Func<JsonObject>? protectionReader = null,
     Func<CancellationToken, LocalSmbCatalog>? localShareReader = null,
     Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null,
-    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null) : IDisposable
+    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null,
+    Func<WorkstationDefender.Firewall>? firewallReader = null) : IDisposable
 {
     private readonly DcLogonSessions _dcLogons = OperatingSystem.IsWindows()
         ? new(EventLogBookmarkSource.FindLogon) : new();
@@ -69,6 +70,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private NpsWindowsAudit? _npsAudit;
     private SnapshotCapture? _snapshots;
     private FileAuditManager? _fileAudit;
+    private HashSet<Guid>? _backupKeys;
+    internal TimeSpan FileAuditCycleTime { get; private set; }
     private readonly FileAuditReportDelivery _fileAuditReport = new(clock);
     private readonly FileAuditCatalogWorker? _fileAuditCatalog = localShareReader is not null ? new(localShareReader, clock)
         : OperatingSystem.IsWindows() ? new(NativeFileAuditApi.ListLocalShares, clock) : null;
@@ -135,8 +138,21 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         var captured = 0;
         var failed = false;
         var active = false;
+        FileAuditCycleTime = TimeSpan.Zero;
         var fileAuditDeferred = false;
         JsonObject? moduleErrors = null;
+        // A part that fails is skipped until the next cycle and events go on. Its code stays out of
+        // error/failed, which slow down capture, and is reported only when nothing else is wrong.
+        string? partError = null;
+        bool Skip(Exception exception, string code)
+        {
+            if (cancellationToken.IsCancellationRequested) return false;
+            partError ??= exception switch { AgentException agent => agent.Code, ProtocolException protocol => protocol.Code, _ => code };
+            return true;
+        }
+        // The server refused this one report. Identity, removal and connection refusals still end the cycle.
+        static bool Refused(TransportException exception) =>
+            exception.HttpStatus is >= 400 and < 500 and not (401 or 403 or 408 or 410 or 429);
         try
         {
             if (!Path.IsPathFullyQualified(_options.StateDir)) return new("agent_state_path_invalid", false, 0, 0, true);
@@ -285,7 +301,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 && moduleReporting.TryGetValue<bool>(out var moduleReportingSupported) && moduleReportingSupported;
             bool fileAuditReadDiagnostics = assignment[FileAuditReadError.Capability] is JsonValue fileAuditFeature
                 && fileAuditFeature.TryGetValue<bool>(out var supported) && supported;
-            _fileAuditCatalog?.Tick(assignment["file_audit_catalog_request"], http, fileAuditReadDiagnostics, cancellationToken);
+            try { _fileAuditCatalog?.Tick(assignment["file_audit_catalog_request"], http, fileAuditReadDiagnostics, cancellationToken); }
+            catch (Exception exception) when (Skip(exception, "file_audit_catalog_unavailable")) { }
             var sourceHostId = policy.Handoff?.SourceHostId ?? store.ReadHostId();
             CapturedPosition? Position(string module) => _queue!.Captured(module) ?? policy.Handoff?.Position(module);
             IntervalSeconds = policy.Control.IntervalSeconds;
@@ -301,17 +318,39 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 filterSecurity: policy.AdDc is not null, workstation: policy.AdDc is null ? workstation : null,
                 firewallSecurity: firewallSecurity) : null);
             if (OperatingSystem.IsWindows()) _audit ??= new NativeWindowsAudit(Path.Combine(_options.StateDir, "audit"), _files);
-            var fileDirectory = Path.Combine(_options.StateDir,"file-audit");
-            if (_fileAudit is null && (policy.FileAuditRequest is not null || _files.ReadAll(Path.Combine(fileDirectory,"state.json")) is not null))
+            var fileStarted = clock.GetTimestamp();
+            var fileBudget = TimeSpan.Zero;
+            var fileDeadline = clock.GetUtcNow();
+            TimeSpan FileRemaining() => clock.GetUtcNow() >= fileDeadline ? TimeSpan.Zero : fileBudget - clock.GetElapsedTime(fileStarted);
+            FileAuditReconcileResult? ReadPage() => _fileAudit?.Reconcile(policy,_audit,clock.GetUtcNow(),
+                fileAuditReadDiagnostics,cancellationToken,() => FileRemaining() <= TimeSpan.Zero);
+            FileAuditReconcileResult? fileResult = null;
+            var fileAuditFailed = false;
+            try
             {
-                var api = fileAuditApi;
-                if (api is null && OperatingSystem.IsWindows()) api = new NativeFileAuditApi();
-                if (api is null) throw new AgentException("file_audit_native_unavailable");
-                _fileAudit = new FileAuditManager(fileDirectory,_files,api);
+                var fileDirectory = Path.Combine(_options.StateDir,"file-audit");
+                if (_fileAudit is null && (policy.FileAuditRequest is not null || _files.ReadAll(Path.Combine(fileDirectory,"state.json")) is not null))
+                {
+                    var api = fileAuditApi;
+                    if (api is null && OperatingSystem.IsWindows()) api = new NativeFileAuditApi();
+                    if (api is null) throw new AgentException("file_audit_native_unavailable");
+                    _fileAudit = new FileAuditManager(fileDirectory,_files,api);
+                }
+                if (_fileAudit is not null) _fileAuditReport.Observe(_fileAudit);
+                fileStarted = clock.GetTimestamp();
+                fileBudget = TimeSpan.FromSeconds(Math.Min(Math.Min(60,IntervalSeconds) / 2.0,
+                    policy.FileAuditRequest?["config"]?["wall_seconds"]?.GetValue<int>() ?? 30));
+                fileDeadline = clock.GetUtcNow() + fileBudget;
+                fileResult = ReadPage();
+                if (fileResult?.Report is not null) FileAuditCycleTime = clock.GetElapsedTime(fileStarted);
             }
-            if (_fileAudit is not null) _fileAuditReport.Observe(_fileAudit);
-            var fileResult = _fileAudit?.Reconcile(policy,_audit,clock.GetUtcNow(),fileAuditReadDiagnostics);
-            var auditReport = fileResult?.Audit ?? (_fileAudit is null ? _audit?.Reconcile(policy, clock.GetUtcNow()) : null);
+            catch (Exception exception) when (Skip(exception, "file_audit_unavailable")) { fileAuditFailed = true; }
+            JsonObject? auditReport = null;
+            // The masks file audit owns are unknown after its failure. Reconciling the shared
+            // policy without them could release audit settings it needs.
+            if (!fileAuditFailed)
+                try { auditReport = fileResult?.Audit ?? (_fileAudit is null ? _audit?.Reconcile(policy, clock.GetUtcNow()) : null); }
+                catch (Exception exception) when (Skip(exception, "windows_audit_unavailable")) { }
             // A previous server rejects additional report fields before packet delivery.
             if (!policy.DcAuditReportV1 && auditReport?["windows_audit"] is JsonObject audit)
             {
@@ -319,21 +358,47 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 audit.Remove("dc_audit_groups");
                 audit.Remove("dc_settings");
             }
-            var rights = ProbeRights(policy, source, store.ReadHostId());
-            var npsReport = ReconcileNpsAudit(policy);
+            var rights = "unavailable";
+            var hostIdentity = store.ReadHostId();
+            try { rights = ProbeRights(policy, source, hostIdentity); }
+            catch (Exception exception) when (Skip(exception, "rights_probe_unavailable")) { }
+            JsonObject? npsReport = null;
+            try { npsReport = ReconcileNpsAudit(policy); }
+            catch (Exception exception) when (Skip(exception, "nps_audit_unavailable")) { }
+            string? ProductType()
+            {
+                try { return enrolled.ReadWindowsProductType(); }
+                catch (Exception exception) when (Skip(exception, "windows_product_unavailable")) { return null; }
+            }
             if (state != "drain")
             {
                 var report = policy.Report(state, rights, reportModules);
                 if (npsReport is not null) report["nps_audit"] = npsReport;
                 if (assignment["windows_product_type_required"] is JsonValue typeRequired && typeRequired.TryGetValue<bool>(out bool typeRequested) && typeRequested
-                    && enrolled.ReadWindowsProductType() is { } productType)
+                    && ProductType() is { } productType)
                     report["windows_product_type"] = productType;
                 if (assignment["windows_product_requested"] is JsonValue productRequested && productRequested.TryGetValue<bool>(out bool requestedProduct)
-                    && requestedProduct && enrolled.ReadWindowsProductType() == "WinNT" && enrolled.ReadWindowsProduct() is { } product)
-                    report["windows_product"] = product;
+                    && requestedProduct && ProductType() == "WinNT")
+                    try { if (enrolled.ReadWindowsProduct() is { } product) report["windows_product"] = product; }
+                    catch (Exception exception) when (Skip(exception, "windows_product_unavailable")) { }
                 if (assignment["dc_identity_required"] is JsonValue required && required.TryGetValue<bool>(out bool requested) && requested)
-                    report["dc_identity"] = enrolled.ReadDcIdentity();
-                await http.PostAsync("/api/v1/agent/policy-report", report, cancellationToken).ConfigureAwait(false);
+                    try { report["dc_identity"] = enrolled.ReadDcIdentity(); }
+                    catch (Exception exception) when (Skip(exception, "dc_identity_unavailable")) { }
+                if (assignment[WorkstationDefender.FirewallRequest] is JsonValue firewallRequested
+                    && firewallRequested.TryGetValue<bool>(out bool requestedFirewall) && requestedFirewall
+                    && policy.AdDc is null
+                    && (firewallReader is not null || OperatingSystem.IsWindows() && ProductType() == "WinNT"))
+                {
+                    try
+                    {
+                        var firewall = firewallReader is not null ? firewallReader()
+                            : OperatingSystem.IsWindows() ? WindowsFirewallReader.Read() : null;
+                        if (firewall is not null) report[WorkstationDefender.FirewallState] = firewall.ToJson();
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { }
+                }
+                try { await http.PostAsync("/api/v1/agent/policy-report", report, cancellationToken).ConfigureAwait(false); }
+                catch (TransportException exception) when (Refused(exception) && Skip(exception, exception.Code)) { }
             }
             if (state == "active" && policy is { FileAuditActivity: true, FileAudit.Workstation: false }
                 && assignment[FileServerSpn.Request] is JsonObject spn && OperatingSystem.IsWindows())
@@ -350,18 +415,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         await http.PostAsync(FileAuditReportDelivery.Route, summary, timeout.Token).ConfigureAwait(false);
                     }
                 }
-                catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "file_spn_report_unavailable"; }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { partError ??= "file_spn_report_unavailable"; }
             }
             // A DC audit command result must not wait for the event backlog.
             if (policy.AdDc is not null && auditReport is not null)
             {
                 if (state == "active" && OperatingSystem.IsWindows() && assignment["dc_health_report_v1"]?.GetValue<bool>() == true
                     && auditReport["windows_audit"] is JsonObject dcAudit && dcAudit["dc_audit_support"]?.ToString() == "v1"
-                    && dcAudit["families"]?["domain_controller"] is JsonObject
-                    && _snapshots.LocalHealth(clock.GetUtcNow(), cancellationToken) is { } localHealth)
-                    dcAudit["dc_health"] = localHealth;
+                    && dcAudit["families"]?["domain_controller"] is JsonObject)
+                    try { if (_snapshots.LocalHealth(clock.GetUtcNow(), cancellationToken) is { } localHealth) dcAudit["dc_health"] = localHealth; }
+                    catch (Exception exception) when (Skip(exception, "dc_health_unavailable")) { }
                 WindowsAuditManager.SignDcPatchReport(auditReport, _identity.Signer);
-                await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);
+                try { await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false); }
+                catch (TransportException exception) when (Refused(exception) && Skip(exception, exception.Code)) { }
             }
             if (state != "paused")
             {
@@ -401,9 +467,12 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             }
             if (state == "drain" && _queue.Pending().Count == 0)
                 await http.PostAsync("/api/v1/agent/policy-report", policy.Report("paused", rights, reportModules), cancellationToken).ConfigureAwait(false);
-            if (policy.AdDc is null && auditReport is not null) await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);
-            if (fileResult?.Report is { } fileReport)
-                _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken);
+            if (policy.AdDc is null && auditReport is not null)
+                try { await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false); }
+                catch (TransportException exception) when (Refused(exception) && Skip(exception, exception.Code)) { }
+            if (!fileAuditFailed && fileResult?.Report is { } fileReport)
+                try { _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken); }
+                catch (Exception exception) when (Skip(exception, "file_audit_unavailable")) { fileAuditFailed = true; }
             if (OperatingSystem.IsWindows() && assignment.ContainsKey(CertificateAuthorityAudit.Request))
             {
                 try
@@ -503,13 +572,22 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 var hostId = sourceHostId;
                 var moduleId = policy.AdDc is not null ? AdDcModule.ModuleId : WorkstationsModule.ModuleId;
                 var keyAudit = DcBackupKeyAudit.Setting(auditReport);
+                var backupKeys = DcBackupKeyAudit.ReadInventory(keyAudit?[DcBackupKeyAudit.Inventory]);
+                if (auditReport is not null) _backupKeys = backupKeys;
+                else if (policy.AdDc is not null && policy.Control.DcAuditGroups?.Contains(DcAuditPlan.DpapiBackupKey) == true)
+                {
+                    // Without a report, key reads named by object identifier would be filtered out for good.
+                    try { backupKeys = _audit?.BackupKeyObjects()?.ToHashSet(); }
+                    catch (Exception exception) when (Skip(exception, "windows_audit_unavailable")) { }
+                    backupKeys ??= _backupKeys;
+                }
                 var dc = policy.AdDc is not null ? new AdDcModule(hostId, AdDcConfig.Parse(policy.AdDc, _catalog), source!, _catalog,
-                    DcBackupKeyAudit.ReadInventory(keyAudit?[DcBackupKeyAudit.Inventory]),
+                    backupKeys,
                     OperatingSystem.IsWindows() ? WindowsAuditApi.LapsAttributes : null,
-                    OperatingSystem.IsWindows() && enrolled.ReadWindowsProductType() == "LanmanNT"
+                    OperatingSystem.IsWindows() && ProductType() == "LanmanNT"
                         ? WindowsAuditApi.ReadLocalController : null, _dcLogons) : null;
                 var sigma = dc is null && assignment[WorkstationSigma.Key] is JsonObject grant && OperatingSystem.IsWindows()
-                    && enrolled.ReadWindowsProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)
+                    && ProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)
                     ? WorkstationSigma.Read(grant, _identity.AgentId, sourceHostId, policy.Revision, workstation, clock.GetUtcNow()) : null;
                 var ws = workstation is not null ? new WorkstationsModule(hostId, workstation, source!,
                     protectionReader ?? (OperatingSystem.IsWindows() ? DefenderProtectionReader.Read : null),
@@ -636,6 +714,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         workstationNeedsInterval = true;
                         _yieldWorkstationCaptureForInventory = capturedWorkstationEvents;
                     }
+                    catch (Exception exception) when (Skip(exception, "workstation_hardware_unavailable")) { StopHardwareRead(); }
                 }
                 else StopHardwareRead();
                 if (softwareAssigned && policy.Workstations is { } softwareConfig && (softwareReader is not null || OperatingSystem.IsWindows()))
@@ -653,25 +732,26 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         workstationNeedsInterval = true;
                         _yieldWorkstationCaptureForInventory = capturedWorkstationEvents;
                     }
+                    catch (Exception exception) when (Skip(exception, "workstation_software_unavailable")) { }
                 }
                 else StopSoftwareRead();
                 foreach (var (moduleId, npsPolicy) in policy.NpsModules)
                 {
                     var signature = CanonicalJson.Serialize(npsPolicy.Value);
                     if (_lastNpsCapture.TryGetValue(moduleId, out var last) && last.Policy == signature && clock.GetUtcNow() - last.At < TimeSpan.FromSeconds(IntervalSeconds)) continue;
-                    var npsSource = npsEventSource;
-                    var accountingSource = radiusSource;
-                    if (OperatingSystem.IsWindows())
-                    {
-                        if (moduleId == NpsPolicy.Nps) npsSource ??= new NpsEventSource();
-                        else accountingSource ??= new RadiusTailSource(new RadiusFileSystem());
-                    }
-                    var npsModule = moduleId == NpsPolicy.Nps ? new NpsModule(sourceHostId, npsPolicy, npsSource ?? throw new AgentException("agent_nps_native_unavailable")) : null;
-                    var accountingModule = moduleId == NpsPolicy.Accounting ? new RadiusAccountingModule(sourceHostId, npsPolicy, accountingSource ?? throw new AgentException("agent_radius_native_unavailable")) : null;
-                    var budget = Math.Min(16, policy.Control.BatchSize) - _queue.Pending().Count(p => p.Envelope.ModuleId == moduleId);
-                    var deadline = Stopwatch.StartNew();
                     try
                     {
+                        var npsSource = npsEventSource;
+                        var accountingSource = radiusSource;
+                        if (OperatingSystem.IsWindows())
+                        {
+                            if (moduleId == NpsPolicy.Nps) npsSource ??= new NpsEventSource();
+                            else accountingSource ??= new RadiusTailSource(new RadiusFileSystem());
+                        }
+                        var npsModule = moduleId == NpsPolicy.Nps ? new NpsModule(sourceHostId, npsPolicy, npsSource ?? throw new AgentException("agent_nps_native_unavailable")) : null;
+                        var accountingModule = moduleId == NpsPolicy.Accounting ? new RadiusAccountingModule(sourceHostId, npsPolicy, accountingSource ?? throw new AgentException("agent_radius_native_unavailable")) : null;
+                        var budget = Math.Min(16, policy.Control.BatchSize) - _queue.Pending().Count(p => p.Envelope.ModuleId == moduleId);
+                        var deadline = Stopwatch.StartNew();
                         for (var step = 0; step < budget && deadline.Elapsed < CaptureRunner.WallBudget; step++)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
@@ -685,49 +765,57 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         }
                         _lastNpsCapture[moduleId] = (clock.GetUtcNow(), signature);
                     }
-                    catch (AgentException exception)
+                    catch (QueueFullException exception) { error = exception.Code; }
+                    catch (Exception exception) when (Skip(exception, "nps_collection_unavailable"))
                     {
-                        if (accountingModule is not null) _accountingRead = (signature, clock.GetUtcNow(), exception.Code switch
+                        if (moduleId == NpsPolicy.Accounting) _accountingRead = (signature, clock.GetUtcNow(), (exception as AgentException)?.Code switch
                         {
                             "tail_accounting_file_not_observed" => "no_files",
                             "tail_inventory_failed" or "tail_reparse_point_forbidden" => "read_failed",
                             _ => "collection_blocked",
                         });
-                        error = exception.Code;
                     }
                 }
-                if (policy.FileAudit is { } filePolicy)
+                if (!fileAuditFailed && policy.FileAudit is { } filePolicy)
                 {
-                    bool permissionsOnly = !filePolicy.Workstation && !policy.FileAuditActivity;
-                    var signature = sourceHostId + ":" + CanonicalJson.Serialize(filePolicy.Value) + ":" + permissionsOnly;
-                    if (_lastFileCapture is null || signature != _lastFilePolicy || clock.GetUtcNow()-_lastFileCapture >= TimeSpan.FromSeconds(IntervalSeconds))
+                    try
                     {
-                        if (_fileModule is null || signature != _lastFilePolicy || filePolicy.Workstation)
-                            _fileModule = CreateFileAuditModule(sourceHostId,filePolicy,permissionsOnly,policy.FileAuditActivity);
-                        var budget=Math.Min(16,policy.Control.BatchSize)-_queue.Pending().Count(p => p.Envelope.ModuleId == FileAuditModule.ModuleId);
-                        var deadline=Stopwatch.StartNew();
-                        var savedLimit=_queue.MaxBytes; _queue.MaxBytes=Math.Min(savedLimit,filePolicy.Number("spool_bytes"));
-                        bool catchUp = policy.FileAuditActivity;
-                        try
+                        bool permissionsOnly = !filePolicy.Workstation && !policy.FileAuditActivity;
+                        var signature = sourceHostId + ":" + CanonicalJson.Serialize(filePolicy.Value) + ":" + permissionsOnly;
+                        if (_lastFileCapture is null || signature != _lastFilePolicy || clock.GetUtcNow()-_lastFileCapture >= TimeSpan.FromSeconds(IntervalSeconds))
                         {
-                            for (var step=0; step<budget && deadline.Elapsed < TimeSpan.FromSeconds(filePolicy.Number("wall_seconds")); step++)
+                            if (_fileModule is null || signature != _lastFilePolicy || filePolicy.Workstation)
+                                _fileModule = CreateFileAuditModule(sourceHostId,filePolicy,permissionsOnly,policy.FileAuditActivity);
+                            var budget=Math.Min(16,policy.Control.BatchSize)-_queue.Pending().Count(p => p.Envelope.ModuleId == FileAuditModule.ModuleId);
+                            var deadline=Stopwatch.StartNew();
+                            var savedLimit=_queue.MaxBytes; _queue.MaxBytes=Math.Min(savedLimit,filePolicy.Number("spool_bytes"));
+                            bool catchUp = policy.FileAuditActivity;
+                            try
                             {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                var position=Position(FileAuditModule.ModuleId);
-                                var observed=clock.GetUtcNow();
-                                var sample=_fileModule.Collect(position,observed);
-                                _queue.Capture(_identity.Signer,_identity.AgentId,sample,observed); captured++;
-                                if (sample.CursorAfter == sample.CursorBefore || position is not null && sample.Generation != position.Generation || sample.Payload["context"]?["read_error"] is not null
-                                    || sample.Payload["records"]!.AsArray().Count == 0 && sample.FilteredCount == 0 && !(sample.LostCount > 0))
+                                for (var step=0; step<budget && deadline.Elapsed < TimeSpan.FromSeconds(filePolicy.Number("wall_seconds")); step++)
                                 {
-                                    catchUp = false;
-                                    break;
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    var position=Position(FileAuditModule.ModuleId);
+                                    var observed=clock.GetUtcNow();
+                                    var sample=_fileModule.Collect(position,observed);
+                                    _queue.Capture(_identity.Signer,_identity.AgentId,sample,observed); captured++;
+                                    if (sample.CursorAfter == sample.CursorBefore || position is not null && sample.Generation != position.Generation || sample.Payload["context"]?["read_error"] is not null
+                                        || sample.Payload["records"]!.AsArray().Count == 0 && sample.FilteredCount == 0 && !(sample.LostCount > 0))
+                                    {
+                                        catchUp = false;
+                                        break;
+                                    }
                                 }
+                                _lastFileCapture=catchUp ? null : clock.GetUtcNow(); _lastFilePolicy=signature;
                             }
-                            _lastFileCapture=catchUp ? null : clock.GetUtcNow(); _lastFilePolicy=signature;
+                            catch (QueueFullException exception) { partError ??= exception.Code; }
+                            finally { _queue.MaxBytes=savedLimit; }
                         }
-                        catch (QueueFullException exception) { error=exception.Code; }
-                        finally { _queue.MaxBytes=savedLimit; }
+                    }
+                    catch (Exception exception) when (Skip(exception, "file_audit_unavailable"))
+                    {
+                        fileAuditFailed = true;
+                        _fileModule = null;
                     }
                 }
                 else _fileModule = null;
@@ -743,6 +831,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     if (_snapshots.Busy) IntervalSeconds = Math.Min(IntervalSeconds, 1);
                 }
                 catch (QueueFullException exception) { error = exception.Code; }
+                catch (Exception exception) when (Skip(exception, "snapshot_unavailable")) { }
             }
             else
             {
@@ -784,6 +873,20 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                             && (packet.Payload["context"] as JsonObject)?["workstations"] is JsonObject);
                 }
             }
+            // Use only idle time after capture and packet delivery. Never wait on a catch-up cycle.
+            if (!ContinueImmediately && !failed && !fileAuditFailed && error is null && IntervalSeconds == policy.Control.IntervalSeconds
+                && fileResult?.Report?["snapshots"] is JsonArray { Count: > 0 } pages
+                && pages[0]?["has_more"]?.GetValue<bool>() == true)
+            {
+                var started = clock.GetTimestamp();
+                try
+                {
+                    await _fileAuditReport.ContinueAsync(_fileAudit!,http,fileAuditReadDiagnostics,FileRemaining,
+                        () => ReadPage()?.Report,cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (Skip(exception, "file_audit_unavailable")) { }
+                FileAuditCycleTime += clock.GetElapsedTime(started);
+            }
             _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && DcCatchUpPending;
         }
         catch (Exception exception) when (exception is AgentException or ProtocolException)
@@ -800,7 +903,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         if (transportError is not null && (error is null || error == transportError.Code || transportError.Code == "agent_bootstrap_rejected"))
             return Finish(error ?? transportError.Code, active, captured, failed, transportError.Detail, moduleErrors: moduleErrors);
         return Finish(error ?? (failed ? "agent_delivery_pending" : null), active, captured, failed,
-            snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred, moduleErrors);
+            snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred, moduleErrors, partError);
     }
 
     private bool DcCatchUpPending => _dcSaturatedChannels.Count != 0 || _dcRotationRemaining > 0;
@@ -1103,9 +1206,9 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     }
 
     private CycleStatus Finish(string? error, bool active, int captured, bool failed, string? detail = null,
-        bool fileAuditDeferred = false, JsonObject? moduleErrors = null)
+        bool fileAuditDeferred = false, JsonObject? moduleErrors = null, string? partError = null)
     {
-        var reportedError = error ?? (fileAuditDeferred ? "agent_delivery_pending" : null);
+        var reportedError = error ?? (fileAuditDeferred ? "agent_delivery_pending" : null) ?? partError;
         // Writing the status must not depend on reading the queue again: a queue that cannot be read is
         // reported in the status (packets stay on disk) and read once more in the next cycle.
         var pending = _lastPending;

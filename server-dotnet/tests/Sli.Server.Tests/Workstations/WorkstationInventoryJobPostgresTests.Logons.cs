@@ -25,7 +25,7 @@ public sealed partial class WorkstationInventoryJobPostgresTests
             """, key, value);
 
     static Task<List<JsonObject>> Active(NpgsqlConnection db, string station) => Rows(db, """
-        select id,reason_params,quality,resolved_at from sli_plugin_workstations.check_findings
+        select id,reason_params,quality,resolved_at,revision,evidence_refs from sli_plugin_workstations.check_findings
         where check_id='C07' and station_id=@p0 and status='active'
         """, station);
 
@@ -109,6 +109,44 @@ public sealed partial class WorkstationInventoryJobPostgresTests
         Assert.Equal("station", Assert.Single(await Active(db, "ws:A"))["reason_params"].Text("scope_kind"));
         foreach (string station in new[] { "ws:C", "ws:D" })
             Assert.Equal("platform", Assert.Single(await Active(db, station))["reason_params"].Text("scope_kind"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Nested_hours_select_nearest_scope_and_keep_repeated_evidence(bool parentFirst)
+    {
+        await using var db = await fixture.Open();
+        await Exec(db, """
+            insert into sli_plugin_workstations.station_inventory(station_id,agent_key,domain_id,metadata)
+            values ('ws:A','agent-ws:A',11,'{"ou_path":"OU=Loading,OU=Dispatch,OU=Warehouse,DC=example,DC=test"}'),
+                   ('ws:B','agent-ws:B',11,'{"ou_path":"OU=Loading,OU=Dispatch,OU=Warehouse,DC=example,DC=test"}'),
+                   ('ws:C','agent-ws:C',11,'{"ou_path":"OU=Dispatch,OU=Warehouse,DC=example,DC=test"}')
+            """);
+        await Setting(db, HoursKey, DayHours);
+        await Setting(db, PolicyKey, ScopedHours(WarehouseRule));
+        var config = await WorkstationEvaluators.LoadPolicy(db, Ct);
+        await WorkstationEvaluators.Apply(db, C07, "ws:C", Logon("ws:C", 22), config, Ct);
+        Assert.Empty(await Active(db, "ws:C"));
+        var day = Logon("ws:C", 10);
+        await WorkstationEvaluators.Apply(db, C07, "ws:C", day, config, Ct);
+        var finding = Assert.Single(await Active(db, "ws:C"));
+        Assert.Equal(Warehouse, finding["reason_params"].Text("scope_id"));
+        Assert.Equal(day["payload"].Text("id"), finding["evidence_refs"]![0].Text("observation_id"));
+        await WorkstationEvaluators.Apply(db, C07, "ws:C", day, await WorkstationEvaluators.LoadPolicy(db, Ct), Ct);
+        Equal(finding, Assert.Single(await Active(db, "ws:C")));
+
+        await Setting(db, PolicyKey, parentFirst ? ScopedHours(WarehouseRule, DispatchRule, StationRule)
+            : ScopedHours(DispatchRule, WarehouseRule, StationRule));
+        config = await WorkstationEvaluators.LoadPolicy(db, Ct);
+        await WorkstationEvaluators.Apply(db, C07, "ws:B", Logon("ws:B", 10), config, Ct);
+        await WorkstationEvaluators.Apply(db, C07, "ws:A", Logon("ws:A", 22), config, Ct);
+        Assert.Empty(await Active(db, "ws:B"));
+        Assert.Empty(await Active(db, "ws:A"));
+        await WorkstationEvaluators.Apply(db, C07, "ws:B", Logon("ws:B", 22), config, Ct);
+        await WorkstationEvaluators.Apply(db, C07, "ws:A", Logon("ws:A", 10), config, Ct);
+        Assert.Equal(Dispatch, Assert.Single(await Active(db, "ws:B"))["reason_params"].Text("scope_id"));
+        Assert.Equal("ws:A", Assert.Single(await Active(db, "ws:A"))["reason_params"].Text("scope_id"));
     }
 
     [Fact]
