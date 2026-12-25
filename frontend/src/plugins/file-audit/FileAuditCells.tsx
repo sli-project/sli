@@ -237,6 +237,7 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
     const code = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
     return <small>{t(Object.hasOwn(resourceAuditReasons, code) ? resourceAuditReasons[code] : "file-audit.screen.check_partial")}</small>;
   }
+  if (row.audit_state === "applying" || row.audit_state === "restoring") return null;
   const checkResult = row.check_receipt != null || receipt?.action === "check";
   const failure = receipt?.state === "failed" || receipt?.state === "blocked" || receipt?.state === "partial";
   if (receipt?.observed_at && (checkResult || failure &&
