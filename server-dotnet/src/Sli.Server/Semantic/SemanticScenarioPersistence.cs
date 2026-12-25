@@ -246,9 +246,10 @@ internal sealed partial class SemanticProduction
         var created = await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding7, ct, fingerprint, rule, scenario.Text("title"), scenario.Text("risk_class"), scenario.Number("confidence_score") / 100.0, scenario.Text("first_seen_utc"), scenario.Text("last_seen_utc"), actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.");
         var finding = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding8, ct, fingerprint)).Single()!; if (finding.Text("rule_code") != rule) throw new InvalidDataException("finding_fingerprint_conflict"); long id = finding.Number("id");
         string previousStatus = finding.Text("status")!;
+        bool canonical = IsCanonicalProblemPolicy(p);
         List<long>? newRepeatEvents = finding.Flag("repeat_admission") && created.Count == 0 &&
             previousStatus is ("new" or "confirmed" or "repeated" or "active" or "review") &&
-            (p.DcCatalogEvidence is not null || p.Policy.Source == "qw_signal" &&
+            (canonical || p.DcCatalogEvidence is not null || p.Policy.Source == "qw_signal" &&
                 Notifications.ProblemNotification.IsDiscreteEventRule(p.Policy.Selector)) ? [] : null;
         if ((kerberos || p.WorkstationFacts is not null) && created.Count == 0)
         {
@@ -260,7 +261,9 @@ internal sealed partial class SemanticProduction
         if (!passwordThreshold && campaign is not null &&
             !string.Equals((await session.QueryAsync("select public.problem_campaign_route444($1,$2) as fingerprint", ct, job, id)).Single().Text("fingerprint"), campaign, StringComparison.Ordinal))
             throw new InvalidDataException("finding_campaign_conflict");
-        await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding9, ct, id, sid);
+        var linkedEvents = await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding9, ct, id, sid);
+        if (canonical)
+            newRepeatEvents?.AddRange(linkedEvents.Select(x => x.Number("event_id")));
         int? dcRepeats = null;
         if (p.DcCatalogEvidence is { } dcOccurrence)
         {
@@ -370,7 +373,8 @@ internal sealed partial class SemanticProduction
             if (canonicalPublication && created.Count > 0 && p.Policy.Source == "detection_match"
                 && p.Policy.Id.StartsWith(SigmaStarterPrefix, StringComparison.Ordinal) && IsSigmaProcessRule(p.Policy.Selector))
                 await session.QueryAsync("select public.enqueue_sigma_process_notification544($1,$2) as enqueued", ct, sid, job);
-            else if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null))
+            else if (canonicalPublication && (p.Policy.Source == "qw_signal" || p.DcCatalogEvidence is not null
+                || canonical && await ProvesCanonicalProblem(session, sid, job, ct)))
             {
                 bool resumed = finding.Flag("resume_admission") && Notifications.ProblemNotification.IsResumption(
                     created.Count > 0, reopened, previousStatus, finding.Text("last_seen_utc"), p.At);
@@ -392,6 +396,19 @@ internal sealed partial class SemanticProduction
         }
         await RecordFindingIdentitySupersessions(session, sid, id, ct);
         return created.Count > 0;
+    }
+
+    // The only canonical actions that may notify. The database then checks the
+    // definition hash, admission and every evidence record of the problem.
+    private static bool IsCanonicalProblemPolicy(SemanticProposal p) =>
+        p.Policy.Source == "canonical_action" && p.DcCatalogEvidence is null && p.Policy.Version == 2 &&
+        p.Policy.Id is "l1-audit-policy-changed" or "l1-privileged-group-member-added" or "l1-scheduled-task-created";
+
+    private static async Task<bool> ProvesCanonicalProblem(ISemanticSession session, Guid scenario, Guid job, CancellationToken ct)
+    {
+        var available = await session.QueryAsync("select to_regprocedure('public.canonical_problem_proof758(uuid,uuid)') is not null as available", ct);
+        return available.Single().Flag("available") && (await session.QueryAsync(
+            "select exists(select 1 from public.canonical_problem_proof758($1,$2)) as proven", ct, scenario, job)).Single().Flag("proven");
     }
 
     // The problem of an SACL operation is named after one of its objects, whatever job came first.
