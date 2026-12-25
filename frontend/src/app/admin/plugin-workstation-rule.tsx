@@ -139,13 +139,14 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
   useEffect(() => {
     if (savedSignature === lastSyncedSigRef.current) return;
     if (diffCount > 0 || saving) return;
+    if ((savedPolicy?.version ?? 0) < savedSnapshot.version) return;
     lastSyncedSigRef.current = savedSignature;
     const next = createSnapshot(savedPolicy, scopeData.byKey);
     setSavedSnapshot(next);
     setDraft(next.rows);
     setErrors(new Map());
     setSaveError("");
-  }, [savedSignature, savedPolicy, diffCount, saving, scopeData.byKey]);
+  }, [savedSignature, savedPolicy, savedSnapshot.version, diffCount, saving, scopeData.byKey]);
 
   // Refresh saved snapshot and untouched draft labels once controls arrive without overwriting user edits.
   useEffect(() => {
@@ -162,7 +163,7 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
       return changed ? { ...prev, rows } : prev;
     });
     setDraft((prev) => prev.map((row) => {
-      if (!row.fromSaved || !row.scope) return row;
+      if (!row.scope) return row;
       const nextLabel = labelForScope(row.scope, scopeData.byKey);
       return nextLabel === row.label ? row : { ...row, label: nextLabel };
     }));

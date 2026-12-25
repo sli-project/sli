@@ -22,6 +22,8 @@ import { createAdminPlaceholderRoutes } from "./navigation-pages";
 import { PluginPage } from "./plugin-page";
 import { PluginsRoute } from "./plugins";
 import { validSetting } from "./plugin-settings-model";
+import { WorkstationRule } from "./plugin-workstation-rule";
+import type { WorkstationLogonPolicy } from "./workstation-hours-model";
 
 const access = vi.hoisted(() => ({ subject: { coarse_role: "admin" }, platform_owner: true, capabilities: ["access.manage", "operations.view"], reports: [] }));
 vi.mock("../App", () => ({ useEffectiveAccess: () => access, useTimeZone: () => ({ timeZone: "UTC" }) }));
@@ -992,6 +994,104 @@ it("T36 return (Bug 4): keeps late-loaded station label after clicking Cancel", 
   fireEvent.change(within(drawer).getByRole("textbox", { name: "До" }), { target: { value: "21:00" } });
   await user.click(within(drawer).getByRole("button", { name: "Отмена" }));
   expect((within(drawer).getByRole("combobox", { name: "Для кого" }) as HTMLInputElement).value).toBe("WS-014");
+});
+
+it("T36: keeps saved hours across stale parent value, sends version 5 next, and accepts newer server version", async () => {
+  const user = userEvent.setup();
+  const ws1 = { scope: { kind: "station" as const, station_id: "fixture-station" }, timezone: "UTC", weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", include_cached_interactive: false };
+  const ws2 = { scope: { kind: "station" as const, station_id: "ws-014" }, timezone: "UTC", weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", include_cached_interactive: false };
+  const v3: WorkstationLogonPolicy = { version: 3, policies: [ws1] };
+  const saved: WorkstationLogonPolicy[] = [];
+  const onSave = vi.fn(async (next: WorkstationLogonPolicy) => {
+    saved.push(next);
+    return { ok: true as const, savedText: `Сохранено v${next.version}` };
+  });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const view = (value: WorkstationLogonPolicy) => (
+    <QueryClientProvider client={client}>
+      <OverlayProvider>
+        <WorkstationRule value={value} disabled={false} onSave={onSave} />
+      </OverlayProvider>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(view(v3));
+
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  await waitFor(() => {
+    expect((within(drawer).getByRole("combobox", { name: "Для кого" }) as HTMLInputElement).value).toBe("Desk 01");
+  });
+  await waitFor(() => {
+    expect((within(drawer).getByRole("button", { name: "Добавить исключение" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // Save version 4 with a second row while parent still passes version 3.
+  await user.click(within(drawer).getByRole("button", { name: "Добавить исключение" }));
+  const newWho = within(drawer).getAllByRole("combobox", { name: "Для кого" })[0];
+  await user.click(newWho);
+  await user.click(await screen.findByRole("option", { name: "WS-014" }));
+  await user.click(within(drawer).getByRole("button", { name: "Сохранить" }));
+  await within(drawer).findByText("Сохранено v4");
+  expect(saved).toHaveLength(1);
+  expect(saved[0].version).toBe(4);
+  expect(saved[0].policies).toHaveLength(2);
+
+  // (a) Parent re-renders with stale version 3 -> saved rows stay.
+  rerender(view({ ...v3, policies: [...v3.policies] }));
+  expect((within(drawer).getAllByRole("combobox", { name: "Для кого" }) as HTMLInputElement[]).map((el) => el.value)).toEqual(["WS-014", "Desk 01"]);
+
+  // Next edit & save sends version 5.
+  fireEvent.change(within(drawer).getAllByRole("textbox", { name: "До" })[1], { target: { value: "20:00" } });
+  await user.click(within(drawer).getByRole("button", { name: "Сохранить" }));
+  await within(drawer).findByText("Сохранено v5");
+  expect(saved).toHaveLength(2);
+  expect(saved[1].version).toBe(5);
+
+  // Parent delivers delayed version 4 -> nothing is lost (version 5 rows stay).
+  rerender(view(saved[0]));
+  expect((within(drawer).getAllByRole("combobox", { name: "Для кого" }) as HTMLInputElement[]).map((el) => el.value)).toEqual(["WS-014", "Desk 01"]);
+  expect((within(drawer).getAllByRole("textbox", { name: "До" })[1] as HTMLInputElement).value).toBe("20:00");
+
+  // (b) Newer version from the server with no unsaved edits is shown.
+  const v6: WorkstationLogonPolicy = { version: 6, policies: [{ ...ws2, end: "17:30" }] };
+  rerender(view(v6));
+  await waitFor(() => {
+    expect((within(drawer).getAllByRole("combobox", { name: "Для кого" }) as HTMLInputElement[]).map((el) => el.value)).toEqual(["WS-014"]);
+  });
+  expect((within(drawer).getAllByRole("textbox", { name: "До" })[0] as HTMLInputElement).value).toBe("17:30");
+});
+
+it("T36: refreshes the label of a newly added row when controls data updates", async () => {
+  const user = userEvent.setup();
+  const v1: WorkstationLogonPolicy = { version: 1, policies: [] };
+  client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <OverlayProvider>
+        <WorkstationRule value={v1} disabled={false} onSave={async () => ({ ok: true, savedText: "Сохранено" })} />
+      </OverlayProvider>
+    </QueryClientProvider>,
+  );
+
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  const addBtn = within(drawer).getByRole("button", { name: "Добавить исключение" });
+  await waitFor(() => expect((addBtn as HTMLButtonElement).disabled).toBe(false));
+  await user.click(addBtn);
+  const who = within(drawer).getByRole("combobox", { name: "Для кого" });
+  await user.click(who);
+  await user.click(await screen.findByRole("option", { name: "WS-014" }));
+  expect((who as HTMLInputElement).value).toBe("WS-014");
+
+  controlsFleet = controlsFleet.map((item) =>
+    item.station_id === "ws-014" ? { ...item, display_name: "WS-014 (example.test)" } : item,
+  );
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["workstations.overview", "station-hours-controls"], exact: true });
+  });
+  await waitFor(() => {
+    expect((within(drawer).getByRole("combobox", { name: "Для кого" }) as HTMLInputElement).value).toBe("WS-014 (example.test)");
+  });
 });
 
 it("disables and re-enables the workstation rule without removing its configured hours", async () => {
