@@ -597,9 +597,10 @@ function AgentsContent() {
               await client.invalidateQueries({ queryKey: ["admin-agents"] });
             }}/>
           : null}
-        {!selected.dc_role_confirmation && (dcAudit || workstationAudit || (auditRole === "workstation" || auditRole === "domain_controller")
-          && (selected.firewall_audit_plan_v1 || selected.firewall_audit_restore_incompatible
-            || selected.workstation_firewall_collection_suspended))
+        {!selected.dc_role_confirmation && !(workstationAudit && selected.status === "active")
+          && (dcAudit || (auditRole === "workstation" || auditRole === "domain_controller")
+            && (selected.firewall_audit_plan_v1 || selected.firewall_audit_restore_incompatible
+              || selected.workstation_firewall_collection_suspended))
           && (access?.platform_owner || access?.capabilities.includes("access.manage"))
           ? <FirewallAuditPlanControls sessionKey={sessionKey} agent={selected} busy={action.isPending} timeZone={timeZone}
             onlyWhenActionNeeded={auditRole === "domain_controller"}

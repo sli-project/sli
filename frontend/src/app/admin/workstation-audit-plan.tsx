@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { AppControlStatus, OutlookNtlmStatus, SmbClientStatus } from "./app-control-status";
-import { DefenderStatus } from "./defender-status";
+import { AppControlStatus, OutlookNtlmStatus, SmbClientStatus, useAppControlAudit } from "./app-control-status";
+import { DEFENDER_EVENTS, DefenderDetails, useDefenderAudit } from "./defender-status";
+import { FirewallAuditWorkstationDetails, useFirewallAuditPlan } from "./firewall-audit-plan";
 import { WorkstationSigmaStatus } from "./workstation-sigma-status";
-import { WorkstationSysmonStatus } from "./workstation-sysmon-status";
+import { useWorkstationSysmonAudit, WorkstationSysmonStatus } from "./workstation-sysmon-status";
 import { api, ApiResponseError, type AgentItem, type AgentWindowsAudit } from "../../api/client";
-import type { WorkstationAuditInput, WorkstationAuditPlan } from "../../api/agent-audit-types";
+import type { AppControlLog, WorkstationAuditInput, WorkstationAuditPlan } from "../../api/agent-audit-types";
 import { Button } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { isStalePlanError } from "./agent-audit-plan";
@@ -196,6 +197,14 @@ export function WorkstationAuditPlanControls({
   const [removalSupportByRevision, setRemovalSupportByRevision] = useState<{ revision: number; supported: boolean }>();
   const [confirmKind, setConfirmKind] = useState<ConfirmKind | null>(null);
   const [bulkPending, setBulkPending] = useState(false);
+  const agentKey = JSON.stringify([sessionKey, agent.id, agent.policy_revision]);
+  const [appControlState, setAppControlState] = useState<{ identity: string; log: AppControlLog; touched: boolean }>({
+    identity: agentKey,
+    log: "integrity",
+    touched: false,
+  });
+  const appControlLog: AppControlLog = appControlState.identity === agentKey ? appControlState.log : "integrity";
+  const appControlTouched = appControlState.identity === agentKey && appControlState.touched;
 
   if (current.data && (lastLoaded?.agentId !== agent.id || lastLoaded.plan !== current.data)) {
     setLastLoaded({ agentId: agent.id, plan: current.data });
@@ -220,6 +229,45 @@ export function WorkstationAuditPlanControls({
 
   const globalDisabled = agent.status !== "active" || !canManage || busy || bulkPending;
   const controlsDisabled = globalDisabled || !isCurrent;
+
+  const defender = useDefenderAudit({
+    sessionKey,
+    agentId: agent.id,
+    revision: agent.policy_revision,
+    disabled: controlsDisabled,
+    onError: () => setExpandedRow("defender"),
+  });
+  const appControl = useAppControlAudit({
+    sessionKey,
+    agentId: agent.id,
+    revision: agent.policy_revision,
+    log: appControlLog,
+  });
+  const outlookNtlm = useAppControlAudit({
+    sessionKey,
+    agentId: agent.id,
+    revision: agent.policy_revision,
+    log: "outlook_ntlm",
+  });
+  const smbClient = useAppControlAudit({
+    sessionKey,
+    agentId: agent.id,
+    revision: agent.policy_revision,
+    log: "smb_client",
+  });
+  const sysmon = useWorkstationSysmonAudit({
+    sessionKey,
+    agentId: agent.id,
+    revision: agent.policy_revision,
+  });
+  const firewall = useFirewallAuditPlan({
+    agent,
+    sessionKey,
+    busy: globalDisabled,
+    canManage,
+    enabled: !agent.dc_role_confirmation,
+    onSaved,
+  });
 
   const isPendingActive = (state?: PendingState) => {
     if (!state) return false;
@@ -603,35 +651,167 @@ export function WorkstationAuditPlanControls({
     || processesUnavailable
     || (commandLineChecked && livePlan?.command_line !== true);
 
-  const tableRows: AuditTableRow[] = computedRows.map(row => {
-    const retryAction = rowErrors[row.spec.key]?.retry;
-    return {
-      key: row.spec.key,
-      title: row.title,
-      detect: row.detect,
-      statusText: row.statusText,
-      statusTone: row.statusTone,
-      checked: row.checked,
-      switchDisabled: row.switchDisabled,
-      settings: row.settings,
-      eventIds: row.eventIds,
-      issueText: row.failureReason ?? row.blockReason,
-      issueTone: row.failureReason ? "alert" : "status",
-      canRetry: row.canRetry,
-      onToggle: next => toggleRow(row, next),
-      onRetry: retryAction ? () => runRetry(retryAction) : undefined,
-      optional: row.spec.hasCommandLine ? {
-        title: t("agents.auditTable.optional.commandLine.title"),
-        warning: t("agents.auditTable.optional.commandLine.warning"),
-        checked: commandLineChecked,
-        disabled: commandLineDisabled,
-        onToggle: next => {
-          if (next) setConfirmKind("commandLine");
-          else runCommandLineChange(false);
-        },
-      } : undefined,
-    };
-  });
+  const tableRows: AuditTableRow[] = [
+    ...computedRows.map(row => {
+      const retryAction = rowErrors[row.spec.key]?.retry;
+      return {
+        key: row.spec.key,
+        title: row.title,
+        detect: row.detect,
+        statusText: row.statusText,
+        statusTone: row.statusTone,
+        checked: row.checked,
+        switchDisabled: row.switchDisabled,
+        settings: row.settings,
+        eventIds: row.eventIds,
+        issueText: row.failureReason ?? row.blockReason,
+        issueTone: row.failureReason ? "alert" as const : "status" as const,
+        canRetry: row.canRetry,
+        onToggle: (next: boolean) => toggleRow(row, next),
+        onRetry: retryAction ? () => runRetry(retryAction) : undefined,
+        optional: row.spec.hasCommandLine ? {
+          title: t("agents.auditTable.optional.commandLine.title"),
+          warning: t("agents.auditTable.optional.commandLine.warning"),
+          checked: commandLineChecked,
+          disabled: commandLineDisabled,
+          onToggle: (next: boolean) => {
+            if (next) setConfirmKind("commandLine");
+            else runCommandLineChange(false);
+          },
+        } : undefined,
+        extraDetails: row.spec.hasCommandLine ? <WorkstationSigmaStatus
+          sessionKey={sessionKey}
+          agentId={agent.id}
+          revision={agent.policy_revision}
+          timeZone={timeZone}
+          canManage={canManage}
+          disabled={controlsDisabled}
+        /> : undefined,
+      };
+    }),
+    ...(!defender.hidden ? [{
+      key: "defender",
+      title: t("agents.auditTable.ws.defender.title"),
+      detect: t("agents.auditTable.ws.defender.detect"),
+      statusText: defender.statusText,
+      statusTone: defender.statusTone,
+      hasSwitch: true,
+      checked: defender.checked,
+      switchDisabled: controlsDisabled || defender.busy || !defender.canToggle,
+      settings: [],
+      eventIds: [],
+      onToggle: (next: boolean) => { void defender.requestToggle(next); },
+      renderDetails: () => <DefenderDetails state={defender} timeZone={timeZone}/>,
+    }] : []),
+    ...(!(!appControlTouched && appControl.hidden) ? [{
+      key: "app_control",
+      title: t("agents.auditTable.ws.app_control.title"),
+      detect: t("agents.auditTable.ws.app_control.detect"),
+      statusText: appControl.statusText,
+      statusTone: appControl.statusTone,
+      hasSwitch: false,
+      checked: false,
+      switchDisabled: true,
+      settings: [],
+      eventIds: [],
+      onToggle: () => {},
+      renderDetails: () => <AppControlStatus
+        sessionKey={sessionKey}
+        agentId={agent.id}
+        revision={agent.policy_revision}
+        timeZone={timeZone}
+        canManage={canManage}
+        disabled={globalDisabled}
+        log={appControlLog}
+        onLogChange={next => setAppControlState({ identity: agentKey, log: next, touched: true })}
+        audit={appControl}
+      />,
+    }] : []),
+    ...(!outlookNtlm.hidden ? [{
+      key: "outlook_ntlm",
+      title: t("agents.auditTable.ws.outlook_ntlm.title"),
+      detect: t("agents.auditTable.ws.outlook_ntlm.detect"),
+      statusText: outlookNtlm.statusText,
+      statusTone: outlookNtlm.statusTone,
+      hasSwitch: false,
+      checked: false,
+      switchDisabled: true,
+      settings: [],
+      eventIds: [],
+      onToggle: () => {},
+      renderDetails: () => <OutlookNtlmStatus
+        sessionKey={sessionKey}
+        agentId={agent.id}
+        revision={agent.policy_revision}
+        timeZone={timeZone}
+        canManage={canManage}
+        disabled={globalDisabled}
+        audit={outlookNtlm}
+      />,
+    }] : []),
+    ...(!smbClient.hidden ? [{
+      key: "smb_client",
+      title: t("agents.auditTable.ws.smb_client.title"),
+      detect: t("agents.auditTable.ws.smb_client.detect"),
+      statusText: smbClient.statusText,
+      statusTone: smbClient.statusTone,
+      hasSwitch: false,
+      checked: false,
+      switchDisabled: true,
+      settings: [],
+      eventIds: [],
+      onToggle: () => {},
+      renderDetails: () => <SmbClientStatus
+        sessionKey={sessionKey}
+        agentId={agent.id}
+        revision={agent.policy_revision}
+        timeZone={timeZone}
+        canManage={canManage}
+        disabled={globalDisabled}
+        audit={smbClient}
+      />,
+    }] : []),
+    ...(!sysmon.hidden ? [{
+      key: "sysmon",
+      title: t("agents.auditTable.ws.sysmon.title"),
+      detect: t("agents.auditTable.ws.sysmon.detect"),
+      statusText: sysmon.statusText,
+      statusTone: sysmon.statusTone,
+      hasSwitch: false,
+      checked: false,
+      switchDisabled: true,
+      settings: [],
+      eventIds: [],
+      onToggle: () => {},
+      renderDetails: () => <WorkstationSysmonStatus
+        sessionKey={sessionKey}
+        agentId={agent.id}
+        revision={agent.policy_revision}
+        timeZone={timeZone}
+        canManage={canManage}
+        disabled={globalDisabled}
+        audit={sysmon}
+      />,
+    }] : []),
+    ...(!firewall.hidden ? [{
+      key: "firewall",
+      title: t("agents.auditTable.row.firewall.title"),
+      detect: t("agents.auditTable.row.firewall.detect"),
+      statusText: firewall.statusText,
+      statusTone: firewall.statusTone,
+      hasSwitch: false,
+      checked: false,
+      switchDisabled: true,
+      settings: [],
+      eventIds: [],
+      onToggle: () => {},
+      renderDetails: () => <FirewallAuditWorkstationDetails agent={agent} timeZone={timeZone} state={firewall}/>,
+    }] : []),
+  ];
+
+  const defenderVisible = !defender.hidden;
+  const enabledSummaryCount = enabledRowCount + (defenderVisible && defender.checked ? 1 : 0);
+  const totalSummaryCount = totalRowCount + (defenderVisible ? 1 : 0);
 
   const confirmDialog: AuditConfirmDialog | null = confirmKind === "commandLine" ? {
     title: t("agents.auditTable.optional.commandLine.title"),
@@ -653,6 +833,17 @@ export function WorkstationAuditPlanControls({
       setConfirmKind(null);
       runRestore();
     },
+  } : defender.confirm ? {
+    title: t(defender.confirm.enabled ? "agents.defender.start" : "agents.defender.stop"),
+    description: defender.confirm.enabled
+      ? `Microsoft-Windows-Windows Defender/Operational · ${DEFENDER_EVENTS.join(", ")}`
+      : t("agents.defender.clear"),
+    extra: defender.confirm.enabled ? undefined
+      : <p>{`Microsoft-Windows-Windows Defender/Operational · ${DEFENDER_EVENTS.join(", ")}`}</p>,
+    confirmLabel: t("agents.defender.confirm"),
+    confirmDisabled: controlsDisabled || defender.busy,
+    onClose: () => defender.cancelConfirm(),
+    onConfirm: () => { void defender.confirmToggle(); },
   } : null;
 
   const effectiveGlobalError = globalError ? {
@@ -670,8 +861,8 @@ export function WorkstationAuditPlanControls({
     expandedRow={expandedRow}
     onToggleExpand={key => setExpandedRow(prev => prev === key ? null : key)}
     hasReport={hasReport}
-    enabledCount={enabledRowCount}
-    totalCount={totalRowCount}
+    enabledCount={enabledSummaryCount}
+    totalCount={totalSummaryCount}
     showEnableAll={!allComplete}
     enableAllDisabled={controlsDisabled || !enableAllGroups.length}
     onEnableAll={enableAll}
@@ -683,18 +874,5 @@ export function WorkstationAuditPlanControls({
     retryDisabled={controlsDisabled}
     globalError={effectiveGlobalError}
     confirmDialog={confirmDialog}
-  >
-    {basePlan && canManage && agent.status === "active" ? <>
-      <WorkstationSigmaStatus sessionKey={sessionKey} agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>
-      <WorkstationSysmonStatus sessionKey={sessionKey} key={"sysmon-" + sessionKey + agent.id + agent.policy_revision}
-        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>
-      <DefenderStatus agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>
-      <AppControlStatus sessionKey={sessionKey} key={agent.id + agent.policy_revision}
-        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>
-      <OutlookNtlmStatus sessionKey={sessionKey} key={"ntlm-" + agent.id + agent.policy_revision}
-        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>
-      <SmbClientStatus sessionKey={sessionKey} key={"smb-" + agent.id + agent.policy_revision}
-        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>
-    </> : null}
-  </AuditTableView>;
+  />;
 }

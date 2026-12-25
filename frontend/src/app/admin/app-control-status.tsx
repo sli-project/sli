@@ -4,6 +4,7 @@ import { api } from "../../api/client";
 import type { AppControlAction, AppControlInput, AppControlLog, AppControlPlan, OutlookProcessMatch } from "../../api/agent-audit-types";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
+import type { AuditRowTone } from "./audit-settings-table";
 
 const appControlLogs = {
   deployment: "Microsoft-Windows-AppLocker/Packaged app-Deployment",
@@ -16,7 +17,7 @@ const logs = { ...appControlLogs, outlook_ntlm: ntlmProvider + "/Operational", s
 const ids = { deployment: [8023, 8039, 8040], script: [8029, 8039, 8040], integrity: [3076, 3077, 3089], outlook_ntlm: [4020, 4021], smb_client: [31017] };
 const matches: OutlookProcessMatch[] = ["classic_path", "new_path", "classic_name", "new_name", "outlook_stem", "olk_stem"];
 const label = (key: string | number) => t(("agents.appControl." + key) as MessageKey);
-type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string };
+type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string; canManage?: boolean; disabled?: boolean };
 type Observation = NonNullable<AppControlPlan["observation"]>;
 
 function confirmedSmb(observation?: Observation | null) {
@@ -46,12 +47,12 @@ function OutlookSample({ observation, timeZone }: { observation: Observation; ti
           })}</ul>
         </li>;
       })}</ul>
-      <details>
-        <summary>{label("records")}</summary>
+      <div className="sli-app-control-records">
+        <strong>{label("records")}</strong>
         <ul>{events.map(item => <li key={item.record}>
           {formatDateTime(item.at, timeZone)} · {item.id} · #{item.record} · {label("outlook." + item.process_match)}
         </li>)}</ul>
-      </details>
+      </div>
     </> : <p>{label(observation.status === "partial" ? "outlook.incomplete" : "outlook.empty")}</p>}
   </>;
 }
@@ -64,8 +65,8 @@ function Sample({ observation, log, timeZone }: { observation: Observation; log:
       const count = events.filter(item => item.id === id).length;
       return count > 0 ? <li key={id}>{id} · {label(id)} · <strong>{count}</strong></li> : null;
     })}</ul> : <p>{label(log !== "smb_client" ? "empty" : observation.status === "partial" ? "smb.incomplete" : "smb.empty")}</p>}
-    {events.length > 0 && <details>
-      <summary>{label("records")}</summary>
+    {events.length > 0 && <div className="sli-app-control-records">
+      <strong>{label("records")}</strong>
       <ul>{events.map(item => {
         const linked = item.id === 3089 && item.activity
           ? events.filter(other => other.activity === item.activity && (other.id === 3076 || other.id === 3077)) : [];
@@ -73,17 +74,23 @@ function Sample({ observation, log, timeZone }: { observation: Observation; log:
           {item.id === 3089 && (linked.length === 1 ? " → " + linked[0].id + " #" + linked[0].record : " · " + label("unlinked"))}
         </li>;
       })}</ul>
-    </details>}
+    </div>}
   </>;
 }
 
-function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log: AppControlLog }) {
+export function useAppControlAudit({
+  sessionKey,
+  agentId,
+  revision,
+  log,
+}: {
+  sessionKey?: string;
+  agentId: string;
+  revision: number;
+  log: AppControlLog;
+}) {
   const outlook = log === "outlook_ntlm";
   const smb = log === "smb_client";
-  const [confirm, setConfirm] = useState<{ action: AppControlAction; digest: string; selected: number[] }>();
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [expired, setExpired] = useState(0);
   const input = (action: AppControlAction): AppControlInput =>
     ({ agent_id: agentId, expected_revision: revision, app_control: log, action });
   const current = useQuery({
@@ -91,6 +98,66 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
     queryFn: () => api.previewAppControl(input("inspect")),
     refetchInterval: 30_000, retry: false, staleTime: 0, gcTime: 0,
   });
+  const plan = current.data;
+  const valid = Boolean(
+    plan && !current.isError && current.isFetchedAfterMount
+    && plan.revision === revision && plan.channel === logs[log]
+    && (!outlook || plan.provider === ntlmProvider)
+    && (!smb || plan.provider === smbProvider),
+  );
+  const hidden = Boolean(
+    !current.isError && (
+      !plan
+      || plan.state === "hidden"
+      || plan.state === "unsupported"
+      || (valid && !plan.subscribed && !plan.restore_required
+        && plan.state === "observed" && plan.observation?.status === "unsupported")
+    ),
+  );
+
+  let statusText = "—";
+  let statusTone: AuditRowTone = "muted";
+  if (valid && plan && !current.isFetching) {
+    if (plan.subscribed === true) {
+      statusText = t("agents.auditTable.enabled");
+      statusTone = "ok";
+    } else if (plan.subscribed === false && (plan.state === "observed" || plan.state === "off")) {
+      statusText = t("agents.auditTable.disabled");
+      statusTone = "muted";
+    }
+  }
+
+  return { current, plan, valid, hidden, statusText, statusTone, log };
+}
+
+export type AppControlAuditState = ReturnType<typeof useAppControlAudit>;
+
+function Channel({
+  sessionKey,
+  agentId,
+  revision,
+  timeZone,
+  log,
+  canManage = true,
+  disabled = false,
+  audit,
+}: Props & { log: AppControlLog; audit?: AppControlAuditState }) {
+  const outlook = log === "outlook_ntlm";
+  const smb = log === "smb_client";
+  const [confirm, setConfirm] = useState<{ action: AppControlAction; digest: string; selected: number[] }>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [expired, setExpired] = useState(0);
+  const controlsDisabled = !canManage || disabled;
+  const input = (action: AppControlAction): AppControlInput =>
+    ({ agent_id: agentId, expected_revision: revision, app_control: log, action });
+  const localAudit = useQuery({
+    queryKey: ["app-control-status", sessionKey, agentId, revision, log],
+    queryFn: () => api.previewAppControl(input("inspect")),
+    enabled: !audit,
+    refetchInterval: 30_000, retry: false, staleTime: 0, gcTime: 0,
+  });
+  const current = audit?.current ?? localAudit;
   const plan = current.data;
   const deadline = current.dataUpdatedAt + 1000 * (plan?.fresh_seconds ?? 0);
   useEffect(() => {
@@ -119,7 +186,7 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
   if (observation && plan.can_restore) actions.push("restore");
 
   async function change(action: AppControlAction) {
-    if (busy || !actions.includes(action)) return;
+    if (busy || controlsDisabled || !actions.includes(action)) return;
     setBusy(true);
     setFailed(false);
     try {
@@ -175,52 +242,43 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
       {(confirm.action === "enable" || confirm.action === "subscribe") && <ul>
         {confirm.selected.map(id => <li key={id}>{id} · {label(id)}</li>)}
       </ul>}
-      <button type="button" className="sli-ds-button" disabled={busy} onClick={() => setConfirm(undefined)}>{t("pluginPage.checks.cancel")}</button>{" "}
-      <button type="button" className="sli-ds-button" disabled={busy} onClick={() => change(confirm.action)}>{label("confirm")}</button>
+      <div className="sli-ds-form__actions">
+        <button type="button" className="sli-ds-button" disabled={busy} onClick={() => setConfirm(undefined)}>{t("pluginPage.checks.cancel")}</button>
+        <button type="button" className="sli-ds-button" disabled={busy || controlsDisabled} onClick={() => change(confirm.action)}>{label("confirm")}</button>
+      </div>
     </> : <div className="sli-ds-form__actions">
-      {actions.map(action => <button type="button" key={action} className="sli-ds-button" disabled={busy}
+      {actions.map(action => <button type="button" key={action} className="sli-ds-button" disabled={busy || controlsDisabled}
         onClick={() => change(action)}>{label(action)}</button>)}
     </div>}
   </>;
 }
 
-export function AppControlStatus(props: Props) {
-  const [open, setOpen] = useState(false);
-  const [log, setLog] = useState<AppControlLog>("integrity");
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{label("title")}</summary>
-    {open && <div className="sli-app-control-channel">
-      <p>{label("scope")}</p>
-      <label>{label("channel")}{" "}
-        <select value={log} onChange={event => setLog(event.target.value as AppControlLog)}>
-          {Object.keys(appControlLogs).map(key => <option key={key} value={key}>{label(key)}</option>)}
-        </select>
-      </label>
-      <Channel {...props} log={log} key={log}/>
-    </div>}
-  </details>;
+export function AppControlStatus(props: Props & {
+  log?: AppControlLog;
+  onLogChange?: (log: AppControlLog) => void;
+  audit?: AppControlAuditState;
+}) {
+  const [localLog, setLocalLog] = useState<AppControlLog>("integrity");
+  const log = props.log ?? localLog;
+  const setLog = props.onLogChange ?? setLocalLog;
+  return <div className="sli-app-control-channel">
+    <label>{label("channel")}{" "}
+      <select value={log} onChange={event => setLog(event.target.value as AppControlLog)}>
+        {Object.keys(appControlLogs).map(key => <option key={key} value={key}>{label(key)}</option>)}
+      </select>
+    </label>
+    <Channel {...props} log={log} key={log}/>
+  </div>;
 }
 
-export function OutlookNtlmStatus(props: Props) {
-  const [open, setOpen] = useState(false);
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{label("outlook.title")}</summary>
-    {open && <div className="sli-app-control-channel sli-outlook-ntlm">
-      <p>{label("outlook.scope")}</p>
-      <p>{label("outlook.evidence")}</p>
-      <Channel {...props} log="outlook_ntlm"/>
-    </div>}
-  </details>;
+export function OutlookNtlmStatus(props: Props & { audit?: AppControlAuditState }) {
+  return <div className="sli-app-control-channel sli-outlook-ntlm">
+    <Channel {...props} log="outlook_ntlm"/>
+  </div>;
 }
 
-export function SmbClientStatus(props: Props) {
-  const [open, setOpen] = useState(false);
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{label("smb.title")}</summary>
-    {open && <div className="sli-app-control-channel sli-smb-client">
-      <p>{label("smb.scope")}</p>
-      <p>{label("smb.safety")}</p>
-      <Channel {...props} log="smb_client"/>
-    </div>}
-  </details>;
+export function SmbClientStatus(props: Props & { audit?: AppControlAuditState }) {
+  return <div className="sli-app-control-channel sli-smb-client">
+    <Channel {...props} log="smb_client"/>
+  </div>;
 }

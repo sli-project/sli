@@ -21,15 +21,15 @@ function open() {
   render(<QueryClientProvider client={new QueryClient()}>
     <SmbClientStatus agentId="fixture" revision={4} timeZone="UTC"/>
   </QueryClientProvider>);
-  fireEvent.click(screen.getByText(t("agents.appControl.smb.title")));
 }
 
-it("shows only rejected guest logons and the manifest version, with no write under Group Policy", async () => {
+it("shows only rejected guest logons and the manifest version, with no write under Group Policy and no details markup", async () => {
   const inspect = vi.spyOn(api, "previewAppControl").mockResolvedValue(active);
   open();
   await screen.findByText(/^31017 ·/);
+  expect(document.querySelector("details")).toBeNull();
   expect(screen.getByText(t("agents.appControl.smb.version", { version: "0" }))).toBeTruthy();
-  expect(screen.getByText(t("agents.appControl.smb.safety"))).toBeTruthy();
+  expect(screen.queryByText(/оставляет без изменений гостевой|leaves guest access/i)).toBeNull();
   expect(screen.queryByText(/31018|31022/)).toBeNull();
   expect(inspect).toHaveBeenCalledWith({ agent_id: "fixture", expected_revision: 4, app_control: "smb_client", action: "inspect" });
   expect(screen.queryByRole("button", { name: t("agents.appControl.enable") })).toBeNull();

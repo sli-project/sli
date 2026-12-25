@@ -30,7 +30,6 @@ function open() {
   render(<QueryClientProvider client={new QueryClient()}>
     <AppControlStatus agentId="fixture" revision={4} timeZone="UTC"/>
   </QueryClientProvider>);
-  fireEvent.click(screen.getByText(t("agents.appControl.title")));
 }
 
 it.each(["probe", "subscribe", "enable", "restore", "stop"] as const)(
@@ -48,10 +47,11 @@ it.each(["probe", "subscribe", "enable", "restore", "stop"] as const)(
     await waitFor(() => expect(apply).toHaveBeenCalledWith({ ...input, plan_sha256: "digest" }));
   });
 
-it("keeps audit, block and signature distinct, matching only one decision by ActivityID", async () => {
+it("keeps audit, block and signature distinct, matching only one decision by ActivityID without details markup", async () => {
   vi.spyOn(api, "previewAppControl").mockResolvedValue(active);
   open();
   expect(await screen.findByText(/^3076 ·/)).toBeTruthy();
+  expect(document.querySelector("details")).toBeNull();
   expect(screen.getByText(/^3077 ·/)).toBeTruthy();
   expect(screen.getByText(/-60/)).toBeTruthy();
   expect(screen.getByText(t("agents.appControl.sample"))).toBeTruthy();

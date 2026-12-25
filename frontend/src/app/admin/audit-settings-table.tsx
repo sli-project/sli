@@ -29,6 +29,7 @@ export type AuditTableRow = {
   detect: string;
   statusText: string;
   statusTone?: AuditRowTone;
+  hasSwitch?: boolean;
   checked: boolean;
   switchDisabled: boolean;
   settings: AuditSettingDetail[];
@@ -39,6 +40,8 @@ export type AuditTableRow = {
   onToggle: (next: boolean) => void;
   onRetry?: () => void;
   optional?: AuditOptionalSwitch;
+  extraDetails?: ReactNode;
+  renderDetails?: () => ReactNode;
 };
 
 export type AuditConfirmDialog = {
@@ -214,7 +217,7 @@ export function AuditTableView({
       width: "8%",
       align: "end",
       renderHeader: () => <span className="sli-ds-sr-only">{t("agents.auditTable.col.toggle")}</span>,
-      render: row => <div className="sli-agent-audit-table__switch"
+      render: row => row.hasSwitch === false ? null : <div className="sli-agent-audit-table__switch"
         onClick={event => event.stopPropagation()}
         onKeyDown={event => event.stopPropagation()}>
         <Switch className="sli-ds-switch" aria-label={row.title}
@@ -227,6 +230,9 @@ export function AuditTableView({
   ];
 
   function renderDetails(row: AuditTableRow) {
+    if (row.renderDetails) {
+      return <div className="sli-agent-audit-details">{row.renderDetails()}</div>;
+    }
     return <div className="sli-agent-audit-details">
       {row.settings.length > 0 ? <div className="sli-agent-audit-details__grid" role="group" aria-label={row.title}>
         <div className="sli-agent-audit-details__head">
@@ -264,6 +270,7 @@ export function AuditTableView({
           </Switch>
         </div>
       </div> : null}
+      {row.extraDetails}
     </div>;
   }
 
