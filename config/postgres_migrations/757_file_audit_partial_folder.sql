@@ -8,6 +8,11 @@ do $$ begin
         raise exception 'file_audit_partial_folder757_preflight' using errcode='55000';
     end if;
 end $$;
+set local role adlog_file_audit_owner;
+create index file_audit_first_page757 on sli_plugin_file_audit.access_snapshots
+    (agent_id,source_instance_id,collection_scope_id,observed_at desc,snapshot_id desc)
+    where snapshot->'page_number'='0'::jsonb;
+reset role;
 set local role adlog_storage_owner;
 
 create table public.file_audit_partial_folder_restore757(signature text primary key,definition text not null);
@@ -21,18 +26,19 @@ from (values ('public.file_permissions_allowed405(uuid,text,text,boolean)'),
 create function public.file_audit_folder_covered757(p_agent uuid,p_scope text,p_revision text)
 returns boolean language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     select coalesce((
-        select exists(select 1 from jsonb_array_elements(h.snapshot->'objects') o
+        select exists(select 1 from jsonb_array_elements(first.snapshot->'objects') o
             where o->>'object_type'='directory' and o->>'path'=r->>'path' and o->'sacl_missing'='false'::jsonb)
         from public.sli_agents a
         cross join lateral jsonb_array_elements(a.file_audit#>'{request,config,roots}') r
-        join sli_plugin_file_audit.access_snapshots h on h.agent_id=a.id
-            and h.source_instance_id=coalesce(a.source_host_id,a.host_id)::text
-            and h.collection_scope_id=p_scope
-        where a.id=p_agent and r->>'collection_scope_id'=p_scope
-          and h.snapshot->'page_number'='0'::jsonb
-          and (p_revision is null or h.snapshot->>'policy_revision'=p_revision)
-        order by h.observed_at desc,h.snapshot_id desc
-        limit 1),false)
+        -- The newest first page by file_audit_first_page757; only that one page is opened.
+        cross join lateral (
+            select h.snapshot from sli_plugin_file_audit.access_snapshots h
+            where h.agent_id=a.id and h.source_instance_id=coalesce(a.source_host_id,a.host_id)::text
+              and h.collection_scope_id=p_scope and h.snapshot->'page_number'='0'::jsonb
+              and (p_revision is null or h.snapshot->>'policy_revision'=p_revision)
+            order by h.observed_at desc,h.snapshot_id desc
+            limit 1) first
+        where a.id=p_agent and r->>'collection_scope_id'=p_scope),false)
 $$;
 revoke all on function public.file_audit_folder_covered757(uuid,text,text) from public;
 

@@ -172,14 +172,23 @@ public sealed partial class FileAuditReportTests
                 """, owner);
             return (string)(await command.ExecuteScalarAsync(ct))!;
         }
+        async Task<bool> Index()
+        {
+            await using var command = new NpgsqlCommand(
+                "select to_regclass('sli_plugin_file_audit.file_audit_first_page757') is not null", owner);
+            return (bool)(await command.ExecuteScalarAsync(ct))!;
+        }
         var before = await Functions();
         var migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/757_file_audit_partial_folder.sql");
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         var after = await Functions();
         Assert.Contains("file_audit_folder_covered757", after);
+        Assert.True(await Index());
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         Assert.Equal(before, await Functions());
+        Assert.False(await Index());
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         Assert.Equal(after, await Functions());
+        Assert.True(await Index());
     }
 }
