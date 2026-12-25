@@ -46,6 +46,14 @@ public sealed class EventsJournalV2Tests
                 return Task.FromResult<IReadOnlyList<JsonObject>>([]);
             if (sql.Contains("array_agg(s.id::text)"))
                 return Task.FromResult<IReadOnlyList<JsonObject>>([new JsonObject { ["ids"] = new JsonArray() }]);
+            if (sql.Contains("as network_events"))
+                return Task.FromResult<IReadOnlyList<JsonObject>>([new JsonObject
+                {
+                    ["domains"] = new JsonArray(),
+                    ["servers"] = new JsonArray(),
+                    ["full_domains"] = true,
+                    ["network_events"] = false,
+                }]);
             if (sql.Contains("as window_event"))
             {
                 var at = DateTimeOffset.Parse(At);
