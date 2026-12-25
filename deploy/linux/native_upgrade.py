@@ -1045,6 +1045,7 @@ def reuse_existing(candidate):
         if previous == root:
             # Same release retry repeats acceptance only, never bootstrap or SQL.
             install.configure_guarded(candidate, operation_locked=True)
+            (install.STATE / 'reuse-package.json').unlink(missing_ok=True)
             return
     version = package_metadata(root)['version']
     for path in TRANSACTIONS.iterdir():
@@ -1055,6 +1056,7 @@ def reuse_existing(candidate):
     prepare(candidate, uuid.uuid4().hex, target_version=version,
             previous_version=package_metadata(previous)['version'], reuse_existing=True)
     configure_package(candidate, version)
+    (install.STATE / 'reuse-package.json').unlink(missing_ok=True)
 
 
 def latest_package_transaction(version):

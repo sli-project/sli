@@ -409,6 +409,40 @@ def saved_storage():
     return json.loads(install.trusted(path)) if path.exists() else None
 
 
+def read_backup_policy(root=None, manifest=None):
+    try:
+        from deploy.linux import native_backup_settings
+    except ModuleNotFoundError:
+        if root is None or manifest is None:
+            raise
+        code = (
+            'import json, sys\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'from deploy.linux.native_backup_settings import SettingsError, read_policy\n'
+            'try:\n'
+            '    print(json.dumps(read_policy()))\n'
+            'except SettingsError:\n'
+            '    print(json.dumps({"enabled": False}))\n'
+        )
+        output = command([manifest['python'], '-I', '-B', '-c', code, str(root)],
+                         code='native_setup_install_failed', cwd=root, env=install.environment()).strip()
+        return json.loads(output)
+    try:
+        return native_backup_settings.read_policy()
+    except native_backup_settings.SettingsError:
+        return {'enabled': False}
+
+
+def restore_backup_schedule(root=None, manifest=None):
+    if install.backup_schedule() in {'not-found', 'masked', 'masked-runtime'}:
+        return False
+    policy = read_backup_policy(root, manifest)
+    if policy is None or policy.get('enabled'):
+        command(['systemctl', 'enable', install.BACKUP_TIMER], code='native_setup_install_failed')
+        return True
+    return False
+
+
 def external_archive_device(machine, site):
     selection = site.get('event_archive_volume')
     if not selection or selection[0] != 'external':
@@ -489,14 +523,25 @@ def configure(args):
         require(args.directory is None or args.directory == saved.get('directory'), 'native_setup_storage_conflict')
     installed_path = install.STATE / 'installed.json'
     installed = json.loads(install.trusted(installed_path)) if installed_path.exists() else None
-    if getattr(args, 'reuse_existing', False):
+    marker = install.STATE / 'reuse-package.json'
+    retained = bool(installed and existing and saved and marker.exists())
+    if getattr(args, 'reuse_existing', False) or retained:
         require(installed and existing and saved, 'native_reuse_installation_required')
         pending = install.STATE / 'pending-release.json'
         require(pending.exists(), 'native_setup_not_staged')
         release = json.loads(install.trusted(pending))['release']
+        installed_release = Path(installed['release'])
+        if installed_release.name != release and not installed_release.exists():
+            print(installed_release.name, file=sys.stderr)
+            raise RuntimeError('native_reuse_previous_version_required')
         root, manifest, _ = install.inventory(release)
         script = root / 'deploy/linux/native_upgrade.py'
         install.trusted(script)
+        if marker.exists():
+            with host.administrative_lock(wait=True):
+                restored = machine.restore_removed_units()
+            if restored:
+                restore_backup_schedule(root, manifest)
         # Explicit handoff to the newly unpacked, verified release. Do not use
         # launch/dispatch: those intentionally select the previous coordinator.
         os.chdir(root)
@@ -546,6 +591,8 @@ def configure(args):
                 code='native_setup_install_failed', cwd=root, env=env)
     else:
         with host.administrative_lock(wait=True):
+            if hasattr(machine, 'start_prepared_mount'):
+                machine.start_prepared_mount()
             machine.receipt()
         receipt = json.loads(install.trusted(install.STATE / 'package-install.json'))
         require(receipt.get('site_sha256') == install.site_digest(site), 'native_setup_configuration_conflict')

@@ -1006,8 +1006,8 @@ def main(argv=None):
             inventory(release)
             atomic(STATE / "pending-release.json", {"schema_version": 1, "release": release})
             if (STATE / "reuse-package.json").exists():
-                print("Retained SLI installation. Run sudo sli-setup --reuse-existing / "
-                      "Сохранена установка SLI: запустите sudo sli-setup --reuse-existing.")
+                print("Retained SLI installation found. Run sudo sli-setup to start it. / "
+                      "Найдена сохранённая установка SLI. Запустите sudo sli-setup.")
             else:
                 print("Packages installed. Run sudo sli-setup to configure and start SLI.")
             return 0
