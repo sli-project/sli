@@ -55,10 +55,11 @@ Since the release of 18 December 2026.
 - На файловых серверах записываются изменение, удаление и смена прав. Успешное чтение файлов не записывается.
 - Аудит папок рассчитан на небольшие папки. На один файловый сервер помещается обычно от 8 до 20 тысяч файлов и папок, при очень длинных путях меньше. Дальше SLI аудит не ставит и сообщает об этом на экране. Включение большой папки идёт больше часа, отменить его нельзя.
 - Если папку переименовали после включения аудита, после выключения на ней остаётся аудит SLI.
-- Если человек изменил права в самой записи аудита SLI, выключение не завершится, пока он не удалит эту запись в Windows. До этого включить аудит других папок на том же сервере нельзя.
-- Если при выключении аудита какой-то файл не удалось открыть, SLI всё равно пишет «выключено», а на этом файле может остаться аудит SLI.
+- Если человек изменил права в самой записи аудита SLI, выключение не завершится, пока он не удалит эту запись в Windows или не нажмёт «Принять текущее состояние и повторить» на странице «Состояние системы». После нажатия запись останется в Windows. Пока выключение не завершено, остальные папки сервера записываются, но включить аудит на новых нельзя.
+- Если при выключении аудита не удалось открыть файл, созданный в папке после включения, SLI всё равно пишет «выключено», а на этом файле может остаться аудит SLI.
 - Если аудит папки включали и выключали в версии от 18 декабря, часть вложенных файлов и папок могла остаться закрытой от наследования аудита. SLI это не исправляет.
-- При включении или выключении аудита папки события других папок того же сервера, принятые в эту минуту, могут не попасть в отчёт.
+- При включении или выключении аудита папки события других папок того же сервера, принятые в эту минуту, могут не попасть в отчёты. Если изменить настройки аудита рабочей станции, то же может случиться с её событиями.
+- Если кто-то разом изменит настройки аудита у сотен файлов, проблемы о других событиях могут появиться с опозданием до нескольких часов. События при этом не теряются.
 - Пока не закончилось выключение аудита одной папки, выключить другую на том же сервере нельзя.
 - Правила Sigma по умолчанию выключены.
 
@@ -74,10 +75,11 @@ Since the release of 18 December 2026.
 - File servers record changes, deletions and changes of rights. Successful file reads are not recorded.
 - Folder auditing is meant for small folders. One file server usually has room for 8,000 to 20,000 files and folders, fewer if the paths are very long. Beyond that, SLI does not turn auditing on and says so on the screen. Turning on a large folder takes more than an hour and cannot be cancelled.
 - If a folder is renamed after auditing was turned on, SLI auditing stays on it after auditing is turned off.
-- If someone changes the rights in the SLI audit entry itself, turning auditing off does not finish until they delete that entry in Windows. Until then, auditing cannot be turned on for other folders on the same server.
-- If a file could not be opened while auditing was being turned off, SLI still shows auditing as turned off, and SLI auditing may stay on that file.
+- If someone changes the rights in the SLI audit entry itself, turning auditing off does not finish until they delete that entry in Windows or press "Accept current state and retry" on the "System status" page. After pressing it, the entry stays in Windows. Until turning off has finished, the other folders on the server are still recorded, but auditing cannot be turned on for new ones.
+- If a file created in the folder after auditing was turned on cannot be opened while auditing is being turned off, SLI still shows auditing as turned off, and SLI auditing may stay on that file.
 - If folder auditing was turned on and off in the 18 December version, some of the files and folders inside may still be blocked from inheriting auditing. SLI does not fix this.
-- When folder auditing is turned on or off, events from other folders on the same server received in that minute may be missing from the report.
+- When folder auditing is turned on or off, events from other folders on the same server received in that minute may be missing from the reports. If you change the audit settings of a workstation, the same can happen to its events.
+- If someone changes the audit settings of hundreds of files at once, problems about other events may appear up to several hours late. The events themselves are not lost.
 - Until auditing of one folder has finished turning off, it cannot be turned off for another folder on the same server.
 - Sigma rules are off by default.
 
