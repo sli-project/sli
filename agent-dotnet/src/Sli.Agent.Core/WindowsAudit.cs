@@ -112,6 +112,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         if (files.ReadAll(SessionStatePath) is not null) files.Delete(SessionStatePath);
     }
     private JsonObject? _cached;
+    public void RefreshPolicyReadback() => _cached = null;
     private long _revision;
     private bool _ldapSupported, _hostIntegrityReport, _sessionReport, _firewallReport, _firewallPlanReport;
     public const string GroupOffHeader = "X-SLI-Windows-Audit-Group-Off";
@@ -129,7 +130,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
 
     public static void SignDcPatchReport(JsonObject body, IPacketSigner signer)
     {
-        if (body["windows_audit"] is JsonObject audit && (audit.ContainsKey("dc_patch") || audit.ContainsKey("dc_health")))
+        if (body["windows_audit"] is JsonObject audit && (audit.ContainsKey("dc_patch") || audit.ContainsKey("dc_health")
+            || audit.ContainsKey(DcAuditPolicyCommand.Capability)))
             body["signature"] = Convert.ToBase64String(signer.Sign(CanonicalJson.ToBytes(audit)));
     }
 

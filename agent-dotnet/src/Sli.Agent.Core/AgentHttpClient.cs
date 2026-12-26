@@ -24,7 +24,8 @@ public interface IAgentControlTransport
     Task<JsonObject> GetAsync(string path, CancellationToken cancellationToken);
 }
 
-public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfigured = false, HttpClient? nextServer = null)
+public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfigured = false, HttpClient? nextServer = null,
+    Func<bool, byte[]?>? verifiedServer = null)
     : IPacketTransport, IAgentControlTransport, IDisposable
 {
     public const string PacketsPath = "/api/v1/agent/packets";
@@ -34,6 +35,13 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
     private HttpClient? activeHttp;
     private HttpClient ActiveHttp => activeHttp ?? currentHttp;
     public bool IdentityUsedNextPin { get; private set; }
+
+    public AsymmetricAlgorithm? DcPolicyVerificationKey()
+    {
+        if (verifiedServer?.Invoke(IdentityUsedNextPin) is not { } bytes) return null;
+        using var leaf = X509CertificateLoader.LoadCertificate(bytes);
+        return (AsymmetricAlgorithm?)leaf.GetECDsaPublicKey() ?? leaf.GetRSAPublicKey();
+    }
 
     public async Task<JsonNode?> PostPacketAsync(SignedPacket packet, CancellationToken cancellationToken) =>
         await PostPacketAsync(packet, null, cancellationToken).ConfigureAwait(false);
@@ -149,6 +157,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FirewallAuditPlan.Header, "1");
                     request.Headers.Add(DcAuditPlan.PrintHeader, "1");
                     request.Headers.Add(WindowsAuditManager.GroupOffHeader, "1");
+                    if (verifiedServer != null && OperatingSystem.IsWindows()) request.Headers.Add(DcAuditPolicyCommand.Header, "1");
                     request.Headers.Add(WorkstationAuditPlan.AdminHeader, "1");
                     request.Headers.Add(DcAuditPlan.NetlogonHeader, "1");
                     request.Headers.Add(DcAuditPlan.AdwsHeader, "1");
@@ -355,7 +364,8 @@ public static class AgentHttp
 {
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
-    public static HttpClient Create(Uri serverUrl, X509Certificate2? clientCertificate, X509Certificate2Collection trustedRoots, string? caFingerprint = null)
+    public static HttpClient Create(Uri serverUrl, X509Certificate2? clientCertificate, X509Certificate2Collection trustedRoots,
+        string? caFingerprint = null, Action<byte[]>? verifiedServer = null)
     {
         if (serverUrl.Scheme != Uri.UriSchemeHttps || serverUrl.UserInfo.Length > 0 || serverUrl.Query.Length > 0 || serverUrl.Fragment.Length > 0
             || serverUrl.AbsolutePath != "/") throw new AgentException("agent_config_invalid");
@@ -392,6 +402,7 @@ public static class AgentHttp
                             throw new ServerPinException(expired ? "agent_tls_server_expired" : "agent_tls_server_untrusted");
                         throw new TransportException(expired ? "agent_tls_server_expired" : "agent_tls_server_untrusted");
                     }
+                    if (caFingerprint != null && certificate != null) verifiedServer?.Invoke(certificate.GetRawCertData());
                     return true;
                 },
             },
