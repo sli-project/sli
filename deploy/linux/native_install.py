@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
-    from deploy.linux.native_preinstall import GuardError, ensure_directory, recovery_required
+    from deploy.linux.native_preinstall import GuardError, ensure_directory, recovery_required, require_no_reuse_claim
 except ModuleNotFoundError:  # stdlib-only installed/recovery helper under -I.
     import importlib.util
     _permissions_spec = importlib.util.spec_from_file_location(
@@ -31,6 +31,7 @@ except ModuleNotFoundError:  # stdlib-only installed/recovery helper under -I.
     GuardError = _permissions.GuardError
     ensure_directory = _permissions.ensure_directory
     recovery_required = _permissions.recovery_required
+    require_no_reuse_claim = _permissions.require_no_reuse_claim
 
 
 RELEASES = Path("/opt/sli/releases")
@@ -62,6 +63,12 @@ FAILURE_CODES = frozenset({
 def require(condition, code):
     if not condition:
         raise RuntimeError(code)
+
+
+def destination_fingerprint(policy):
+    """Only compare one attempt. The configured path determines the archive location."""
+    selection = None if policy is None else [policy['enabled'], policy['path'], policy['identity']]
+    return hashlib.sha256(json.dumps(selection, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def operations():
@@ -101,12 +108,20 @@ def setup_deadline():
         yield
 
 
-def configure_guarded(release, *, operation_locked=False):
+def configure_guarded(release, *, operation_locked=False, retained_check=None):
     """A timed out reinstall may restart only the same accepted, unchanged DB.
 
     Setup verifies the saved intent before retrying first start. Schema-changing
     upgrades use the upgrade journal and its recovery checkpoint.
     """
+    # Keep this decision across exceptions. A lost marker is not permission
+    # to restart the previous target during timeout recovery.
+    require_no_reuse_claim(STATE)
+    marker = STATE / 'reuse-package.json'
+    retained = retained_check is not None or (operation_locked and (marker.is_symlink() or marker.exists()))
+    if retained:
+        require(operation_locked and retained_check is not None, 'native_install_interrupted_requires_recovery')
+        retained_check(intent_only=True)
     previous = None
     if (STATE / 'installed.json').exists() and (STATE / 'package-install.json').exists():
         receipt = json.loads(trusted(STATE / 'package-install.json'))
@@ -118,9 +133,13 @@ def configure_guarded(release, *, operation_locked=False):
             previous = receipt
     try:
         with setup_deadline():
-            configure(release, operation_locked=operation_locked)
+            if retained:
+                configure(release, operation_locked=True, retained_check=retained_check)
+            else:
+                configure(release, operation_locked=operation_locked)
     except operations().OperationTimeout:
-        if previous is not None:
+        # Retained setup must finish acceptance before we can restart the target.
+        if previous is not None and not retained and not (operation_locked and (marker.exists() or marker.is_symlink())):
             from deploy.linux import native_runtime as runtime, native_upgrade
             runtime.no_transaction()
             atomic(STATE / 'package-install.json', previous)
@@ -259,7 +278,7 @@ def backup_schedule(*, active_only=False):
     return mode
 
 
-def start_backup_schedule(schedule):
+def start_backup_schedule(schedule, *, require_readable_policy=False, retained_check=None):
     # Only the settings coordinator may create a boot link. Fencing stops
     # the timer without removing links or masks.
     if schedule in ENABLED_BACKUP_SCHEDULES:
@@ -268,9 +287,16 @@ def start_backup_schedule(schedule):
         try:
             policy = read_policy()
         except SettingsError:
+            if require_readable_policy:
+                raise RuntimeError('native_backup_schedule_unconfirmed') from None
             return
+        if retained_check is not None:
+            retained_check(intent_only=True, policy_fingerprint=destination_fingerprint(policy))
         if policy is not None and not policy['enabled']:
             return
+        if retained_check is not None:
+            retained_check()
+            require(backup_schedule() == schedule, 'native_backup_schedule_unconfirmed')
         command(['systemctl', 'start', BACKUP_TIMER])
 
 
@@ -755,10 +781,66 @@ def wait_health(*, check_services=None, allow_failed_workers=False):
                 time.sleep(30)
 
 
-def configure(release, *, operation_locked=False):
+REINSTALL_FINALIZATION = ('backup.configure', 'preserve_recovery', 'configured', 'enable', 'start', 'schedule')
+
+
+def retained_acceptance(release, receipt, digest, operation_locked, *, retained_check=None):
+    """Bind a retry to the retained install verified by reuse_existing under the operation lock."""
+    refusal = 'native_install_interrupted_requires_recovery'
+    if retained_check is None:
+        marker = STATE / 'reuse-package.json'
+        require(not operation_locked or not (marker.is_symlink() or marker.exists()), refusal)
+        require('accepted_reinstall' not in receipt, refusal)
+        return None
+    require(operation_locked, refusal)
+    retained_check(intent_only=True)
+    from deploy.linux import native_upgrade
+
+    # no_transaction admits committed while the coordinator is still restoring
+    # services. A retained setup must not take over that work or package repair.
+    for path in native_upgrade.TRANSACTIONS.iterdir():
+        result = json.loads(trusted(path / 'result.json'))
+        reconciled = (result.get('status') == 'rolled_back' and 'services_restored' not in result
+                      and result.get('package_reconciliation_required') is False)
+        require(result.get('transaction') == path.name and native_upgrade.finished_transaction(native_upgrade.Journal(path))
+                and result.get('package_reconciliation_required', False) is False
+                and (result.get('services_restored') is True or reconciled), 'native_transaction_pending')
+    for name in ('reuse-package.json', 'pending-release.json'):
+        current = json.loads(trusted(STATE / name))
+        require(current == {'schema_version': 1, 'release': release} and type(current['schema_version']) is int, refusal)
+    require(receipt.get('schema_version') == 1 and receipt.get('first_start_pending') is False, refusal)
+    if receipt['status'] == 'configured':
+        require('accepted_reinstall' not in receipt, refusal)
+    else:
+        require(receipt['status'] == 'failed' and receipt.get('failure_stage') in REINSTALL_FINALIZATION
+                and isinstance(receipt.get('accepted_reinstall'), dict), refusal)
+    return {
+        'manifest_sha256': digest,
+        'installed_sha256': hashlib.sha256(trusted(STATE / 'installed.json')).hexdigest(),
+        'storage_sha256': hashlib.sha256(trusted(STATE / 'host-prepared.json')).hexdigest(),
+        'recovery_sha256': hashlib.sha256(trusted(RECOVERY / release / 'recovery.json')).hexdigest(),
+    }
+
+
+def report_reinstall_failure(stage, error):
+    from deploy.linux import native_upgrade
+
+    # Never log exception text, unit output, paths or arbitrary class names.
+    code = native_upgrade.failure_code(error)
+    if isinstance(error, RuntimeError) and str(error) in FAILURE_CODES | {'native_existing_configuration_conflict'}:
+        code = str(error)
+    elif isinstance(error, subprocess.TimeoutExpired):
+        code = 'native_install_command_timeout'
+    elif isinstance(error, OSError):
+        code = 'native_install_io_failed'
+    print(f'native_reinstall_failed stage={stage} reason_code={code}', file=sys.stderr, flush=True)
+
+
+def configure(release, *, operation_locked=False, retained_check=None):
     from deploy.linux import native_host as host
     from deploy.linux import native_runtime as runtime
 
+    require_no_reuse_claim(STATE)
     root, manifest, digest = inventory(release)
     operating_system = platform.freedesktop_os_release()
     require(operating_system.get("ID") == "debian" and operating_system.get("VERSION_ID") == "13"
@@ -768,16 +850,25 @@ def configure(release, *, operation_locked=False):
     receipt_base = {"schema_version": 1, "release": release,
                     "site_sha256": site_digest(site), "first_start_pending": True}
     preparation = {}
+    reinstall = None
     machine = host.Host()
+    def confirm_intent():
+        if retained_check is not None:
+            require(operation_locked, 'native_install_interrupted_requires_recovery')
+            retained_check(intent_only=True)
+
     # Before any write: validate preparation, mount, service identities and inventory.
+    confirm_intent()
     with host.administrative_lock():
         machine.receipt()
+        confirm_intent()
         host.validate_identity()
         runtime.no_transaction()
         if "backup_root" in site:
             machine.validate_backup_root(site["backup_root"])
         installed_path = STATE / "installed.json"
         installed = json.loads(trusted(installed_path)) if installed_path.exists() else None
+        require(retained_check is None or installed, 'native_install_interrupted_requires_recovery')
         if installed:
             require(installed.get("release") == str(root) and installed.get("manifest_sha256") == digest,
                     "native_upgrade_requires_coordinator")
@@ -787,7 +878,8 @@ def configure(release, *, operation_locked=False):
                     "native_install_interrupted_requires_recovery")
             require(receipt.get("site_sha256") == receipt_base["site_sha256"], "native_site_reconfigure_requires_coordinator")
             require(CURRENT.resolve(strict=True) == root, "native_install_current_mismatch")
-            receipt_base["first_start_pending"] = receipt.get("status") != "configured"
+            reinstall = retained_acceptance(release, receipt, digest, operation_locked, retained_check=retained_check)
+            receipt_base["first_start_pending"] = receipt["status"] != "configured" and reinstall is None
             if receipt_base["first_start_pending"]:
                 # installed.json follows schema/runtime setup. Legacy receipts
                 # lack the flag, but must match inventory/site and bootstrap owner.
@@ -819,6 +911,11 @@ def configure(release, *, operation_locked=False):
             atomic(intent, dict(receipt_base, **preparation, status="configuring"))
     resuming = bool(installed) and receipt_base["first_start_pending"]
     schedule = backup_schedule() if installed and not resuming else None
+    if reinstall is not None:
+        confirm_intent()
+        reinstall['backup_schedule'] = schedule
+        if receipt['status'] == 'failed':
+            require(receipt['accepted_reinstall'] == reinstall, 'native_install_interrupted_requires_recovery')
     if resuming:
         # Fence any writers left by a killed first start before checking owner
         # activation. Do not hold the host lock while stopping dependent units.
@@ -832,6 +929,7 @@ def configure(release, *, operation_locked=False):
         except RuntimeError:
             raise RuntimeError("native_install_interrupted_requires_recovery") from None
     writers_configured = bool(installed)
+    stage = 'readiness'
     try:
         if not installed:
             if not preparation:
@@ -872,20 +970,24 @@ def configure(release, *, operation_locked=False):
             require(CURRENT.resolve(strict=True) == root, "native_install_current_mismatch")
             # RemainAfterExit readiness must run again on reinstall, not reuse old success.
             if not resuming:
+                confirm_intent()
                 runtime.stop_writers()
                 command(["systemctl", "stop", "sli-ready.service"])
                 with ExitStack() as locks:
                     if not operation_locked:
                         locks.enter_context(certificate_operation_lock())
                     locks.enter_context(host.administrative_lock())
+                    confirm_intent()
                     runtime.no_transaction()
                     if refresh_tls() == 'staged':
                         print(TLS_ROLLOVER_NOTICE, flush=True)
                         command(['systemctl', 'daemon-reload'])
             command(list(runtime.RESET_FAILED_UNITS))
         # The readiness adapter requires systemd-delivered administrative credentials.
+        confirm_intent()
         command(["systemctl", "start", "sli-ready.service"])
         # Fresh candidates may run for acceptance, but must not autostart on reboot yet.
+        confirm_intent()
         command(["systemctl", "start", "sli-dotnet.target"])
         config = runtime.configuration()
         wait_api(config)
@@ -893,28 +995,64 @@ def configure(release, *, operation_locked=False):
             row = runtime.systemd(service)
             require(row.get("ActiveState") == "active" and int(row.get("MainPID", "0")) > 1,
                     "native_install_service_unready")
+        stage = 'health'
         wait_health()
+        stage = 'backup.configure'
         from deploy.linux import native_backup
-        native_backup.configure()
+        if retained_check is None:
+            native_backup.configure()
+        else:
+            native_backup.configure(retained_check=retained_check)
+        stage = 'preserve_recovery'
+        confirm_intent()
         preserve_recovery(root, manifest, digest)
+        stage = 'configured'
+        confirm_intent()
         atomic(STATE / "package-install.json", dict(receipt_base, status="configured", first_start_pending=False))
+        stage = 'enable'
+        confirm_intent()
         command(["systemctl", "enable", "sli.target"])
+        stage = 'start'
+        confirm_intent()
         command(["systemctl", "start", "sli.target"])
-        start_backup_schedule(schedule)
-    except Exception:
-        # Do not declare a partially accepted install reusable. No automatic destructive retry.
+        stage = 'schedule'
+        confirm_intent()
+        if retained_check is not None:
+            require(backup_schedule() == schedule, 'native_backup_schedule_unconfirmed')
+            start_backup_schedule(schedule, require_readable_policy=True, retained_check=retained_check)
+            retained_check()
+        else:
+            start_backup_schedule(schedule, require_readable_policy=False)
+    except Exception as error:
+        failure = dict(receipt_base, **preparation, status="failed")
+        if reinstall is not None:
+            with suppress(OSError, ValueError):
+                report_reinstall_failure(stage, error)
+        stopped = False
         try:
             if writers_configured:
+                backups_stopped = True
                 for argv in (["disable", "--now", BACKUP_TIMER] if schedule is None else ["stop", BACKUP_TIMER],
                              ["stop", "sli-backup.service"], ["stop", "sli-backup-drill.service"]):
                     # A first start can fail before these units exist. Cleanup must
                     # still stop the writers and must not replace the original error.
-                    with suppress(RuntimeError, subprocess.TimeoutExpired):
+                    try:
                         command(["systemctl", *argv], timeout=600)
+                    except (RuntimeError, subprocess.TimeoutExpired):
+                        backups_stopped = False
                 runtime.stop_writers()
+                stopped = backups_stopped
         finally:
-            atomic(STATE / "package-install.json", dict(receipt_base, **preparation, status="failed"))
-            if writers_configured:
+            # Only grant a retry after fencing writers and disabling autostart.
+            # A cleanup failure still publishes failed without the retry proof.
+            try:
+                if reinstall is not None:
+                    command(["systemctl", "disable", "sli.target"])
+                    if stopped and stage in REINSTALL_FINALIZATION:
+                        failure.update(accepted_reinstall=reinstall, failure_stage=stage)
+            finally:
+                atomic(STATE / "package-install.json", failure)
+            if writers_configured and reinstall is None:
                 command(["systemctl", "disable", "sli.target"])
         raise
 
@@ -1002,12 +1140,14 @@ def main(argv=None):
         require(os.geteuid() == 0, "native_root_required")
         os.umask(0o022)
         release = args.release
+        if args.action in {"stage", "configure"}:
+            require_no_reuse_claim(STATE)
         if args.action == "stage":
             inventory(release)
             atomic(STATE / "pending-release.json", {"schema_version": 1, "release": release})
             if (STATE / "reuse-package.json").exists():
-                print("Retained SLI installation. Run sudo sli-setup --reuse-existing / "
-                      "Сохранена установка SLI: запустите sudo sli-setup --reuse-existing.")
+                print("Retained SLI installation found. Run sudo sli-setup to start it. / "
+                      "Найдена сохранённая установка SLI. Запустите sudo sli-setup.")
             else:
                 print("Packages installed. Run sudo sli-setup to configure and start SLI.")
             return 0

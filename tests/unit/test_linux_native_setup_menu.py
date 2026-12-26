@@ -18,7 +18,11 @@ def setup_cli(monkeypatch):
     monkeypatch.setattr(setup.sys.stdin, 'isatty', lambda: True)
     monkeypatch.setattr(setup.sys.stdout, 'isatty', lambda: True)
     monkeypatch.setattr(setup, 'setup_lock', nullcontext)
-    monkeypatch.setattr(setup, 'configure', lambda args: configured.append(vars(args)))
+    def configure(args, *, expected):
+        assert expected is None
+        configured.append(vars(args))
+
+    monkeypatch.setattr(setup, 'configure', configure)
     monkeypatch.setattr(setup, 'saved_site', lambda: None)
     monkeypatch.setattr(setup, 'saved_storage', lambda: None)
     monkeypatch.setattr(setup.os, 'access', lambda path, mode: path == setup.WHIPTAIL and mode == setup.os.X_OK)

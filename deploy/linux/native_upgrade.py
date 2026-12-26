@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,11 @@ import time
 sys.dont_write_bytecode = True
 
 try:
-    from deploy.linux.native_preinstall import cleanup_bytecode, ensure_directory
+    from deploy.linux.native_preinstall import (
+        cleanup_bytecode,
+        ensure_directory,
+        require_no_reuse_claim,
+    )
 except ModuleNotFoundError:  # stdlib-only installed/recovery helper under -I.
     import importlib.util
     _permissions_spec = importlib.util.spec_from_file_location(
@@ -33,6 +38,7 @@ except ModuleNotFoundError:  # stdlib-only installed/recovery helper under -I.
     _permissions_spec.loader.exec_module(_permissions)
     ensure_directory = _permissions.ensure_directory
     cleanup_bytecode = _permissions.cleanup_bytecode
+    require_no_reuse_claim = _permissions.require_no_reuse_claim
 
 
 TRANSACTIONS = Path('/var/lib/sli/transactions')
@@ -60,6 +66,7 @@ def require(condition, code='native_upgrade_invalid'):
 
 
 FAILURE_MESSAGES = {
+    'native_database_filesystem_readonly': 'Cannot confirm write access to the database filesystem / Не подтверждена доступность файловой системы БД для записи.',
     'native_reuse_installation_required': 'A complete retained SLI installation is required / Требуется полная сохранённая установка SLI.',
     'native_reuse_coordinator_mismatch': 'Run sli-setup --reuse-existing from the newly installed package / Запустите sli-setup --reuse-existing из нового комплекта.',
     'native_reuse_readiness_failed': 'Retained databases failed readiness; preserve state and inspect the reuse check unit / Сохранённые БД не прошли проверку; сохраните данные и проверьте службу sli-reuse-check.',
@@ -328,10 +335,10 @@ def runtime_inventory(root, sealed=None):
 
 
 @contextmanager
-def operation_lock(root, *, wait=False, name='.backup.lock'):
+def operation_lock(root, *, wait=False, name='.backup.lock', pinned=None):
     import fcntl
 
-    descriptor = os.open(root / name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    descriptor = pinned if pinned is not None else os.open(root / name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         if wait:
             from deploy.linux.native_host import acquire_administrative_flock
@@ -344,7 +351,8 @@ def operation_lock(root, *, wait=False, name='.backup.lock'):
                 raise RuntimeError('native_upgrade_operation_busy') from None
         yield
     finally:
-        os.close(descriptor)
+        if pinned is None:
+            os.close(descriptor)
 
 
 def save_recovery(root, manifest, manifest_digest, *, recovery_root=None):
@@ -774,13 +782,20 @@ def cleanup_recovery_copies(journal):
         print('native_upgrade_recovery_cleanup_unconfirmed', file=sys.stderr, flush=True)
 
 
-def check_checkpoint_space():
+def check_checkpoint_space(*, root=None, database=None):
     from deploy.linux import backup_policy, native_backup as native, native_host
 
-    estimate = native_host.Host().backup_space_estimate(native.ROOT)
+    root = native.ROOT if root is None else root
+    machine = native_host.Host()
+    if database is None:
+        estimate = machine.backup_space_estimate(root)
+    else:
+        # The removed bind mount is empty; measure the verified offline source.
+        pg_bytes = backup_policy.tree_bytes(database, excluded={'clickhouse'})
+        estimate = machine.backup_space_estimate(root, pg_bytes=pg_bytes)
     # Capture needs its own space; an explicit drill admits its workspace.
     for volume, required in backup_policy.space_requirements(
-            native.ROOT, native.DRILLS, estimate, include_drill=False).items():
+            root, native.DRILLS, estimate, include_drill=False).items():
         free = shutil.disk_usage(backup_policy.existing_parent(volume)).free
         if free < required:
             backup_policy.report_refusal({'reason': 'insufficient_backup_disk_space', 'volume': str(volume),
@@ -1030,21 +1045,206 @@ def check_reused_databases(candidate):
         raise RuntimeError('native_reuse_readiness_failed') from None
 
 
-def reuse_existing(candidate):
+@contextmanager
+def retained_operation_lock(root, check):
+    """Pin the validated directory. Never reopen the lock by its absolute name."""
+    mismatch = 'native_backup_root_mount_mismatch'
+    original, existing = check()
+    with ExitStack() as stack:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, directory)
+        require(os.path.samestat(original, os.fstat(directory)), mismatch)
+        current, lock = check()
+        require(os.path.samestat(original, current) and
+                ((existing is None and lock is None) or
+                 (existing is not None and lock is not None and os.path.samestat(existing, lock))), mismatch)
+        # On Linux flock(LOCK_EX) accepts a read-only descriptor. Existing
+        # objects are never opened for write, new ones require exclusive creation.
+        flags = os.O_RDONLY | os.O_NONBLOCK if lock is not None else os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        descriptor = os.open('.backup.lock', flags | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        stack.callback(os.close, descriptor)
+        opened = os.fstat(descriptor)
+        if lock is not None:
+            require(os.path.samestat(lock, opened), mismatch)
+
+        def recheck(*, intent_only=False, policy_fingerprint=None):
+            if intent_only:
+                return check(intent_only=True, policy_fingerprint=policy_fingerprint)
+            parent, actual = check()
+            require(os.path.samestat(original, parent) and actual is not None
+                    and os.path.samestat(opened, actual), mismatch)
+            return directory
+
+        recheck()
+        with operation_lock(root, pinned=descriptor):
+            recheck()
+            yield recheck
+
+
+def receive_retained_marker(stack, reference, candidate):
+    """Never borrow an arbitrary process descriptor from a malformed request."""
+    refusal = 'native_install_interrupted_requires_recovery'
+    if reference is None:
+        return None
+    require(isinstance(reference, str)
+            and re.fullmatch(r'[1-9][0-9]{0,9}:[0-9]{1,20}:[0-9]{1,40}:[0-9a-f]{64}', reference), refusal)
+    number, device, inode, digest = reference.split(':')
+    fd = int(number)
+    require(2 < fd < 2 ** 31, refusal)
+    import fcntl
+
+    from deploy.linux import native_install as install
+
+    marker = install.STATE / 'reuse-package.json'
+    try:
+        info = os.fstat(fd)
+        require(str(info.st_dev) == device and str(info.st_ino) == inode and stat.S_ISREG(info.st_mode)
+                and info.st_uid == 0 and not info.st_mode & 0o022 and info.st_nlink == 1, refusal)
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        require(os.get_inheritable(fd) and flags & os.O_ACCMODE == os.O_RDONLY
+                and not flags & getattr(os, 'O_PATH', 0), refusal)
+        require(os.path.samestat(info, marker.stat(follow_symlinks=False)), refusal)
+        raw = os.pread(fd, info.st_size + 1, 0)
+        require(len(raw) == info.st_size and hashlib.sha256(raw).hexdigest() == digest
+                and raw == install.trusted(marker), refusal)
+        value = json.loads(raw)
+        require(value == {'schema_version': 1, 'release': candidate} and type(value['schema_version']) is int, refusal)
+        os.set_inheritable(fd, False)
+        stack.callback(os.close, fd)
+        return fd, raw
+    except (OSError, ValueError, OverflowError):
+        raise RuntimeError(refusal) from None
+
+
+def pin_retained_marker(stack, marker, received):
+    """The descriptor stays open through claim validation, so its inode cannot be reused."""
+    from deploy.linux import native_install as install
+
+    refusal = 'native_install_interrupted_requires_recovery'
+    require(not marker.is_symlink() and marker.is_file(), refusal)
+    install.trusted_path(marker)
+    if received is None:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+        original = install.trusted(marker)
+    else:
+        fd, original = received
+    opened = os.fstat(fd)
+    require(opened.st_nlink == 1 and os.path.samestat(opened, marker.stat(follow_symlinks=False)), refusal)
+
+    def verify(path):
+        require(not path.is_symlink() and path.is_file() and os.fstat(fd).st_nlink == 1
+                and os.path.samestat(opened, path.stat(follow_symlinks=False))
+                and install.trusted(path) == original, refusal)
+        return original
+
+    return verify
+
+
+def complete_retained_marker(marker, verify):
+    """Claim into a private directory. Never unlink or replace the public name."""
+    refusal = 'native_install_interrupted_requires_recovery'
+    owner = marker.parent / '.reuse-package-completing'
+    claimed = owner / marker.name
+
+    def sync(directory):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    verify(marker)
+    try:
+        # Exclusive mkdir reserves an empty, root-only namespace. On interruption
+        # every new entry refuses even an empty reservation. Never restore over C.
+        owner.mkdir(mode=0o700)
+        sync(marker.parent)
+        marker.rename(claimed)
+        sync(owner)
+        sync(marker.parent)
+        verify(claimed)
+        require(not marker.is_symlink() and not marker.exists(), refusal)
+        # Only this proven claim completes A. A later public request is unrelated.
+        claimed.unlink()
+        sync(owner)
+        owner.rmdir()
+        sync(marker.parent)
+    except OSError:
+        raise RuntimeError(refusal) from None
+
+
+def reuse_existing(candidate, *, retained_release=None, retained_destination=None, received_marker=None,
+                   explicit_only=False):
     """New-package coordinator; retain the normal checkpoint/activation rollback."""
     from deploy.linux import native_install as install, native_runtime as runtime, native_backup as native
     import uuid
 
-    root, _, _ = install.inventory(candidate)
-    with operation_lock(native.ROOT):
+    require_no_reuse_claim(install.STATE)
+    marker = install.STATE / 'reuse-package.json'
+    retained = retained_release is not None or marker.is_symlink() or marker.exists()
+    refusal = 'native_install_interrupted_requires_recovery'
+    require(not explicit_only or not retained, refusal)
+    if retained_release is not None or retained_destination is not None or received_marker is not None:
+        require(received_marker is not None and candidate == retained_release and isinstance(retained_destination, str)
+                and re.fullmatch(r'[0-9a-f]{64}', retained_destination), refusal)
+    root, _, digest = install.inventory(candidate)
+
+    def read_policy():
+        from deploy.linux import native_backup_settings
+
+        nonlocal retained_destination
+        policy = native_backup_settings.read_policy()
+        current = install.destination_fingerprint(policy)
+        require(retained_destination is None or current == retained_destination, refusal)
+        retained_destination = current
+        return policy
+
+    def check(*, intent_only=False, policy_fingerprint=None):
+        from deploy.linux import native_host
+
+        require_no_reuse_claim(install.STATE)
+        require(policy_fingerprint is None or policy_fingerprint == retained_destination, refusal)
+        expected = {'schema_version': 1, 'release': candidate}
+        for path in (marker, install.STATE / 'pending-release.json'):
+            require(not path.is_symlink() and path.is_file(), refusal)
+            value = json.loads(verify(path) if path == marker else install.trusted(path))
+            require(value == expected and type(value['schema_version']) is int, refusal)
+        installed = json.loads(install.trusted(install.STATE / 'installed.json'))
+        package = json.loads(install.trusted(install.STATE / 'package-install.json'))
+        require(root.name == candidate and installed.get('release') == str(root)
+                and installed.get('manifest_sha256') == digest and package.get('release') == candidate, refusal)
+        require(package.get('site_sha256') == install.site_digest(install.site_configuration()),
+                'native_site_reconfigure_requires_coordinator')
+        if intent_only:
+            return None
+        machine = native_host.Host()
+        saved = json.loads(install.trusted(install.STATE / 'host-prepared.json'))
+        destination, directory, lock = machine.validate_retained_storage(saved, read_policy)
+        require(destination == native.ROOT, 'native_backup_root_mount_mismatch')
+        return directory, lock
+
+    with ExitStack() as operation:
+        if retained:
+            verify = pin_retained_marker(operation, marker, received_marker)
+        guard = retained_operation_lock(native.ROOT, check) if retained else operation_lock(native.ROOT)
+        recheck = operation.enter_context(guard)
         try:
             runtime.no_transaction()
         except (OSError, ValueError):
             raise RuntimeError('native_transaction_pending') from None
         previous, _ = preflight()
+        if retained:
+            require(previous == root, refusal)
+            recheck()
         if previous == root:
             # Same release retry repeats acceptance only, never bootstrap or SQL.
-            install.configure_guarded(candidate, operation_locked=True)
+            if retained:
+                install.configure_guarded(candidate, operation_locked=True, retained_check=recheck)
+                recheck()
+                complete_retained_marker(marker, verify)
+            else:
+                install.configure_guarded(candidate, operation_locked=True)
             return
     version = package_metadata(root)['version']
     for path in TRANSACTIONS.iterdir():
@@ -1054,6 +1254,7 @@ def reuse_existing(candidate):
                     'native_upgrade_reconciliation_required')
     prepare(candidate, uuid.uuid4().hex, target_version=version,
             previous_version=package_metadata(previous)['version'], reuse_existing=True)
+    # This explicit operation never owned a retained marker.
     configure_package(candidate, version)
 
 
@@ -1194,6 +1395,126 @@ def run_package_recovery(package, version, journal):
     require(result == 0, 'native_upgrade_recovery_pending')
 
 
+def removed_kit_database(machine):
+    """Inspect retained data before setup restores the archived bind mount."""
+    from deploy.linux import native_host as host, native_install as install, native_preinstall
+
+    path = install.STATE / 'host-prepared.json'
+    saved = json.loads(install.trusted(path))
+    machine.validate_receipt_file(path)
+    require(saved.get('version') == 1 and saved.get('mount') == host.MOUNT, 'native_reuse_installation_required')
+    require(not machine.path(host.SYSTEMD_DIRECTORY + '/sli-postgresql.service').exists(),
+            'native_reuse_installation_required')
+    archive = install.STATE / 'removed-units'
+    machine.backup_trusted(archive)
+    candidates = []
+    for entry in archive.iterdir():
+        marker = entry / 'local/sli-postgresql.service'
+        native_preinstall.trusted(marker)
+        if marker.is_file():
+            candidates.append((entry.lstat().st_mtime_ns, entry.name, marker.parent))
+    require(candidates, 'native_reuse_installation_required')
+    units = max(candidates)[2]
+    local_name = host.SYSTEMD_DIRECTORY + '/' + host.MOUNT_UNIT
+    local = machine.path(local_name)
+    try:
+        local.lstat()
+    except FileNotFoundError:
+        local_unit = None
+    else:
+        local_unit = install.trusted(local)
+    mode = saved.get('storage_mode', 'uuid')
+    if mode == 'directory':
+        directory = saved['directory']
+        database = machine.validate_database_directory(
+            directory, fresh=False, filesystem_uuid=saved.get('filesystem_uuid'))
+        archived = install.trusted(units / host.MOUNT_UNIT)
+        require(archived == host.directory_mount_unit(directory).encode(), 'native_removed_units_untrusted')
+        if local_unit is not None and local_unit != archived:
+            raise host.configuration_conflict(local_name)
+
+        target = machine.path(host.MOUNT)
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            pass  # Setup creates a missing bind target.
+        else:
+            require(target.is_dir(), 'native_database_mount_mismatch')
+            # ismount() misses same-filesystem binds. Only a containing mount
+            # strictly above the target can identify an unused directory.
+            points = host.run(['findmnt', '--noheadings', '--list', '--target', str(target),
+                               '--output', 'TARGET']).splitlines()
+            if machine.backup_mounted(database, target):
+                require(points == [str(target)], 'native_database_mount_mismatch')
+                # A bind can be read-only even though its source is writable.
+                active = machine.database_filesystem(target, writable=True)
+                require(active.get('target') == str(target)
+                        and (saved.get('filesystem_uuid') is None or active.get('uuid') == saved['filesystem_uuid']),
+                        'native_database_mount_mismatch')
+                options = active.get('options', '').split(',')
+                require('rw' in options and 'ro' not in options, 'native_database_filesystem_readonly')
+            else:
+                require(len(points) == 1 and points[0] in {str(parent) for parent in target.parents}
+                        and not os.path.ismount(target) and not any(target.iterdir()),
+                        'native_database_mount_mismatch')
+    else:
+        require(mode == 'uuid' and local_unit is None and not (units / host.MOUNT_UNIT).exists()
+                and not (units / host.MOUNT_UNIT).is_symlink(), 'native_reuse_installation_required')
+        machine.mount(saved['uuid'])
+        directory = host.MOUNT
+        database = machine.path(directory)
+    pg_version = machine.path(directory + '/pgdata/18/main/PG_VERSION')
+    require(pg_version.is_file() and pg_version.read_bytes().strip() == b'18', 'native_database_mount_mismatch')
+    return database
+
+
+def removed_kit_install(version, package):
+    """Only the same kit may restore binaries after sli-remove kept the accepted state."""
+    from deploy.linux import native_host, native_install as install, native_preinstall
+    from deploy.linux import native_remove, native_runtime as runtime
+
+    current = runtime.CURRENT
+    if not current.is_symlink():
+        return False
+    target = current.readlink()
+    require(current.lstat().st_uid == 0 and target.parent == runtime.RELEASES
+            and re.fullmatch(r'[a-z0-9][a-z0-9.+-]{0,63}', target.name), 'native_upgrade_registry_mismatch')
+    native_preinstall.trusted(target)
+    if target.exists():
+        return False
+
+    native_preinstall.trusted(RUNTIME_HELPER)
+    require(package and re.fullmatch(r'\./[A-Za-z0-9][A-Za-z0-9.+_~-]*\.deb', str(package)),
+            'native_upgrade_package_invalid')
+    require(not RUNTIME_HELPER.exists() and not native_remove.package_list() and install.SITE.is_file(),
+            'native_reuse_installation_required')
+    runtime.no_transaction()
+    installed = runtime.document(runtime.STATE / 'installed.json')
+    require(installed.get('release') == str(target), 'native_upgrade_registry_mismatch')
+    native_host.validate_identity()
+    validate_reuse_receipt(target)
+    archive = RECOVERY / target.name
+    seal = runtime.document(archive / 'recovery.json')
+    manifest = install.trusted(archive / 'release/native-runtime.json')
+    meta = install.trusted(archive / 'release/native-package.json')
+    require(seal.get('release') == target.name
+            and seal.get('manifest_sha256') == installed.get('manifest_sha256') == hashlib.sha256(manifest).hexdigest()
+            and seal['content_checksums']['release/native-package.json']['sha256'] == hashlib.sha256(meta).hexdigest(),
+            'native_upgrade_recovery_mismatch')
+    saved = json.loads(meta)
+    require(saved.get('schema_version') == 1 and saved.get('release') == target.name and saved.get('version') == version,
+            'native_upgrade_package_mismatch')
+    candidate = subprocess.run(['/usr/bin/dpkg-deb', '--showformat=${Package}\n${Version}\n', '--show', str(package)],
+                               check=True, capture_output=True, text=True, timeout=10).stdout.splitlines()
+    require(candidate == ['sli-release-' + target.name, version], 'native_upgrade_package_mismatch')
+    machine = native_host.Host()
+    database = removed_kit_database(machine)
+    backup = install.site_configuration().get('backup_root')
+    root = machine.validate_backup_root(backup, database=database) / 'native' if backup else None
+    check_checkpoint_space(root=root, database=database)
+    return True
+
+
 def install_kit_upgrade(version, package, *packages, repository=False):
     from deploy.linux import native_preinstall, native_runtime as runtime
 
@@ -1210,8 +1531,12 @@ def install_kit_upgrade(version, package, *packages, repository=False):
 
         require(all(re.fullmatch(local_deb, name) for name in packages), 'native_upgrade_package_invalid')
         source = [*repository_options(), '--no-download']
+    require_no_reuse_claim(TRANSACTIONS.parent / 'state')
     with operation_lock(Path('/run'), name='sli-beta-kit.lock'):
-        old = runtime.release()[0] if native_preinstall.recovery_required() else None
+        require_no_reuse_claim(TRANSACTIONS.parent / 'state')
+        old = None
+        if native_preinstall.recovery_required() and not removed_kit_install(version, package):
+            old = runtime.release()[0]
         upgrading = old is not None and package_metadata(old)['version'] != version
         if repository:
             require(upgrading, 'native_upgrade_intent_mismatch')
@@ -1240,6 +1565,8 @@ def install_kit_upgrade(version, package, *packages, repository=False):
 def check_package_space(version, package=None):
     from deploy.linux import native_preinstall, native_runtime as runtime
 
+    require_no_reuse_claim(TRANSACTIONS.parent / 'state')
+
     require(re.fullmatch(r'[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13', version), 'native_upgrade_package_invalid')
     if not native_preinstall.recovery_required():
         return  # Fresh installation or recovery of an interrupted first start.
@@ -1250,6 +1577,8 @@ def check_package_space(version, package=None):
     candidate_sha256 = hashlib.sha256(Path(__file__).with_name('native_runtime.py').read_bytes()).hexdigest()
     native_preinstall.check_runtime_helper(candidate_sha256, path=RUNTIME_HELPER,
                                            state=runtime.STATE, recovery=RECOVERY)
+    if removed_kit_install(version, package):
+        return
     if version == package_metadata(runtime.release()[0])['version']:
         return  # Same-version reinstall or explicit package reconciliation.
     journal = latest_package_transaction(version)
@@ -2030,6 +2359,7 @@ def finish_package_recovery(version, transaction):
 def configure_package(release, version):
     from deploy.linux import native_install as install, native_runtime as runtime, native_backup as native
 
+    require_no_reuse_claim(install.STATE)
     matches = [Journal(path) for path in TRANSACTIONS.iterdir()]
     matches = [item for item in matches if item.value.get('target_version') == version]
     journal = max(matches, key=lambda item: item.value['created_at_utc']) if matches else None
@@ -2295,9 +2625,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     purge = args.action == 'purge-old-release-packages' or (
         args.action == 'launch' and args.arguments[0] == 'purge-old-release-packages')
+    transfer = ExitStack()
+    transfer_checked = False
     try:
         require(os.geteuid() == 0, 'native_root_required')
+        if args.action == 'reuse-existing':
+            retained_release = os.environ.pop('SLI_RETAINED_RELEASE', None)
+            destination = os.environ.pop('SLI_RETAINED_DESTINATION', None)
+            reference = os.environ.pop('SLI_RETAINED_MARKER', None)
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            received = receive_retained_marker(transfer, reference, args.arguments[0])
+            transfer_checked = True
         os.umask(0o022)
+        if args.action in {'dispatch', 'check-package-space', 'install-kit-upgrade', 'install-repository-upgrade',
+                           'prepare-package', 'check-package', 'configure-package', 'reuse-existing'}:
+            require_no_reuse_claim(TRANSACTIONS.parent / 'state')
         if args.action == 'launch':
             if args.arguments[0] in {'reconcile', 'resume-package', 'rollback', 'purge-old-release-packages'}:
                 launch(None, None, action=args.arguments[0], arguments=args.arguments[1:])
@@ -2310,7 +2652,8 @@ def main(argv=None):
                                          'install-repository-upgrade'})
             launch(None, None, action=args.arguments[0], arguments=args.arguments[1:])
         else:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            if args.action != 'reuse-existing':
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
             if args.action == 'check-package-space':
                 check_package_space(*args.arguments)
                 return 0
@@ -2342,6 +2685,12 @@ def main(argv=None):
                     runtime.ready()
                     return 0
             options = {}
+            if args.action == 'reuse-existing':
+                options.update(retained_release=retained_release, retained_destination=destination,
+                               received_marker=received, explicit_only=retained_release is None)
+                marker = install.STATE / 'reuse-package.json'
+                require(options['retained_release'] is not None or not (marker.is_symlink() or marker.exists()),
+                        'native_install_interrupted_requires_recovery')
             if args.target_version is not None or args.previous_version is not None:
                 require(args.action == 'prepare', 'native_upgrade_package_invalid')
                 options = dict(target_version=args.target_version, previous_version=args.previous_version)
@@ -2370,6 +2719,8 @@ def main(argv=None):
             return 1
         detail = error.detail if isinstance(error, ConfigurationInventoryChanged) else None
         print(f'Upgrade failed: {failure_message(code, detail)} (reason_code={code})', file=sys.stderr)
+        if args.action == 'reuse-existing' and (not transfer_checked or code == 'native_install_interrupted_requires_recovery'):
+            return 1
         version = args.arguments[-1]
         if args.action == 'reuse-existing' and code != 'native_root_required':
             try:
@@ -2394,6 +2745,8 @@ def main(argv=None):
             print(f'Recovery / \u0412\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435: '
                   f'{recovery_command}', file=sys.stderr)
         return error.returncode if isinstance(error, ServiceFailure) else 1
+    finally:
+        transfer.close()
     print('native_upgrade_checkpoint_verified' if args.action in {'prepare', 'launch'}
           and args.arguments[0] != 'reconcile' else 'native_upgrade_verified')
     return 0
