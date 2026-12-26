@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentItem } from "../../api/client";
 import { t } from "../../i18n";
+import { authenticationPolicyChannel, smbAuditChannel } from "./agent-actions";
 import { AgentCollectionControls } from "./agent-collection-controls";
 
 const dc = {
@@ -114,6 +115,32 @@ it("enables only the additional DC channels the administrator explicitly selects
       "Microsoft-Windows-TaskScheduler/Operational": false, "DNS Server": true,
     } } }] },
   }));
+});
+
+it("names only the independent journals still enabled in the draft and restores them on cancel", () => {
+  const save = vi.fn();
+  const channels = { ...dc.config.channels, [authenticationPolicyChannel]: true, [smbAuditChannel]: true };
+  const module = { ...dc, config: { ...dc.config, channels, allow_event_ids: [] } };
+  render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [module] }} busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  const help = () => document.getElementById(screen.getByLabelText(t("agents.allowIds")).getAttribute("aria-describedby")!)!.textContent;
+  const auth = t("agents.collectionLogs.authentication.name");
+  const smb = t("agents.collectionLogs.smb.name");
+  expect(help()).toContain(auth);
+  expect(help()).toContain(smb);
+  fireEvent.click(screen.getByRole("checkbox", { name: authenticationPolicyChannel }));
+  expect(help()).not.toContain(auth);
+  expect(help()).toContain(smb);
+  input("agents.allowIds", "4625");
+  expect(help()).toContain(smb);
+  fireEvent.click(screen.getByRole("checkbox", { name: smbAuditChannel }));
+  expect(help()).toBe(t("agents.dcAllowedIdsHelp"));
+  fireEvent.click(screen.getByRole("button", { name: t("agents.cancel") }));
+  edit();
+  expect(help()).toContain(auth);
+  expect(help()).toContain(smb);
+  expect(screen.getByLabelText(t("agents.allowIds"))).toHaveProperty("value", "[]");
+  expect(save).not.toHaveBeenCalled();
 });
 
 it("applies the selected event IDs to expanded DC channels in the same request", async () => {
