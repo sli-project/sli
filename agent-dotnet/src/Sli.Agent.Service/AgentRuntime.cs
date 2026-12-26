@@ -620,13 +620,13 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     backupKeys,
                     OperatingSystem.IsWindows() ? WindowsAuditApi.LapsAttributes : null,
                     OperatingSystem.IsWindows() && ProductType() == "LanmanNT"
-                        ? WindowsAuditApi.ReadLocalController : null, _dcLogons) : null;
+                        ? WindowsAuditApi.ReadLocalController : null, _dcLogons, journalLoss: policy.JournalLoss) : null;
                 var sigma = dc is null && assignment[WorkstationSigma.Key] is JsonObject grant && OperatingSystem.IsWindows()
                     && ProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)
                     ? WorkstationSigma.Read(grant, _identity.AgentId, sourceHostId, policy.Revision, workstation, clock.GetUtcNow()) : null;
                 var ws = workstation is not null ? new WorkstationsModule(hostId, workstation, source!,
                     protectionReader ?? (OperatingSystem.IsWindows() ? DefenderProtectionReader.Read : null),
-                    policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows(), sigma: sigma) : null;
+                    policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows(), sigma: sigma, journalLoss: policy.JournalLoss) : null;
                 var deadline = Stopwatch.StartNew();
                 var dcStarted = clock.GetTimestamp();
                 dcCaptureStarted = dcStarted;

@@ -77,6 +77,7 @@ internal static class AgentClientPolicy
             if (firewallRoleConfirmed && AgentFirewallAuditConsent.AuthorizedSelection(agent, firewall || workstationFirewall) is { } selected)
                 result[FirewallAuditPlan.Selection] = JsonSerializer.SerializeToNode(selected);
         }
+        result[JournalBoundary.Capability] = true;
         if (sessions) result[WorkstationSessions.Capability] = true;
         if ((!adminEvents || !hostIntegrity || !sessions || !workstationFirewall) &&
             AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(),WorkstationsModule.ModuleId)?["config"] is JsonObject config)

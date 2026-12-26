@@ -51,7 +51,7 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         $"<EventData><Data Name='Padding'>private-marker-{new string('x', large ? 45 * 1024 : 1)}</Data></EventData></Event>",
         $"private-position-{id}");
 
-    private sealed class Collector(ECDsa key, DateTimeOffset now)
+    private sealed class Collector(ECDsa key, DateTimeOffset now, bool journalLoss = false)
     {
         private readonly EventCatalog catalog = EventCatalog.Load();
         private CapturedPosition? previous;
@@ -60,7 +60,7 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         {
             var settings = Settings();
             if (reset) settings["channel_generations"] = new JsonObject { [Channel] = "changed" };
-            var module = new AdDcModule(Host.ToString(), AdDcConfig.Parse(settings, catalog), new Source { Batch = batch }, catalog);
+            var module = new AdDcModule(Host.ToString(), AdDcConfig.Parse(settings, catalog), new Source { Batch = batch }, catalog, journalLoss: journalLoss);
             var sample = module.Collect(previous, now, Channel).Sample!;
             previous = new CapturedPosition(sample.Generation, sample.CursorAfter);
             if (transport) sample = sample with { ContinuityState = "gap" };
@@ -69,6 +69,28 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
                 AdDcImportPerformanceTests.Source, transport);
             return packet;
         }
+    }
+
+    [Theory]
+    [InlineData(101, false)]
+    [InlineData(120, true)]
+    public void PowerShellRetryNeedsAnUnfilteredBoundary(long oldest, bool confirmed)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var collector = new Collector(key, collectedAt, journalLoss: true);
+        var time = Iso8601.Format(collectedAt.AddMinutes(-8));
+        collector.Next(new([Row(100) with { RecordUtc = time }]));
+        var first = new JournalBoundary(oldest, collectedAt.AddMinutes(-1), collectedAt.AddDays(-1));
+        var anchor = new ChannelProgress(100, "private-position-100", Host.ToString(), RecordUtc: time);
+        var packet = collector.Next(new(Enumerable.Range(151, 5).Select(i => Row(i)).ToArray(), true,
+            JournalBoundary.Confirm(anchor, () => first, () => false)));
+        var gap = packet.Payload["context"]!["ad_dc"]![JournalBoundary.Capability];
+        Assert.Equal(confirmed, gap is not null);
+        if (!confirmed) return;
+        Assert.Equal(time, gap!["anchor_utc"]!.ToString());
+        gap["channel"] = "Security";
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(packet.Envelope, packet.Payload,
+            AgentAdDcValidator.NormalizePolicy(Settings(), false), AdDcImportPerformanceTests.Source, false));
     }
 
     [Fact]
@@ -137,6 +159,47 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
             new AgentControlAudit(), "session:1", now, ct);
         await tx.CommitAsync(ct);
         return value;
+    }
+
+    [Fact]
+    public async Task ConfirmedPeriodCommitsWithTheFirstSignedReceiptOnly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var now = collectedAt;
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var peer = new CertificateRequest("CN=fixture.invalid",key,HashAlgorithmName.SHA256)
+            .CreateSelfSigned(now.AddDays(-1),now.AddDays(1));
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await AdDcImportPerformanceTests.SeedAsync(db,fixture.Pg.Root,peer,ct,policy: AgentAdDcValidator.NormalizePolicy(Settings(), false));
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        var diagnostics = new AgentIngressDiagnostics(fixture.Pg.Root,NullLogger<AgentIngressDiagnostics>.Instance,TimeProvider.System);
+        var limits = AgentInboxLimits.FromEnvironment(_ => null) with { FreeDiskBytes = () => 20L * 1024 * 1024 * 1024 };
+        var identity = new Sli.Server.Agents.AgentIdentity(Agent,Host,new string('a',64),"active");
+        var collector = new Collector(key, now, journalLoss: true);
+        var service = new AgentPacketService(TimeProvider.System, limits, diagnostics);
+        async Task Receive(SignedPacket packet, string status, bool abort = false)
+        {
+            await using var tx = await app.BeginTransactionAsync(ct);
+            var result = await service.ReceiveAsync(app, tx, identity, peer, packet.ToJson(), ct);
+            Assert.True(status == result["status"]!.ToString(), result["error_code"]?.ToString());
+            if (abort) await tx.RollbackAsync(ct); else await tx.CommitAsync(ct);
+        }
+        var utc = Iso8601.Format(now.AddMinutes(-8));
+        await Receive(collector.Next(new([Row(100) with { RecordUtc = utc }])), "committed");
+        var loss = new JournalBoundary(120, now.AddMinutes(-1), now.AddDays(-1));
+        var packet = collector.Next(new([], true, loss));
+        const string count = "select count(*) from public.agent_journal_gaps763";
+        await Receive(packet, "committed", abort: true);
+        Assert.Equal(0L, await Scalar(db, count, ct));
+        await Receive(packet, "committed");
+        await Receive(packet, "duplicate");
+        await Receive(collector.Next(new([Row(151)], true, loss)), "committed");
+        Assert.Equal(1L, await Scalar(db, count, ct));
+        Assert.Equal(Host, await Scalar(db, "select host_id from public.agent_journal_gaps763", ct));
+        Assert.Equal(Channel, await Scalar(db, "select channel from public.agent_journal_gaps763", ct));
     }
 
     [Fact]
@@ -389,7 +452,7 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         Assert.Equal(original, await Scalar(db, receipts, ct));
     }
 
-    private static async Task SeedTiedGaps(NpgsqlConnection db, DateTimeOffset receivedAt, CancellationToken ct)
+    internal static async Task SeedTiedGaps(NpgsqlConnection db, DateTimeOffset receivedAt, CancellationToken ct)
     {
         await using var seed = new NpgsqlCommand("""
             insert into sli_agents(id,host_id,key_fingerprint,assigned_modules) values

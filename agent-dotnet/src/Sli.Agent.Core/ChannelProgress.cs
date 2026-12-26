@@ -7,7 +7,7 @@ namespace Sli.Agent.Core;
 /// Where one channel stands inside the DC cursor (<c>sli_agent/ad_dc.py: cursor_state</c>). The bookmark is the Windows
 /// bookmark XML; the server checks only its type and length, so the agent owns its meaning.
 /// </summary>
-public sealed record ChannelProgress(long? RecordId, string Bookmark, string Generation, string? SinceUtc = null, string? BeforeUtc = null, bool? Complete = null)
+public sealed record ChannelProgress(long? RecordId, string Bookmark, string Generation, string? SinceUtc = null, string? BeforeUtc = null, bool? Complete = null, string? RecordUtc = null)
 {
     public const int MaxBookmarkCodePoints = 2048;
     public const int MaxGenerationCodePoints = 128;
@@ -22,6 +22,7 @@ public sealed record ChannelProgress(long? RecordId, string Bookmark, string Gen
             ["bookmark"] = Bookmark,
             ["generation"] = Generation,
         };
+        if (RecordUtc is not null) json["record_utc"] = RecordUtc;
         if (SinceUtc is not null) json["since_utc"] = SinceUtc;
         if (BeforeUtc is not null) json["before_utc"] = BeforeUtc;
         if (Complete is { } complete) json["complete"] = complete;
@@ -33,7 +34,7 @@ public sealed record ChannelProgress(long? RecordId, string Bookmark, string Gen
         static AgentException Invalid() => new("agent_ad_dc_cursor_invalid");
 
         if (node is not JsonObject obj) throw Invalid();
-        var allowed = new HashSet<string> { "record_id", "bookmark", "generation", "since_utc", "before_utc", "complete" };
+        var allowed = new HashSet<string> { "record_id", "bookmark", "generation", "since_utc", "before_utc", "complete", "record_utc" };
         if (obj.Any(pair => !allowed.Contains(pair.Key)) || !obj.ContainsKey("record_id") || !obj.ContainsKey("bookmark") || !obj.ContainsKey("generation")) throw Invalid();
         long? recordId = null;
         if (!JsonRead.IsNull(obj["record_id"]))
@@ -59,6 +60,13 @@ public sealed record ChannelProgress(long? RecordId, string Bookmark, string Gen
             if (obj["complete"] is not JsonValue flag || flag.GetValueKind() is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False) || before is null) throw Invalid();
             complete = flag.GetValue<bool>();
         }
-        return new ChannelProgress(recordId, bookmark, generation, since, before, complete);
+        if (!ValidRecordTime(obj)) throw Invalid();
+        return new ChannelProgress(recordId, bookmark, generation, since, before, complete, obj["record_utc"]?.GetValue<string>());
+    }
+
+    public static bool ValidRecordTime(JsonObject obj)
+    {
+        return !obj.ContainsKey("record_utc") || JsonRead.TryInteger(obj["record_id"], out var id) && id > 0 && id <= long.MaxValue
+            && JsonRead.TryString(obj["record_utc"], out var time) && time.Length <= 33 && Iso8601.TryParseUtc(time, out _);
     }
 }

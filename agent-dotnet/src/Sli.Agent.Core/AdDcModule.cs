@@ -16,7 +16,7 @@ public sealed record CollectResult(Sample? Sample, string? CatchUpChannel);
 /// </summary>
 public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource source, EventCatalog catalog,
     IReadOnlySet<Guid>? backupKeys = null, Func<IReadOnlySet<Guid>?>? lapsSchema = null,
-    Func<LocalController?>? localController = null, DcLogonSessions? sessions = null, bool history = false)
+    Func<LocalController?>? localController = null, DcLogonSessions? sessions = null, bool history = false, bool journalLoss = false)
 {
     public const string ModuleId = "sli.windows.ad-dc";
     public const string HistoryModuleId = FilePacketQueue.HistoryModuleId;
@@ -161,7 +161,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 var skipped = row.SkippedId(channel, previous, "agent_ad_dc_range_invalid", "agent_ad_dc_channel_invalid");
                 if (!AddMarker(malformed, EventRow.MalformedMarker(channel, skipped))) break;
                 previous = skipped ?? previous;
-                progress = progress with { RecordId = previous, Bookmark = row.Bookmark, Generation = generation };
+                progress = progress with { RecordId = previous, Bookmark = row.Bookmark, RecordUtc = journalLoss && !History ? row.RecordUtc : null, Generation = generation };
                 continue;
             }
             if (!JsonRead.TryInteger(parsed["record_id"], out var recordId) || recordId <= 0 || recordId > long.MaxValue
@@ -216,7 +216,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                     && DcBackupKeyAudit.IsSelfRead(native, matchedKey, controller!.Value, _sessions))
                 {
                     filtered++;
-                    progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
+                    progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, RecordUtc = journalLoss && !History ? row.RecordUtc : null, Generation = generation };
                     continue;
                 }
                 if (ldap)
@@ -247,7 +247,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                         ["reason"] = AdDcConfig.OversizedReason,
                     };
                     if (!AddMarker(oversized, marker)) break;
-                    progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
+                    progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, RecordUtc = journalLoss && !History ? row.RecordUtc : null, Generation = generation };
                     continue;
                 }
                 var addedBytes = nodeBytes + (records.Count > 0 ? 1 : 0);
@@ -265,7 +265,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             {
                 filtered++;
             }
-            progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
+            progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, RecordUtc = journalLoss && !History ? row.RecordUtc : null, Generation = generation };
         }
 
         if (malformed.Count > 0 && progress.RecordId == afterId)
@@ -292,6 +292,10 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         state.Progress[channel] = progress;
         state.Next = (index + 1) % count;
         var catchUp = !History && readError is null && (payloadFull || batch.Rows.Count == limit) ? channel : null;
+        // Never block collection if the optional timestamp would exceed the existing cursor limit.
+        if (progress.RecordId != afterId && progress.RecordUtc is not null
+            && CanonicalJson.Serialize(state.ToJson()).Length > Cursor.MaxTokenCodePoints)
+            state.Progress[channel] = progress with { RecordUtc = null };
         var after = state.ToCursor();
 
         // Any extra channels needed to represent the saved cursor remain disabled.
@@ -314,6 +318,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         // At most two schema GUIDs, within the reserved packet overhead.
         if (matchedAttributes.Count > 0) context["ad_dc"]![DcLapsAudit.Inventory] = DcBackupKeyAudit.Report(matchedAttributes);
         if (matchedKeys.Count > 0) context["ad_dc"]![DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(matchedKeys);
+        if (journalLoss && !History && batch.BookmarkRecovered && batch.Loss is { } loss) context["ad_dc"]![JournalBoundary.Capability] = loss.Evidence(channel, start);
         if (batch.BookmarkRecovered) context["ad_dc"]!["bookmark_recovered"] = true;
         if (oversized.Count > 0) context["ad_dc"]!["oversized_records"] = oversized;
         if (malformed.Count > 0) context["ad_dc"]!["malformed_records"] = malformed;

@@ -118,6 +118,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool FirewallAuditPlanSupported { get; init; }
     public string[]? FirewallAuditSelection { get; init; }
     public string? FirewallAuditRegistration { get; init; }
+    public bool JournalLoss { get; init; }
     public bool SessionReport { get; init; }
     public bool NpsAuditReportV1 { get; init; }
     public bool NpsAuditManage { get; init; }
@@ -262,6 +263,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
             DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, NtlmDcLog = ntlm, AuthSmbDcLogs = authSmb, AuthSmbManagement = authSmbManagement, WorkstationAuditReportV1 = supportsWorkstationAudit,
+            JournalLoss = body[JournalBoundary.Capability]?.GetValueKind() == System.Text.Json.JsonValueKind.True,
             SessionReport = sessions,
             FirewallAudit = firewall,
             FirewallAuditPlanSupported = firewallPlan, FirewallAuditSelection = firewallSelection, FirewallAuditRegistration = agentId,

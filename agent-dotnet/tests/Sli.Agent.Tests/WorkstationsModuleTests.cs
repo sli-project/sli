@@ -83,6 +83,62 @@ public sealed class WorkstationsModuleTests
         Assert.Equal(ids, actual);
     }
 
+    private sealed class RetrySource(long oldest, bool empty = false) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit)
+        {
+            var first = new JournalBoundary(oldest, Helpers.Now.AddMinutes(-1), Helpers.Now.AddDays(-1));
+            var loss = JournalBoundary.Confirm(progress, () => first, () => false);
+            return new(empty ? [] : [Native(4624, Math.Max(900, oldest), channel, "Microsoft-Windows-Security-Auditing")],
+                BookmarkRecovered: true, Loss: loss);
+        }
+    }
+
+    [Theory]
+    [InlineData(90, true, false)]
+    [InlineData(101, true, false)]
+    [InlineData(120, true, true)]
+    [InlineData(120, false, false)]
+    public void FilteredAnchorSurvivesRestartAndOnlyOverwriteReports(long oldest, bool supported, bool confirmed)
+    {
+        var policy = WorkstationPolicy.Parse(new());
+        var utc = Iso8601.Format(Helpers.Now.AddMinutes(-8));
+        var row = Native(1102, 100, "Security", "Microsoft-Windows-Security-Auditing") with { RecordUtc = utc };
+        var initial = new WorkstationsModule(Helpers.HostId, policy, new RowsSource([row]), journalLoss: supported)
+            .Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(1, initial.FilteredCount);
+        Assert.Equal(supported, initial.CursorAfter.Token.Contains("record_utc", StringComparison.Ordinal));
+        var resumed = new WorkstationsModule(Helpers.HostId, policy, new RetrySource(oldest, confirmed), journalLoss: true)
+            .Collect(new CapturedPosition(initial.Generation, initial.CursorAfter), Helpers.Now, "Security").Sample!;
+        var gap = resumed.Payload["context"]!["workstations"]![JournalBoundary.Capability];
+        Assert.Equal(confirmed, gap is not null);
+        if (!confirmed) return;
+        Assert.Equal(utc, gap!["anchor_utc"]!.ToString());
+        Assert.Equal("120", gap["first_id"]!.ToString());
+        Assert.Null(resumed.LostCount);
+        Assert.Empty(resumed.Payload["records"]!.AsArray());
+    }
+
+    [Fact]
+    public void SilentJumpRequiresStableUnfilteredRecordsInTheSameLog()
+    {
+        var anchor = new ChannelProgress(1, "bookmark-1", "g", RecordUtc: Iso8601.Format(Helpers.Now.AddMinutes(-8)));
+        var first = new JournalBoundary(141, Helpers.Now, Helpers.Now.AddDays(-1));
+        Assert.Equal(first, JournalBoundary.Confirm(anchor, () => first, () => false));
+        Assert.Null(JournalBoundary.Confirm(anchor, () => null, () => false));
+        Assert.Null(JournalBoundary.Confirm(anchor, () => first, () => true));
+        Assert.Null(JournalBoundary.Confirm(anchor, () => first with { Created = Helpers.Now }, () => false));
+        Assert.Null(JournalBoundary.Confirm(anchor, () => first with { Id = 1 }, () => false));
+        int calls = 0;
+        Assert.Null(JournalBoundary.Confirm(anchor, () => first with { Id = 141 + calls++ }, () => false));
+        for (int i = 0; i < 507; i++)
+        {
+            long skipped = i == 506 ? 58732 : 192;
+            Assert.Null(JournalBoundary.Confirm(anchor, () => first with { Id = 2 }, () => false));
+            Assert.NotNull(JournalBoundary.Confirm(anchor, () => first with { Id = 2 + skipped }, () => false));
+        }
+    }
+
     private sealed class RowsSource(List<EventRow> rows) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) => new(rows.Take(limit).ToList());

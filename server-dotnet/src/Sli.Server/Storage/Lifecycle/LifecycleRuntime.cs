@@ -306,6 +306,23 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             } while (count == batch);
             result["account_detection_pending_deleted"] = deleted;
         }
+        await using var journalReady = new NpgsqlCommand(
+            "select to_regprocedure('public.prune_agent_journal_gaps763(timestamptz,integer)') is not null", db);
+        if (await journalReady.ExecuteScalarAsync(ct) is true)
+        {
+            await using var prune = new NpgsqlCommand("select public.prune_agent_journal_gaps763(@cold,@batch)", db);
+            int pageSize = Math.Clamp(batch, 1, 1000);
+            prune.Parameters.AddWithValue("cold", day.AddDays(-cold));
+            prune.Parameters.AddWithValue("batch", pageSize);
+            long count, deleted = 0;
+            do
+            {
+                await EnsureLocksAsync(ct);
+                count = (long)(await prune.ExecuteScalarAsync(ct))!;
+                deleted += count;
+            } while (count == pageSize);
+            result["agent_journal_gaps_deleted"] = deleted;
+        }
         await using var sysmonReady = new NpgsqlCommand(
             "select to_regprocedure('public.prune_workstation_sysmon610(timestamptz,integer)') is not null", db);
         if (await sysmonReady.ExecuteScalarAsync(ct) is true)

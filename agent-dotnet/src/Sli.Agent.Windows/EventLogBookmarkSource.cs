@@ -4,6 +4,7 @@ using System.Xml.Linq;
 using System.Diagnostics.Eventing.Reader;
 using System.Runtime.Versioning;
 using Sli.Agent.Core;
+using Sli.Agent.Protocol;
 
 namespace Sli.Agent.Windows;
 
@@ -61,9 +62,10 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             var rows = ReadRows(channel, progress, limit, ref stage, progress.RecordId);
             if (rows is not null) return new SourceBatch(rows);
             // The anchor is gone: resume by record id, without the first-read time bound, and declare an unknown gap.
+            var loss = Probe(channel, progress);
             var retry = progress with { Bookmark = string.Empty, SinceUtc = null };
             stage = "query";
-            return new SourceBatch(ReadRows(channel, retry, limit, ref stage, anchor: null) ?? [], BookmarkRecovered: true);
+            return new SourceBatch(ReadRows(channel, retry, limit, ref stage, anchor: null) ?? [], BookmarkRecovered: true, Loss: loss);
         }
         catch (EventLogReadException)
         {
@@ -73,6 +75,40 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         {
             throw new EventLogReadException(Diagnose(exception, channel, progress, stage));
         }
+    }
+
+    private static string? Timestamp(EventRecord record)
+    {
+        try { return record.TimeCreated?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture); }
+        catch (EventLogException) { return null; }
+    }
+
+    private static JournalBoundary? Probe(string channel, ChannelProgress anchor)
+    {
+        JournalBoundary? Oldest()
+        {
+            var info = EventLogSession.GlobalSession.GetLogInformation(channel, PathType.LogName);
+            using var reader = new EventLogReader(new EventLogQuery(channel, PathType.LogName, "*")
+                { TolerateQueryErrors = false }) { BatchSize = 1 };
+            using var row = reader.ReadEvent(TailWait);
+            return row?.RecordId is long id && id == info.OldestRecordNumber && row.TimeCreated is DateTime time
+                && info.CreationTime is DateTime created && row.LogName == channel
+                ? new(id, time.ToUniversalTime(), created.ToUniversalTime()) : null;
+        }
+
+        bool Cleared()
+        {
+            if (channel != "Security") return false;
+            using var reader = new EventLogReader(new EventLogQuery(channel, PathType.LogName,
+                "*[System[EventID=1102]]") { ReverseDirection = true, TolerateQueryErrors = false }) { BatchSize = 1 };
+            using var row = reader.ReadEvent(TailWait);
+            return row is not null && (row.TimeCreated is not DateTime time || time.ToUniversalTime() >= Iso8601.ParseUtc(anchor.RecordUtc));
+        }
+
+        // Failure to inspect the log must never prevent the ordinary record-id retry.
+        try { return JournalBoundary.Confirm(anchor, Oldest, Cleared); }
+        catch (Exception e) when (e is EventLogException or UnauthorizedAccessException or Win32Exception
+            or InvalidOperationException or ArgumentException or System.Security.SecurityException) { return null; }
     }
 
     /// <summary>Returns null when the saved anchor cannot be confirmed.</summary>
@@ -131,12 +167,12 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
                     try
                     {
                         if (DcFirewallAudit.Minimize(EventXml.ParseBounded(record.ToXml())) is { } connection)
-                            rows.Add(new EventRow(connection, record.Bookmark.BookmarkXml, record.RecordId));
+                            rows.Add(new EventRow(connection, record.Bookmark.BookmarkXml, record.RecordId, Timestamp(record)));
                     }
                     catch (EventXmlException)
                     {
                         // Pass only the failed position to the capture loop, never the unminimized body.
-                        rows.Add(new EventRow(string.Empty, record.Bookmark.BookmarkXml, record.RecordId));
+                        rows.Add(new EventRow(string.Empty, record.Bookmark.BookmarkXml, record.RecordId, Timestamp(record)));
                     }
                 }
                 continue;
@@ -150,7 +186,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             if (string.Equals(channel, AgentShutdownStop.Channel, StringComparison.OrdinalIgnoreCase)
                 && record.Id == AgentShutdownStop.ServiceStateEventId)
                 xml = AgentShutdownStop.MarkXml(xml, FindShutdownNeighbours);
-            rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml, record.RecordId));
+            rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml, record.RecordId, Timestamp(record)));
             stage = "read";
         }
         return rows;

@@ -456,6 +456,10 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 FileAuditPolicy.ModuleId => payload["context"],
                 _ => null,
             };
+            var journalContext = envelope.ModuleId == AgentAdDcValidator.Live ? payload["context"]?["ad_dc"]
+                : envelope.ModuleId == WorkstationsModule.ModuleId ? gapContext : null;
+            if (journalContext?[JournalBoundary.Capability] is JsonObject loss)
+                await AgentJournalGap.StoreAsync(connection, transaction, Guid.Parse(envelope.SourceInstanceId), loss, now, ct);
             string? channel = gapContext?["oversized_records"] is JsonArray ? payload["header"]!["channel"]!.GetValue<string>() : null;
             bool intervalGap = markedTransportGap || gapContext?["read_error"] is not null
                 || gapContext?["channel_reset"]?.GetValue<bool>() == true || gapContext?["bookmark_recovered"]?.GetValue<bool>() == true
