@@ -1042,6 +1042,195 @@ internal static class WorkstationControlsReader
         return await Ws.Rows(cmd, ct);
     }
 
+    private static async Task RequireAttributedProgramSourcesAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        List<JsonObject> stations, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
+    {
+        // Retained facts outlive bindings. A clean AD row is safe to exclude
+        // only when every candidate fact belongs to an independently verified source.
+        const string unknownLaunch = """
+            h.event_kind=4688 and h.method#>>'{$origin,plugin_id}'='sli.workstations'
+            and h.time_created_utc>=@from and h.time_created_utc<@to
+            and not exists(select from known s where s.domain_id=h.domain_id and
+                s.server_id::text=h.method->>'$server_id' and s.source_id::text=h.method#>>'{$origin,source_instance_id}')
+            """;
+        await using var cmd = new NpgsqlCommand($$"""
+            with known as materialized (
+                select * from unnest(@servers::bigint[],@domains::bigint[],@sources::uuid[]) as s(server_id,domain_id,source_id)
+            ), inventory as (
+                select server_id,domain_id,source_id from public.workstation_software_checks566
+                union all select server_id,domain_id,source_id from public.workstation_software_scopes566
+                union all select server_id,domain_id,source_id from public.workstation_software_entries566
+                union all select server_id,domain_id,source_id from public.workstation_software_parts566
+            )
+            select exists(select from inventory i where not exists(select from known s where
+                       (s.server_id,s.domain_id,s.source_id)=(i.server_id,i.domain_id,i.source_id)))
+                or exists(select from public.event_hot h where {{unknownLaunch}})
+                or exists(select from public.event_cold_facts h where {{unknownLaunch}})
+                or exists(select from public.event_hot h join public.event_cold_facts c using(time_created_utc,event_id)
+                    where h.time_created_utc>=@from and h.time_created_utc<@to
+                      and c.time_created_utc>=@from and c.time_created_utc<@to
+                      and ((h.event_kind=4688 and h.method#>>'{$origin,plugin_id}'='sli.workstations')
+                        or (c.event_kind=4688 and c.method#>>'{$origin,plugin_id}'='sli.workstations'))
+                      and (h.event_kind,h.domain_id,h.method#>>'{$origin,plugin_id}',h.method->>'$server_id',
+                           h.method#>>'{$origin,source_instance_id}') is distinct from
+                          (c.event_kind,c.domain_id,c.method#>>'{$origin,plugin_id}',c.method->>'$server_id',
+                           c.method#>>'{$origin,source_instance_id}'))
+            """, db, tx);
+        BindSources(cmd, ScopedSources(stations));
+        cmd.Parameters.AddWithValue("from", from.UtcDateTime);
+        cmd.Parameters.AddWithValue("to", to.UtcDateTime);
+        if ((bool)(await cmd.ExecuteScalarAsync(ct))!)
+            throw new WorkstationException("category_impact_unavailable", 503);
+    }
+
+    internal static async Task<long> DeletionImpactAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        List<JsonObject> stations, List<JsonObject> categories, string categoryId,
+        DateTimeOffset from, DateTimeOffset to, AccessDecision access, CancellationToken ct)
+    {
+        await RequireAttributedProgramSourcesAsync(db, tx, stations, from, to, ct);
+        var remaining = categories.Where(c => c.Text("category_id") != categoryId).ToList();
+        var exceptions = categories.SelectMany(c => c["exceptions"]!.AsArray().OfType<JsonObject>()).ToList();
+        // Bound materialized matching work per batch, including category fan-out.
+        int candidateBudget = Math.Min(16384, 131072 / Math.Max(1, categories.Count));
+        long total = 0;
+        // The two sets must include inventory and launches for the same station:
+        // even a specific match on the other source can suppress a fallback.
+        var batches = new Queue<List<JsonObject>>(stations.Chunk(32).Select(chunk => chunk.ToList()));
+        void Split(List<JsonObject> batch)
+        {
+            if (batch.Count == 1) throw new WorkstationException("category_impact_unavailable", 503);
+            int half = batch.Count / 2;
+            batches.Enqueue(batch.GetRange(0, half));
+            batches.Enqueue(batch.GetRange(half, batch.Count - half));
+        }
+        while (batches.TryDequeue(out var batch))
+        {
+            var byId = batch.ToDictionary(s => s.Text("station_id")!, StringComparer.Ordinal);
+            var sources = ScopedSources(batch);
+            const string scopeSql = """
+                select * from unnest(@servers::bigint[], @domains::bigint[], @sources::uuid[], @station_ids::text[])
+                    as p(server_id,domain_id,source_id,station_id)
+                """;
+            await using (var check = new NpgsqlCommand("with scope as (" + scopeSql + ") " + """
+                select exists(select from scope p
+                    left join public.workstation_software_checks566 c using(server_id,domain_id,source_id)
+                    where c.checked_at is null or
+                        not exists(select from public.workstation_software_scopes566 s
+                            where (s.server_id,s.domain_id,s.source_id)=(p.server_id,p.domain_id,p.source_id)
+                              and s.scope='machine' and s.successful_at=c.checked_at)
+                        or exists(select from public.workstation_software_scopes566 s
+                            where (s.server_id,s.domain_id,s.source_id)=(p.server_id,p.domain_id,p.source_id)
+                              and (s.status<>'complete' or s.attempted_at<>c.checked_at
+                                   or s.successful_at is distinct from c.checked_at))
+                        or exists(select from public.workstation_software_entries566 e
+                            where (e.server_id,e.domain_id,e.source_id)=(p.server_id,p.domain_id,p.source_id)
+                              and not exists(select from public.workstation_software_scopes566 s
+                                  where (s.server_id,s.domain_id,s.source_id,s.scope)=(e.server_id,e.domain_id,e.source_id,e.scope)))
+                        or exists(select from public.workstation_software_parts566 parts
+                            where (parts.server_id,parts.domain_id,parts.source_id)=(p.server_id,p.domain_id,p.source_id)
+                              and parts.checked_at>=c.checked_at)) as incomplete,
+                    exists(select from scope join public.workstation_software_entries566 using(server_id,domain_id,source_id)
+                        offset @budget limit 1)
+                """, db, tx))
+            {
+                BindSources(check, sources);
+                check.Parameters.AddWithValue("budget", candidateBudget);
+                await using var status = await check.ExecuteReaderAsync(ct);
+                await status.ReadAsync(ct);
+                if (status.GetBoolean(0)) throw new WorkstationException("category_impact_unavailable", 503);
+                if (status.GetBoolean(1))
+                {
+                    Split(batch);
+                    continue;
+                }
+            }
+
+            const string bound = """
+                join scope p on p.domain_id=h.domain_id and p.server_id::text=h.method->>'$server_id'
+                    and p.source_id::text=h.method#>>'{$origin,source_instance_id}'
+                where h.event_kind=4688 and h.method#>>'{$origin,plugin_id}'='sli.workstations'
+                    and h.time_created_utc>=@from and h.time_created_utc<@to
+                """;
+            const string columns = """
+                select p.station_id, h.event_id, h.time_created_utc, h.method->>'$channel' as channel,
+                       case when jsonb_typeof(h.fields->'NewProcessName')='string' then h.fields->>'NewProcessName' end as path,
+                       jsonb_typeof(h.fields->'NewProcessName') not in ('string','null') as malformed_path
+                """;
+            // Only two representations of the same admitted event can corroborate
+            // a missing field. A different launch cannot establish its program.
+            var sql = "with scope as (" + scopeSql + "), hot as (" +
+                columns + " from public.event_hot h " + bound + "), cold as (" +
+                columns + " from public.event_cold_facts h " + bound + """
+                ) select distinct station_id,
+                     case when h.channel is null or c.channel is null or h.channel=c.channel
+                          then coalesce(h.channel,c.channel) end as channel,
+                     case when h.malformed_path or c.malformed_path then null
+                          when h.path is null or c.path is null or h.path=c.path
+                          then coalesce(h.path,c.path) end as path
+                  from hot h full join cold c using(station_id,event_id,time_created_utc)
+                  limit @fetch
+                """;
+            var events = new List<JsonObject>();
+            bool tooManyPaths = false;
+            await using (var query = new NpgsqlCommand(sql, db, tx))
+            {
+                BindSources(query, sources);
+                query.Parameters.AddWithValue("fetch", candidateBudget + 1);
+                query.Parameters.AddWithValue("from", from.UtcDateTime);
+                query.Parameters.AddWithValue("to", to.UtcDateTime);
+                await using var rows = await query.ExecuteReaderAsync(ct);
+                while (await rows.ReadAsync(ct))
+                {
+                    if (events.Count >= candidateBudget)
+                    {
+                        tooManyPaths = true;
+                        break;
+                    }
+                    if (rows.IsDBNull(1) || string.IsNullOrWhiteSpace(rows.GetString(1)))
+                        throw new WorkstationException("category_impact_unavailable", 503);
+                    string stationId = rows.GetString(0), channel = rows.GetString(1);
+                    if (!WorkstationWorkspaceReader.CanReadChannel(access, byId[stationId], channel))
+                        throw new WorkstationException("insufficient_permissions", 403);
+                    var path = rows.IsDBNull(2) ? null : rows.GetString(2);
+                    if (string.IsNullOrWhiteSpace(path) || path.Trim() is "-" or "—" or "S-1-0-0"
+                        || path.EnumerateRunes().Count() >= 256)
+                        throw new WorkstationException("category_impact_unavailable", 503);
+                    events.Add(new JsonObject { ["event_kind"] = 4688, ["station_id"] = stationId,
+                        ["fields"] = new JsonObject { ["NewProcessName"] = path } });
+                }
+            }
+
+            if (tooManyPaths)
+            {
+                Split(batch);
+                continue;
+            }
+
+            async Task<HashSet<(string Station, string Source, string Key)>> Matches(List<JsonObject> definitions)
+            {
+                var matcher = new WorkstationUnwantedSoftwareMatcher.Request();
+                var (installed, _) = await LoadAndMatchFleetSoftwareAsync(db, tx, batch, byId, definitions, exceptions, matcher, ct);
+                var launches = MatchProcessEvents(events, byId, definitions, exceptions, matcher);
+                return DeduplicateUnwantedHits(installed.Concat(launches)).Where(h => h["excepted"]?.GetValue<bool>() != true)
+                    .Select(ImpactProgramKey).ToHashSet();
+            }
+
+            var before = await Matches(categories);
+            before.ExceptWith(await Matches(remaining));
+            total += before.Count;
+        }
+        return total;
+    }
+
+    internal static (string Station, string Source, string Key) ImpactProgramKey(JsonObject hit)
+    {
+        string source = hit.Text("source_type")!;
+        string key = source == "process"
+            ? hit.Text("location")!.Trim().Replace('/', '\\').ToUpperInvariant()
+            : hit.Text("entry_id")!;
+        return (hit.Text("station_id")!, source, key);
+    }
+
     private static List<JsonObject> DeduplicateUnwantedHits(IEnumerable<JsonObject> hits)
     {
         var list = hits.ToList();

@@ -279,6 +279,109 @@ internal sealed class WorkstationSoftwareCategories(
         }
     }
 
+    internal async Task<(int, JsonObject)> DeletePreviewAsync()
+    {
+        var clock = context.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
+        var (period, from, to) = WorkstationControlsReader.ParsePeriod(context.Request.Query, clock.GetUtcNow());
+        var eventFields = new HashSet<string>(["security", "technical"], StringComparer.Ordinal);
+        if (!ResourceAccessDecisions.ReportAction(access, "events.explorer", "view", null, eventFields).Allowed
+            || eventFields.Any(field => !access.Capabilities.Decide("field." + field).Allowed))
+            throw new WorkstationException("insufficient_permissions", 403);
+        var (stations, incomplete) = await PreviewStationsAsync();
+        var rows = await ReadCategoriesAsync();
+        await LoadExceptionsAsync(rows);
+        string id = context.Request.RouteValues["categoryId"]?.ToString() ?? "";
+        var selected = rows.SingleOrDefault(category => category.Text("category_id") == id)
+            ?? throw new WorkstationException("unwanted_category_not_found", 404);
+        // The editor accepts a retained agent key, but report matching uses the current station ID.
+        // Keep authorization and unresolved exceptions ahead of an indeterminate impact.
+        var agentAliases = stations.Select(s => s.Text("agent_key")).Where(key => key is not null)
+            .ToHashSet(StringComparer.Ordinal);
+        if (incomplete || stations.Count == 0 || rows.SelectMany(row => row["exceptions"]!.AsArray())
+            .Any(exception => agentAliases.Contains(exception!.Text("station_key"))))
+            throw new WorkstationException("category_impact_unavailable", 503);
+        long losing = await WorkstationControlsReader.DeletionImpactAsync(db, tx, stations, rows, id, from, to, access, ct);
+        return (200, new JsonObject
+        {
+            ["category_id"] = id,
+            ["version"] = selected.Number("version"),
+            ["state_tag"] = StateTag(selected),
+            ["period"] = period,
+            ["from_utc"] = from,
+            ["to_utc"] = to,
+            ["pattern_count"] = selected["patterns"]!.AsArray().Count,
+            ["programs_losing_unwanted"] = losing,
+            ["removes_installed_programs"] = false,
+        });
+    }
+
+    private async Task<(List<JsonObject> Stations, bool Incomplete)> PreviewStationsAsync()
+    {
+        var scope = WorkstationAgentScope.Build(facts, access, reportKey: WorkstationWorkspaceReader.Key, workspace: true);
+        if (scope.UnresolvedScope) throw new WorkstationException("insufficient_permissions", 403);
+        // An unmatched directory row can also mean two agents, a previous binding,
+        // or a failed match. Do not suppress a row merely because the join was empty.
+        await using var cmd = new NpgsqlCommand(WorkstationWorkspaceReader.Population + $$"""
+            select a.station_id, a.server_id, a.domain_id, a.source_instance_id,
+                   a.transport_agent_id, ({{scope.Sql}}) is true as allowed,
+                   case when a.transport_agent_id is null then exists (
+                       select from sli_plugin_workstations.station_inventory si
+                       cross join lateral (select lower(rtrim(btrim(si.ad_snapshot_metadata->>'dns_host_name'),'.')) as dns) name
+                       where si.ad_computer_id=a.entity_id and si.station_id=a.station_id and si.domain_id=a.domain_id
+                         and si.station_type='workstation' and si.association_status='unlinked'
+                         and si.agent_key is null and si.entity_id is null and length(name.dns)<=253
+                         and name.dns ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'
+                         and not exists(select from ad_context_entity_versions v where v.entity_id=a.entity_id
+                             and v.source_section='directory_accounts'
+                             and lower(rtrim(btrim(v.attributes_json#>>'{attributes,dns_host_name}'),'.'))<>name.dns)
+                         and not exists(select from bindings b where b.computer_entity_id=a.entity_id)
+                         and not exists(select from sli_agent_group_requests r where r.computer_entity_id=a.entity_id)
+                         and not exists(select from core_entity_associations r where r.target_entity_id=a.entity_id
+                                        and r.relation='directory_computer')
+                         and not exists(select from sli_plugin_workstations.observations o where o.ad_computer_id=a.entity_id)
+                         and not exists(select from directory d where d.station_id<>a.station_id
+                             and lower(rtrim(btrim(d.metadata->>'dns_host_name'),'.'))=name.dns)
+                         and not exists(select from servers s where s.domain_id=si.domain_id and
+                             (lower(rtrim(btrim(s.fqdn),'.'))=name.dns
+                              or split_part(lower(rtrim(btrim(s.hostname),'.')),'.',1)=split_part(name.dns,'.',1)))
+                         and not exists(select from sli_agents candidate
+                             cross join lateral (select lower(rtrim(btrim(candidate.registration_host_name),'.$')) as host) n
+                             where n.host=name.dns or n.host=split_part(name.dns,'.',1)
+                                or exists(select from ad_context_entity_aliases alias where alias.entity_id=a.entity_id
+                                    and alias.alias_type='sam_account_name'
+                                    and alias.normalized_value=split_part(n.host,'.',1)||'$'))
+                   ) else false end as directory_only, nullif(a.agent_key,a.station_id) as agent_alias
+            from bound a order by a.station_id
+            """, db, tx);
+        foreach (var parameter in scope.Parameters) cmd.Parameters.Add(parameter);
+        var stations = new List<JsonObject>();
+        var bindings = new HashSet<(long Server, long Domain, Guid Source)>();
+        bool missingSource = false;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            if (!reader.GetBoolean(5)) throw new WorkstationException("insufficient_permissions", 403);
+            if (reader.GetBoolean(6)) continue;
+            if (reader.IsDBNull(4) || reader.IsDBNull(1) || reader.IsDBNull(2) || reader.IsDBNull(3) ||
+                !Guid.TryParse(reader.GetString(3), out var source) || source == Guid.Empty)
+            {
+                missingSource = true;
+                continue;
+            }
+            if (!bindings.Add((reader.GetInt64(1), reader.GetInt64(2), source))) missingSource = true;
+            var station = new JsonObject
+            {
+                ["station_id"] = reader.GetString(0), ["server_id"] = reader.GetInt64(1),
+                ["agent_key"] = reader.IsDBNull(7) ? null : reader.GetString(7),
+                ["domain_id"] = reader.GetInt64(2), ["source_instance_id"] = source.ToString("D"),
+            };
+            if (!WorkstationWorkspaceReader.CanReadChannel(access, station, "Security"))
+                throw new WorkstationException("insufficient_permissions", 403);
+            stations.Add(station);
+        }
+        return (stations, missingSource);
+    }
+
     internal async Task<(int, JsonObject)> ListAsync()
     {
         var rows = await ReadCategoriesAsync();
