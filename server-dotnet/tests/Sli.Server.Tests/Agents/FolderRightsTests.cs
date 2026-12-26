@@ -22,6 +22,179 @@ public class FolderRightsTests(ITestOutputHelper output)
         new([folder], [new(User, "Example", enabled)], accounts, edges ?? new(), directory,
             [new(Local, "Local", [C])], groups);
 
+    [Fact]
+    public void GroupGetsOnlyItsOwnNetworkGrantInBothDirections()
+    {
+        var folder = Root($"D:(A;;0x1301bf;;;{User})(A;ID;FR;;;{B})", "D:(A;;0x1301bf;;;AU)");
+        var rights = Create(folder, new() { [User] = [A], [A] = [B] });
+        var person = Assert.Single(rights.People(folder, out _)!);
+        Assert.Equal("change", person.Access.Word);
+        Assert.Same(person.Access, Assert.Single(rights.Folders(User)).Access);
+        var group = Assert.Single(rights.Folders(A)).Access;
+        Assert.Same(group, rights.Calculate(folder, A).Value);
+        Assert.Equal("read", group.Word);
+        var way = Assert.Single(group.Ways);
+        Assert.Equal("folder", way.Layer);
+        Assert.Equal(new[] { A, B }, way.Chain);
+        Assert.Equal(0x120089u, way.Mask);
+    }
+
+    [Fact]
+    public void BroadOnlyGrantsDoNotBecomeGroupAccess()
+    {
+        var folder = Root("D:(A;;FA;;;AU)");
+        var rights = Create(folder, new() { [User] = [A] });
+        Assert.Equal("full", rights.Calculate(folder, User).Value!.Word);
+        var result = rights.Calculate(folder, A);
+        Assert.Null(result.Reason);
+        Assert.Equal("none", result.Value!.Word);
+        Assert.Empty(result.Value.Ways);
+        Assert.Empty(rights.Folders(A));
+    }
+
+    [Fact]
+    public void ShareGrantThroughGroupNeedsAnIndependentFolderGrant()
+    {
+        var folder = Root($"D:(A;;0x2;;;{User})(A;;FR;;;WD)", $"D:(A;;FA;;;{A})");
+        var rights = Create(folder, new() { [User] = [A] });
+        Assert.Equal(0x12008bu, rights.Calculate(folder, User).Value!.Mask);
+        var group = Assert.Single(rights.Folders(A)).Access;
+        Assert.Equal("read", group.Word);
+        Assert.Equal("share", Assert.Single(group.Ways).Layer);
+    }
+
+    [Fact]
+    public void NestedGroupUsesItsOwnShortestPathsEvenWhenPersonHasAnotherRoute()
+    {
+        var folder = Root($"D:(A;ID;0x1301bf;;;{Local})(A;;FR;;;{B})(A;;FR;;;{User})", "D:(A;;FR;;;WD)");
+        var rights = Create(folder, new() { [User] = [B, A], [A] = [B, C], [B] = [C], [C] = [A] });
+        var person = Assert.Single(rights.People(folder, out var reason)!);
+        Assert.Null(reason);
+        Assert.Same(person.Access, Assert.Single(rights.Folders(User, out reason)).Access);
+        Assert.Null(reason);
+        Assert.Equal(new[] { User, B }, person.Access.Ways.Single(w => w.Entry.Sid == B).Chain);
+        Assert.Equal("read", person.Access.Word);
+        var group = Assert.Single(rights.Folders(A, out reason)).Access;
+        Assert.Null(reason);
+        Assert.Equal("read", group.Word);
+        Assert.Equal(new[] { B, Local }, group.Ways.Select(w => w.Entry.Sid));
+        Assert.Equal(new[] { A, B }, group.Ways[0].Chain);
+        Assert.Equal(new[] { A, C, Local }, group.Ways[1].Chain);
+        Assert.True(group.Ways[1].Entry.Inherited);
+        Assert.All(group.Ways, w => Assert.Equal(0x120089u, w.Mask));
+        Assert.Equal(new[] { Local }, Assert.Single(rights.Calculate(folder, Local).Value!.Ways).Chain);
+    }
+
+    [Fact]
+    public void GroupCannotBorrowPersonalGrantOnTheOtherSideOrAnUnrelatedMembership()
+    {
+        var folder = Root($"D:(A;;0x3;;;{A})(A;;0x4;;;{B})", $"D:(A;;0x1;;;{User})(A;;0x2;;;{B})(A;;0x4;;;WD)");
+        var rights = Create(folder, new() { [User] = [A, B] });
+        Assert.Equal(7u, rights.Calculate(folder, User).Value!.Mask);
+        Assert.Equal(0u, rights.Calculate(folder, A).Value!.Mask);
+        Assert.Equal(4u, rights.Calculate(folder, B).Value!.Mask);
+        Assert.Empty(rights.Folders(A, out var reason));
+        Assert.Null(reason);
+    }
+
+    [Fact]
+    public void CommonMembershipCanLimitGroupAccessButDoesNotExplainIt()
+    {
+        var folder = Root($"D:(A;;0x3;;;{A})(A;;0x4;;;{B})", $"D:(D;;0x2;;;{B})(A;;0x7;;;{C})");
+        var rights = Create(folder, new() { [User] = [A], ["S-1-1-0"] = [B], ["S-1-5-11"] = [C] });
+        Assert.Equal(5u, rights.Calculate(folder, User).Value!.Mask);
+        var group = rights.Calculate(folder, A).Value!;
+        Assert.Equal(1u, group.Mask);
+        Assert.Equal(A, Assert.Single(group.Ways).Entry.Sid);
+        Assert.Equal(new Denial("share", 1, folder.Share.Aces[0], 2u), Assert.Single(group.Denials));
+    }
+
+    [Fact]
+    public void DirectReadSurvivesPartialInheritedDenialWithoutGivingGroupPersonalRights()
+    {
+        var folder = Root($"D:(A;;FR;;;{User})(D;IO;FA;;;WD)(D;;0x2;;;{B})(D;ID;0x1301bf;;;{A})" +
+            $"(D;;0x2;;;{B})(A;ID;0x1301bf;;;{Local})", "D:(A;;FR;;;AU)");
+        var rights = Create(folder, new() { [User] = [A], [A] = [B], [B] = [C] });
+        var person = Assert.Single(rights.People(folder, out _)!);
+        Assert.Same(person.Access, Assert.Single(rights.Folders(User)).Access);
+        Assert.Equal("read", person.Access.Word);
+        Assert.Collection(person.Access.Denials,
+            first => Assert.Equal(new Denial("folder", 3, folder.Acl.Aces[2], 2u), first),
+            second => Assert.Equal(new Denial("folder", 4, folder.Acl.Aces[3], 0x10134u), second));
+        var group = rights.Calculate(folder, A).Value!;
+        Assert.Equal("none", group.Word);
+        Assert.Empty(group.Ways);
+        Assert.Equal(0x1301bdu, group.Denials[1].Mask);
+        Assert.Empty(rights.Folders(A, out var reason));
+        Assert.Null(reason);
+    }
+
+    [Fact]
+    public void DenialsRespectPerLayerOrderEvenForBitsRemovedOnTheOtherSide()
+    {
+        var folder = Root($"D:(A;;0x3;;;{A})(D;;0x3;;;{B})(D;;0x5;;;{B})(A;;0x4;;;{A})",
+            "D:(D;;0x2;;;AU)(A;;0x7;;;WD)");
+        var rights = Create(folder, new() { [User] = [A], [A] = [B] });
+        foreach (var sid in new[] { User, A })
+        {
+            var right = Assert.Single(rights.Folders(sid)).Access;
+            Assert.Equal(1u, right.Mask);
+            Assert.Collection(right.Denials,
+                folderDeny => Assert.Equal(new Denial("folder", 3, folder.Acl.Aces[2], 4u), folderDeny),
+                shareDeny => Assert.Equal(new Denial("share", 1, folder.Share.Aces[0], 2u), shareDeny));
+            Assert.All(right.Ways, w => Assert.Equal(1u, w.Mask));
+        }
+    }
+
+    [Fact]
+    public void GroupAndPersonKeepVerifiedRowsWhenOtherDescriptorsAreIncomplete()
+    {
+        var complete = Root($"D:(A;;FR;;;{A})");
+        foreach (var missing in new[] { complete with { ShareComplete = false }, complete with { AclComplete = false } })
+        {
+            var expected = missing.ShareComplete ? "acl_incomplete" : "share_incomplete";
+            var rights = new FolderRights([missing, complete], [new(User, "Example", true)], true,
+                new Dictionary<string, string[]> { [User] = [A] }, true, [], true);
+            Assert.Null(rights.People(missing, out var reason));
+            Assert.Equal(expected, reason);
+            foreach (var sid in new[] { User, A })
+            {
+                Assert.Equal(new Result(null, expected), rights.Calculate(missing, sid));
+                var row = Assert.Single(rights.Folders(sid, out reason));
+                Assert.Equal(expected, reason);
+                Assert.Same(complete, row.Folder);
+                Assert.Equal("read", row.Access.Word);
+            }
+        }
+    }
+
+    [Fact]
+    public void IncompleteGraphOrUnprovenIdentityIsNeverAGroupDenial()
+    {
+        var folder = Root($"D:(D;;FA;;;{A})(A;;FA;;;WD)");
+        Dictionary<string, string[]> edges = new() { [User] = [A] };
+        foreach (var (rights, expected) in new[]
+        {
+            (Create(folder, edges, groups: false), "local_groups_incomplete"),
+            (Create(folder, edges, accounts: false), "accounts_incomplete"),
+            (Create(folder, edges, directory: false), "directory_incomplete")
+        })
+        {
+            Assert.Null(rights.People(folder, out var reason));
+            Assert.Equal(expected, reason);
+            foreach (var sid in new[] { User, A })
+            {
+                Assert.Equal(new Result(null, expected), rights.Calculate(folder, sid));
+                Assert.Empty(rights.Folders(sid, out reason));
+                Assert.Equal(expected, reason);
+            }
+        }
+        var complete = Create(folder, new() { [A] = [B] });
+        Assert.Empty(complete.Folders(A, out var unknown));
+        Assert.Equal("account_unknown", unknown);
+        Assert.Equal(new Result(null, unknown), complete.Calculate(folder, A));
+    }
+
     [Theory]
     [InlineData("FA", "FA", "full")]
     [InlineData("GA", "GR", "read")]
