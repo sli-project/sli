@@ -73,6 +73,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private FileAuditManager? _fileAudit;
     private HashSet<Guid>? _backupKeys;
     internal TimeSpan FileAuditCycleTime { get; private set; }
+    private DcHistorySchedule.WakeBudget _historyWake;
+    private DcHistorySchedule.WakeBudget _missedWake;
+    internal TimeSpan DelayAfterCycle(int failures, string? errorCode) =>
+        WorkerDelay.Calculate(IntervalSeconds, failures, errorCode, FileAuditCycleTime, _historyWake, out _missedWake);
     private readonly FileAuditReportDelivery _fileAuditReport = new(clock);
     private readonly FileAuditCatalogWorker? _fileAuditCatalog = localShareReader is not null ? new(localShareReader, clock)
         : OperatingSystem.IsWindows() ? new(NativeFileAuditApi.ListLocalShares, clock) : null;
@@ -140,6 +144,9 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         var failed = false;
         var active = false;
         FileAuditCycleTime = TimeSpan.Zero;
+        var previousWake = _missedWake;
+        _missedWake = default;
+        _historyWake = default;
         var fileAuditDeferred = false;
         JsonObject? moduleErrors = null;
         // A part that fails is skipped until the next cycle and events go on. Its code stays out of
@@ -449,18 +456,22 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (state != "paused")
             {
                 var now = clock.GetUtcNow();
-                while (_attempts.TryPeek(out var attempted) && now - attempted >= TimeSpan.FromMinutes(1)) _attempts.Dequeue();
                 bool isolateFileAudit = state == "active" && policy.AdDc is not null;
                 fileAuditDeferred = isolateFileAudit && now < _fileAuditRetryAfter;
                 bool fileAuditDisabledByPolicy = assignment["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(item =>
                     item["module_id"]!.GetValue<string>() == FileAuditPolicy.ModuleId && !item["enabled"]!.GetValue<bool>());
                 _delivery ??= new PacketDelivery(_queue, http, _identity.Signer);
-                var result = await _delivery.DeliverOnceAsync(
-                    limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count),
-                    cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred,
-                    fileAuditDisabledByPolicy: fileAuditDisabledByPolicy,
-                    deferWorkstationSoftware: !SoftwareAssigned(policy, assignment), workstationRevision: workstation?.Revision).ConfigureAwait(false);
-                for (var i = 0; i < result.Attempted; i++) _attempts.Enqueue(now);
+                var last = source is not null && error is null && !failed && !_snapshots.Busy
+                    ? new DcHistorySchedule.LastObservation(_lastCapture, _dcCaptureRevision, _lastCapturePolicy, DcCatchUpPending)
+                    : default;
+                var hasFileAuditReport = fileResult?.Report is not null;
+                var lateBy = previousWake.Carry(policy, last, hasFileAuditReport);
+                var result = await DcHistorySchedule.DeliverAsync(_delivery, policy, _attempts, now, clock, cancellationToken,
+                    deferFileAudit: fileAuditDeferred, fileAuditDisabledByPolicy: fileAuditDisabledByPolicy,
+                    deferWorkstationSoftware: !SoftwareAssigned(policy, assignment), workstationRevision: workstation?.Revision,
+                    last: last, fileAuditTime: FileAuditCycleTime, hasFileAuditReport: hasFileAuditReport,
+                    lateBy: lateBy).ConfigureAwait(false);
+                _historyWake = new(last, lateBy + result.IdleHistoryTime);
                 if (isolateFileAudit && result.FileAuditGapOnly)
                 {
                     // Retry the same File Audit packet on its own interval while AD drains.
@@ -567,7 +578,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "workstation_app_control_unavailable"; }
             }
             active = eventActive || state == "active" && (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0);
-            var capturePolicy = CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });
+            var capturePolicy = DcHistorySchedule.CapturePolicy(policy);
             if (!workstationEventsActive || _lastCapturePolicy != capturePolicy) _workstationCatchUpChannels.Clear();
             // Let inventory retry once before workstation events refill the freed spool.
             var yieldWorkstationCapture = workstationEventsActive && _yieldWorkstationCaptureForInventory;
@@ -717,36 +728,16 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             }
             if (eventActive && policy.AdDc is not null && policy.AdDcHistory is not null && !DcCatchUpPending && error is null && !failed)
             {
-                var historyPending = _queue.Pending().Count(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId);
-                var historyBudget = AdDcConfig.HistoryMaxBatchSize - historyPending;
+                var historyBudget = DcHistorySchedule.Budget(policy, _queue);
                 if (historyBudget > 0)
                 {
                     var historyStarted = dcCaptureStarted ?? clock.GetTimestamp();
                     var historySource = eventSource ?? (OperatingSystem.IsWindows() ? new EventLogBookmarkSource(_catalog, filterSecurity: true) : null);
                     var historyModule = new AdDcModule(sourceHostId, AdDcConfig.ParseHistory(policy.AdDcHistory, _catalog), historySource!, _catalog, history: true);
-                    CapturedPosition? historyPosition = null;
                     try
                     {
-                        for (var step = 0; step < historyBudget; step++)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            if (clock.GetElapsedTime(historyStarted) >= CaptureRunner.WallBudget) break;
-                            var observed = clock.GetUtcNow();
-                            var result = historyModule.Collect(historyPosition ?? Position(FilePacketQueue.HistoryModuleId), observed);
-                            if (result.Sample is null)
-                            {
-                                historyComplete = true;
-                                break;
-                            }
-                            var packet = _queue.Capture(_identity.Signer, _identity.AgentId, result.Sample, clock.GetUtcNow());
-                            captured++;
-                            historyPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
-                            if (result.Sample.Payload["context"]?["ad_dc"]?["read_error"] is not null)
-                            {
-                                historyNeedsInterval = true;
-                                break;
-                            }
-                        }
+                        (historyComplete, historyNeedsInterval) = DcHistorySchedule.Capture(historyBudget, historyModule,
+                            _queue, _identity.Signer, _identity.AgentId, Position, clock, historyStarted, cancellationToken, ref captured);
                     }
                     catch (QueueFullException) { historyYielded = true; }
                     catch (Exception exception) when (Skip(exception, "agent_ad_dc_history_failed")) { historyNeedsInterval = true; }
@@ -923,14 +914,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     // Deferred software blocks delivery of the following workstation sequence.
                     var workstationCanContinue = workstationEventsActive && !workstationNeedsInterval && (softwareAssigned
                         || !pending.Any(packet => WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)));
-                    var historyCanContinue = eventActive && policy.AdDc is not null && policy.AdDcHistory is not null
-                        && !historyNeedsInterval && !fileAuditDeferred
-                        && _attempts.Count + 1 < policy.Control.RateLimitPerMinute;
                     ContinueImmediately = workstationCanContinue && _workstationCatchUpChannels.Count > 0
-                        || historyCanContinue && (!historyComplete && !historyYielded
-                            || pending.Any(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId))
-                        || pending.Any(packet => policy.AdDc is not null && packet.Envelope.ModuleId == AdDcModule.ModuleId
-                        || policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId
+                        || DcHistorySchedule.ContinueImmediately(policy, eventActive, _attempts.Count, historyNeedsInterval,
+                            fileAuditDeferred, historyComplete, historyYielded, pending)
+                        || pending.Any(packet => policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId
                         || softwareAssigned && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)
                         // Empty observations stay on the normal collection interval.
                         || workstationCanContinue && packet.Envelope.ModuleId == WorkstationsModule.ModuleId
@@ -1391,5 +1378,122 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _identity?.Dispose();
         _queue?.Dispose();
         _stateLock?.Dispose();
+    }
+}
+
+// Used by the real cycle after check-in. Keep the rolling allowance shared by all modules.
+internal static class DcHistorySchedule
+{
+    private static readonly HashSet<string> HistoryOnly = [FilePacketQueue.HistoryModuleId];
+
+    internal readonly record struct LastObservation(DateTimeOffset? At, long? Revision, string? CapturePolicy, bool CatchUpPending);
+
+    internal readonly record struct WakeBudget(LastObservation Observation, TimeSpan Reduction)
+    {
+        // The worker has already skipped its delay after a slow synchronous acknowledgement.
+        // Align only the next pause with the original cadence. Never replay missed check-ins
+        // or charge time from an earlier observation to the newly captured live packet.
+        internal TimeSpan Carry(AgentPolicy policy, LastObservation current, bool hasFileAuditReport)
+        {
+            if (Reduction <= TimeSpan.Zero || Observation != current || hasFileAuditReport
+                || !SupportsIdleHistory(policy, current)) return TimeSpan.Zero;
+            var cadence = Backoff.Delay(policy.Control.IntervalSeconds, 0);
+            return Reduction > cadence ? TimeSpan.FromTicks(Reduction.Ticks % cadence.Ticks) : TimeSpan.Zero;
+        }
+    }
+
+    internal static string CapturePolicy(AgentPolicy policy) =>
+        CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });
+
+    // Delivery runs before capture. Only use a healthy worker wake strictly between DC observations.
+    // The previous send expires on its own clock, not on the earlier observation timestamp.
+    private static bool SupportsIdleHistory(AgentPolicy policy, LastObservation last)
+    {
+        if (policy.Control.RateLimitPerMinute != 1 || policy.Control.State != "active"
+            || policy.AdDc is null || policy.AdDcHistory is null || last.At is null
+            || last.CatchUpPending || last.Revision != policy.Revision) return false;
+        // These sources can require packets on independent schedules.
+        if (policy.Workstations is not null || policy.Snapshots.Count != 0 || policy.NpsModules.Count != 0
+            || policy.FileAudit is not null || policy.FileAuditActivity) return false;
+        return last.CapturePolicy == CapturePolicy(policy);
+    }
+
+    private static bool HasIdleWindow(AgentPolicy policy, LastObservation last, DateTimeOffset now)
+    {
+        if (last.At is not { } captured) return false;
+        var elapsed = now - captured;
+        var minute = TimeSpan.FromMinutes(1);
+        return elapsed >= minute && elapsed + minute <= TimeSpan.FromSeconds(policy.Control.IntervalSeconds)
+            && SupportsIdleHistory(policy, last);
+    }
+
+    // AgentPolicy normalizes this to the smallest of the module limit, collection limit and four.
+    private static int BatchSize(AgentPolicy policy) =>
+        policy.AdDcHistory?["batch_size"]?.GetValue<int>() ?? AdDcConfig.HistoryMaxBatchSize;
+
+    internal static async Task<DeliveryResult> DeliverAsync(PacketDelivery delivery, AgentPolicy policy,
+        Queue<DateTimeOffset> attempts, DateTimeOffset now, TimeProvider clock, CancellationToken cancellationToken,
+        bool deferFileAudit = false, bool fileAuditDisabledByPolicy = false, bool deferWorkstationSoftware = false,
+        string? workstationRevision = null, LastObservation last = default, TimeSpan fileAuditTime = default,
+        bool hasFileAuditReport = false, TimeSpan lateBy = default)
+    {
+        while (attempts.TryPeek(out var attempted) && now - attempted >= TimeSpan.FromMinutes(1)) attempts.Dequeue();
+        HistorySendWindow? window = null;
+        // Reconciliation can still produce a File Audit report after its assignment was removed.
+        if (!hasFileAuditReport && attempts.Count == 0 && HasIdleWindow(policy, last, now))
+        {
+            var untilWake = WorkerDelay.Calculate(policy.Control.IntervalSeconds, 0, null, fileAuditTime, lateBy);
+            var untilCapture = TimeSpan.FromSeconds(policy.Control.IntervalSeconds) - (clock.GetUtcNow() - last.At!.Value);
+            if (untilWake > TimeSpan.Zero) window = new(clock, untilWake, untilCapture);
+        }
+        try
+        {
+            var result = await delivery.DeliverOnceAsync(
+                batchSize: BatchSize(policy), batchedModules: policy.AdDcHistory is null ? null : HistoryOnly,
+                limit: Math.Max(0, policy.Control.RateLimitPerMinute - attempts.Count),
+                cancellationToken: cancellationToken, deferFileAudit: deferFileAudit,
+                fileAuditDisabledByPolicy: fileAuditDisabledByPolicy, deferWorkstationSoftware: deferWorkstationSoftware,
+                workstationRevision: workstationRevision, historyWindow: window).ConfigureAwait(false);
+            if (window?.AttemptedAt is null)
+                for (var i = 0; i < result.Attempted; i++) attempts.Enqueue(now);
+            return result;
+        }
+        finally
+        {
+            // An idle attempt is the only send in this cycle, even when timeout or shutdown interrupts it.
+            if (window?.AttemptedAt is { } started) attempts.Enqueue(started);
+        }
+    }
+
+    internal static int Budget(AgentPolicy policy, IPacketQueue queue) =>
+        Math.Max(0, BatchSize(policy) - queue.Pending().Count(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId));
+
+    internal static (bool Complete, bool NeedsInterval) Capture(int budget, AdDcModule module, IPacketQueue queue,
+        IPacketSigner signer, string agentId, Func<string, CapturedPosition?> position, TimeProvider clock,
+        long started, CancellationToken cancellationToken, ref int captured)
+    {
+        CapturedPosition? historyPosition = null;
+        for (var step = 0; step < budget; step++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (clock.GetElapsedTime(started) >= CaptureRunner.WallBudget) break;
+            var result = module.Collect(historyPosition ?? position(FilePacketQueue.HistoryModuleId), clock.GetUtcNow());
+            if (result.Sample is null) return (true, false);
+            var packet = queue.Capture(signer, agentId, result.Sample, clock.GetUtcNow());
+            captured++;
+            historyPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
+            if (result.Sample.Payload["context"]?["ad_dc"]?["read_error"] is not null) return (false, true);
+        }
+        return (false, false);
+    }
+
+    internal static bool ContinueImmediately(AgentPolicy policy, bool eventActive, int attempts, bool needsInterval,
+        bool fileAuditDeferred, bool complete, bool yielded, IReadOnlyList<SignedPacket> pending)
+    {
+        if (policy.AdDc is null || attempts >= policy.Control.RateLimitPerMinute) return false;
+        if (pending.Any(packet => packet.Envelope.ModuleId == AdDcModule.ModuleId)) return true;
+        return eventActive && policy.AdDcHistory is not null && !needsInterval && !fileAuditDeferred
+            && attempts + 1 < policy.Control.RateLimitPerMinute
+            && (!complete && !yielded || pending.Any(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId));
     }
 }
