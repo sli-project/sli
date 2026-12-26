@@ -49,6 +49,9 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   const fileName = 'SLI-Agent-agents.example.test-26.0.185.msi';
   let settings: AgentInstallPackage = { server_url: serverUrl, package_url: `${downloadPath}?revision=${revision}`, sha256: 'a'.repeat(64) };
   const unexpected: string[] = [];
+  let probeRequests = 0;
+  let finishProbe!: () => void;
+  const probeRelease = new Promise<void>(resolve => { finishProbe = resolve; });
   const tableView = createTableViewFixture();
   await page.route(url => url.pathname.startsWith('/api/'), async route => {
     const url = new URL(route.request().url());
@@ -115,11 +118,32 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     else if (path === '/api/v1/setup/event-age' && route.request().method() === 'GET'
       && url.searchParams.size === 1 && url.searchParams.get('agent_id') === items[0].id)
       body = observedEventAge(items[0].id, items[0].policy_revision, observed);
+    else if (path === '/api/v1/admin/agents/rights-probe') {
+      expect(route.request().method()).toBe('POST');
+      expect(url.search).toBe('');
+      expect(route.request().postDataJSON()).toEqual({ agent_id: items[0].id });
+      probeRequests += 1;
+      expect(probeRequests).toBe(1);
+      await probeRelease;
+      const reported = new Date(Math.max(Date.now(), Date.parse(observed) + 1)).toISOString();
+      items[0].rights_probe = { last_result: {
+        status: 'allowed', policy_revision: items[0].policy_revision, reported_at: reported,
+      } };
+      body = {};
+    }
     else if (path === '/api/v1/admin/agents/dc-gaps' && route.request().method() === 'GET'
       && ['7', '30'].includes(url.searchParams.get('days') ?? '')) {
       const days = url.searchParams.get('days') === '30' ? 30 : 7;
+      const end = url.searchParams.get('to') ?? observed;
       body = {
-        days, from_utc: observed, to_utc: observed, supported: true, has_more: false, next_cursor: null, items: [],
+        days, from_utc: new Date(Date.parse(end) - days * 86_400_000).toISOString(), to_utc: end,
+        supported: true, has_more: false, next_cursor: null,
+        items: [{
+          packet_id: '00000000-0000-4000-8020-000000000001', channel: 'Microsoft-Windows-PowerShell/Operational',
+          observed_at_utc: null, received_at_utc: new Date(Date.parse(end) - 60_000).toISOString(),
+          oversized_records: 1, read_error: true,
+          transport_gap: true, bookmark_recovered: false, channel_reset: false,
+        }],
       };
     }
     else if (path === '/api/v1/admin/agents/firewall-audit-plan' && route.request().method() === 'POST' && !url.search) {
@@ -226,8 +250,57 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     await expect(card.getByRole('definition').filter({ hasText: roleName })).toBeVisible();
     await expect(card.getByRole('button', { name: 'Технические сведения', expanded: false })).toBeVisible();
     if (fixtureRole === 'dc') {
-      await expect(card.getByRole('definition').filter({ hasText: /доступ есть/ })).toBeVisible();
+      expect(probeRequests).toBe(0);
+      await expect(card.getByRole('definition').filter({ hasText: /доступ есть/ })).toHaveCount(0);
+      await expect(card.getByRole('tab', { name: 'Состояние', exact: true })).toHaveAttribute('aria-selected', 'true');
+      const gaps = card.getByRole('table', { name: 'Разрывы сбора' });
+      const powerShell = gaps.getByRole('row').filter({ hasText: 'Microsoft-Windows-PowerShell/Operational' });
+      await expect(powerShell).toHaveCount(1);
+      await expect(powerShell.getByRole('cell').nth(2)).toHaveText('—');
+      const reason = powerShell.getByRole('cell').nth(3);
+      await expect(reason).toHaveText('Слишком большое событие пропущено, Ошибка чтения журнала, Разрыв доставки пакетов');
       await page.screenshot({ path: '.beta1_screens/after-card-status.png' });
+      for (const [width, height] of [[1000, 900], [1366, 768], [1440, 900], [1600, 900]]) {
+        await page.setViewportSize({ width, height });
+        await reason.scrollIntoViewIfNeeded();
+        const size = await reason.evaluate(async cell => {
+          await document.fonts.ready;
+          const box = cell.getBoundingClientRect();
+          const text = document.createRange();
+          text.selectNodeContents(cell);
+          const lines = Array.from(text.getClientRects());
+          const table = cell.closest('table')!;
+          const scroll = table.parentElement!;
+          const section = cell.closest('.sli-agent-dc-gaps')!;
+          return {
+            whiteSpace: getComputedStyle(cell).whiteSpace, lines: lines.length,
+            textWidth: cell.scrollWidth, cellWidth: cell.clientWidth,
+            clipped: cell.scrollWidth > cell.clientWidth + 1 || cell.scrollHeight > cell.clientHeight + 1
+              || lines.some(line => line.left < box.left - 1 || line.right > box.right + 1
+                || line.top < box.top - 1 || line.bottom > box.bottom + 1),
+            overflow: table.getBoundingClientRect().width > scroll.clientWidth + 1
+              || scroll.scrollWidth > scroll.clientWidth + 1 || section.scrollWidth > section.clientWidth + 1,
+          };
+        });
+        console.log('DC gap reasons', width, size);
+        expect(size.lines, 'No visible reasons at ' + width).toBeGreaterThan(0);
+        expect(size.clipped, 'Clipped DC gap reasons at ' + width).toBe(false);
+        expect(size.overflow, 'DC gap history horizontal overflow at ' + width).toBe(false);
+        await page.screenshot({ path: testInfo.outputPath('dc-gap-history-' + width + '.png') });
+      }
+      await page.setViewportSize({ width: 1920, height: 1080 });
+      await card.getByRole('tab', { name: 'Сбор событий' }).click();
+      await card.getByRole('button', { name: 'Действия для ' + host, exact: true }).click();
+      try {
+        await page.getByRole('menuitem', { name: 'Проверить доступ', exact: true }).click();
+        await expect.poll(() => probeRequests).toBe(1);
+        await expect(card.getByRole('tab', { name: 'Состояние', exact: true })).toHaveAttribute('aria-selected', 'true');
+        await expect(card.getByText('проверяется…', { exact: true })).toBeVisible();
+        await expect(card.getByRole('definition').filter({ hasText: /доступ есть/ })).toHaveCount(0);
+      } finally {
+        finishProbe();
+      }
+      await expect(card.getByRole('definition').filter({ hasText: /доступ есть/ })).toBeVisible();
       await card.getByRole('tab', { name: 'Сбор событий' }).click();
       await expect(card.getByText('Каналы', { exact: true })).toHaveCount(1);
       await expect(card.getByRole('definition').filter({ hasText: /Security, System, Directory Service/ })).toBeVisible();
