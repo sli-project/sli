@@ -6,7 +6,8 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime, isValidTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
-import { agentModuleName, currentDcChannels, dcPolicyChannels, liveOnlyDcChannels, managedDcChannels } from "./agent-actions";
+import { agentModuleName, authenticationPolicyChannel, currentDcChannels, dcPolicyChannels, liveOnlyDcChannels,
+  managedDcChannels, smbAuditChannel } from "./agent-actions";
 
 type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
 type Config = Record<string, unknown>;
@@ -176,6 +177,10 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
   const requested = dc?.enabled ? configured.filter(channel => channels[channel] !== false) : reported;
   const initialDepth = dc?.config.initial_read_hours;
   const allowedIds = dc?.config.allow_event_ids;
+  const independentLogs = dc ? [
+    ...(draft[moduleKey(dc, authenticationPolicyChannel)] === "true" ? [t("agents.collectionLogs.authentication.name")] : []),
+    ...(draft[moduleKey(dc, smbAuditChannel)] === "true" ? [t("agents.collectionLogs.smb.name")] : []),
+  ] : [];
   const blockedIds = dc && draft[moduleKey(dc, "enabled")] === "true"
     ? (agent.dc_unavailable_event_ids ?? []).filter(id => draft[moduleKey(dc, "allow")].split(",").some(part => Number(part.trim()) === id))
     : [];
@@ -256,7 +261,10 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
               onChange={(event) => set(moduleKey(dc, "allow"), event.target.value)}
               placeholder="4624, 4104" aria-describedby={allowHelpId}/>
             {blockedIds.length > 0 && <p role="alert">{t("agents.dcUnsupportedIds", { ids: blockedIds.join(", ") })}</p>}
-            <small id={allowHelpId}>{t("agents.dcAllowedIdsHelp")}</small>
+            <small id={allowHelpId} aria-live="polite">
+              {t("agents.dcAllowedIdsHelp")}
+              {independentLogs.length > 0 && " " + t("agents.dcIndependentLogs", { logs: independentLogs.join(", ") })}
+            </small>
           </div>
           {check(moduleKey(dc, "all"), t("agents.initialReadAll"))}
           {draft[moduleKey(dc, "all")] !== "true"
