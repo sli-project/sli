@@ -49,3 +49,9 @@ export function securityEventAgeFacts(sample: AgentEventAge["items"][number] | u
     { label: t("systemStatus.eventAge.native"), value: event },
   ];
 }
+
+export function securityEventCardTime(sample: AgentEventAge["items"][number] | undefined, timeZone: string) {
+  if (!sample || sample.state === "not_assessed") return EMPTY_VALUE;
+  const event = formatDateTime(sample.last_event_at_utc, timeZone, { withYear: false });
+  return event === EMPTY_VALUE ? EMPTY_VALUE : event;
+}

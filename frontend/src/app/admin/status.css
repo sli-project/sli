@@ -56,3 +56,36 @@
 #status-audit-checks-panel table[aria-labelledby="audit-policy"] td:nth-child(2) {
   white-space: nowrap;
 }
+
+.sli-agent-dc-gaps {
+  margin-top: var(--sli-space-5);
+}
+.sli-agent-dc-gaps__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sli-space-3);
+  margin-bottom: var(--sli-space-3);
+  flex-wrap: wrap;
+}
+.sli-agent-dc-gaps__title {
+  margin: 0;
+  font-size: var(--sli-text-base);
+  font-weight: 600;
+}
+.sli-agent-dc-gaps__periods {
+  display: inline-flex;
+  gap: var(--sli-space-1);
+}
+.sli-agent-dc-gaps__actions,
+.sli-agent-dc-gaps__error {
+  margin-top: var(--sli-space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--sli-space-3);
+  flex-wrap: wrap;
+}
+.sli-agent-dc-gaps__actions p,
+.sli-agent-dc-gaps__error p {
+  margin: 0;
+}

@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -206,6 +207,10 @@ def schedule_files(directory):
     return files
 
 
+class UnmanagedUnit(RuntimeError):
+    pass
+
+
 def service_plan(owned, *, package_removal=False):
     files = run('systemctl', 'list-unit-files', '--no-legend', '--no-pager', capture=True)
     loaded = run('systemctl', 'list-units', '--all', '--plain', '--full', '--no-legend', '--no-pager', capture=True)
@@ -238,17 +243,47 @@ def service_plan(owned, *, package_removal=False):
         if path in owned and path.name == name:
             names.add(name)
         elif name in package_stops and fragment:
-            raise RuntimeError(f'Package removal would stop an unmanaged unit: {name}')
+            raise UnmanagedUnit(f'Package removal would stop an unmanaged unit: {name} ({fragment})')
 
     units = sorted(name for name, state, active, *_ in rows
                    if name in names and name not in MOUNTS and (state == 'loaded' or active not in {'inactive', 'failed'}))
     return units, file_rows, names
 
 
+def generator_snapshot():
+    # A reload recreates the files in place. The directory path and even
+    # FragmentPath can stay identical while the contents change.
+    result = {}
+    for name in DOTNET_SERVICES | {DOTNET_TARGET}:
+        try:
+            info = (GENERATED_UNITS / name).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        result[name] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return result
+
+
+def removal_plan(packages, **plan_options):
+    while True:
+        before = generator_snapshot()
+        try:
+            owned, paths = unit_inventory(packages)
+            plan = service_plan(owned, **plan_options)
+        except (FileNotFoundError, UnmanagedUnit):
+            if before == generator_snapshot():
+                raise
+        else:
+            if before == generator_snapshot():
+                return plan, paths
+
+        # The backup settings service can publish its timer and reload
+        # systemd during first startup. Discard the entire mixed plan.
+        time.sleep(0.2)
+
+
 def stop_services(plan=None, *, disable=True, retain_backup_schedule=False):
     if plan is None:
-        owned, _ = unit_inventory(package_list())
-        plan = service_plan(owned)
+        plan, _ = removal_plan(package_list())
     units, _, _ = plan
     timers = [name for name in units if name.endswith(('.timer', '.socket', '.path'))]
     databases = [name for name in units if name == 'sli-postgresql.service' or name.startswith('sli-clickhouse-')]
@@ -472,8 +507,7 @@ def remove_empty_directory(path):
 
 def remove(*, purge_data):
     packages = package_list()
-    owned, unit_paths = unit_inventory(packages)
-    plan = service_plan(owned, package_removal='sli-server-dotnet' in packages)
+    plan, unit_paths = removal_plan(packages, package_removal='sli-server-dotnet' in packages)
     mounts = tuple(name for name in MOUNTS if name in plan[2])
     legacy = legacy_state()
     archive = STATE / 'removed-units'

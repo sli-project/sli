@@ -181,6 +181,90 @@ const auditEvent = (id: number, setting = "9215", delta = "%%8448") => ({
   subcategory_guid: `{0CCE${setting}-69AE-11D9-BED3-505054503030}`, observed_value: delta,
 });
 
+it.each([
+  ["en", "Logon", "success auditing removed", "failure auditing removed"],
+  ["ru", "Вход в систему", "аудит успеха отключён", "аудит отказа отключён"],
+] as const)("ties each unlinked 4719 to its own change and account across pages in %s", async (locale, setting, success, failure) => {
+  setLocale(locale);
+  const user = userEvent.setup();
+  renderQueue(undefined, "domain=7&problem=43");
+  const first = { ...auditEvent(3), account: "alice", event_link_available: false };
+  const second = { ...auditEvent(4, "9215", "%%8450"), account: "bob", event_link_available: false,
+    subcategory_guid: first.subcategory_guid.slice(1, -1).toLowerCase(), time_created_utc: "2026-11-22T11:53:46Z" };
+  vi.mocked(api.reportV2Detail).mockImplementation(async (_, __, params) => params.get("cursor")
+    ? page([second, evidence]) : { ...page([first]), has_more: true, next_cursor: "next" });
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: setting + ": " + success });
+  button.focus();
+  await user.keyboard("{Enter}");
+  await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
+  const record4 = within((await table.findByText("5004")).closest("dl")!);
+  const record3 = within(table.getByText("5003").closest("dl")!);
+  expect(record3.getByText(success)).toBeTruthy();
+  expect(record4.getByText(failure)).toBeTruthy();
+  expect(record3.queryByText(failure)).toBeNull();
+  expect(record4.queryByText(success)).toBeNull();
+  expect(record3.getByText("alice")).toBeTruthy();
+  expect(record4.getByText("bob")).toBeTruthy();
+  expect(record3.queryByText("bob")).toBeNull();
+  expect(record4.queryByText("alice")).toBeNull();
+  expect(record3.getByText(/11:52:43/)).toBeTruthy();
+  expect(record4.getByText(/11:53:46/)).toBeTruthy();
+  for (const record of [record3, record4]) {
+    expect(record.getByText("Security")).toBeTruthy();
+    expect(record.getByText("example-dc")).toBeTruthy();
+  }
+  const summary = table.getByRole("button", { name: setting + ": " + success + " · " + failure }).closest("tr")!;
+  expect(within(summary).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual(["—", "example-dc"]);
+  expect(table.getAllByRole("button")).toHaveLength(2);
+  expect(table.getByText(/4625/)).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+});
+
+it.each([
+  ["TEST\\alice", "Alice"],
+  ["OTHER\\alice", "—"],
+])("compares original 4719 accounts and separates sources and opposing changes (%s)", async (other, common) => {
+  renderQueue(undefined, "domain=7&problem=43");
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([
+    { ...auditEvent(3), source: "dc-a", account: "Alice", account_raw: "TEST\\alice" },
+    { ...auditEvent(4, "9215", "%%8449"), source: "dc-b", account: "Alice", account_raw: other },
+  ]));
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: "Logon: success auditing removed · success audit enabled" });
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual([common, "—"]);
+  await userEvent.click(button);
+  const record3 = within(table.getByText("5003").closest("dl")!);
+  const record4 = within(table.getByText("5004").closest("dl")!);
+  expect(record3.getByText("dc-a")).toBeTruthy();
+  expect(record4.getByText("dc-b")).toBeTruthy();
+  expect(record3.getByText("success auditing removed")).toBeTruthy();
+  expect(record4.getByText("success audit enabled")).toBeTruthy();
+  expect(record3.getByText("TEST\\alice")).toBeTruthy();
+  expect(record4.getByText(other)).toBeTruthy();
+});
+
+it("does not borrow missing 4719 fields or decode restricted rows", async () => {
+  renderQueue(undefined, "domain=7&problem=43");
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([
+    { ...auditEvent(3), source: "dc-a", account: "alice" },
+    { ...auditEvent(4), hostname: null, source: null, account: null, note: "private actor" },
+    { ...auditEvent(5), subcategory_guid: null, observed_value: null, event_link_available: false },
+  ]));
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: "Logon: success auditing removed" });
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual(["—", "—"]);
+  await userEvent.click(button);
+  const missing = within(table.getByText("5004").closest("dl")!);
+  expect(missing.getByText("success auditing removed")).toBeTruthy();
+  expect(missing.queryByText(/alice|dc-a|private actor/)).toBeNull();
+  expect(table.queryByText("5005")).toBeNull();
+  await userEvent.click(table.getByRole("button", { name: "4719" }));
+  expect(table.getByText("5005")).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+  expect(table.queryByText(/%%84|private actor/)).toBeNull();
+});
+
 it("groups copied audit settings across pages and discloses even unlinked members", async () => {
   setLocale("ru");
   renderQueue(undefined, "domain=7&problem=43");
@@ -195,7 +279,8 @@ it("groups copied audit settings across pages and discloses even unlinked member
   await user.click(table.getByRole("button", { name: logon }));
   expect(table.getByText("Security")).toBeTruthy();
   expect(table.queryByRole("link")).toBeNull();
-  expect(table.getByText("<b>dc</b>").querySelector("b")).toBeNull();
+  expect(within(table.getByRole("button", { name: logon }).closest("tr")!).getByText("<b>dc</b>").querySelector("b")).toBeNull();
+  expect(table.getByText("Security").closest("dl")!.querySelector("b")).toBeNull();
   await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
   expect(await table.findByText("5003")).toBeTruthy();
   expect(table.getByText("5004")).toBeTruthy();
@@ -213,14 +298,15 @@ it("limits the preview after grouping and keeps unrelated events", async () => {
   });
   vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
   vi.spyOn(api, "reportV2Data").mockResolvedValue(page([third]));
-  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([auditEvent(1), auditEvent(2), evidence,
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([{ ...auditEvent(1), source: "dc-a" }, { ...auditEvent(2), source: "dc-b" }, evidence,
     auditEvent(3, "9210", "%%8449"), auditEvent(4, "ffff")]));
   render(<QueryClientProvider client={new QueryClient()}><OverlayProvider>
     <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
   </OverlayProvider></QueryClientProvider>);
   await userEvent.click(await screen.findByRole("link", { name: third.title_text }));
   const preview = within(await screen.findByRole("dialog"));
-  expect(await preview.findByText("Logon: success auditing removed")).toBeTruthy();
+  const group = await preview.findByText("Logon: success auditing removed");
+  expect(within(group.closest("tr")!).getByText("—")).toBeTruthy();
   expect(preview.getByText("Security State Change: success audit enabled")).toBeTruthy();
   expect(preview.getByText("Failed logon")).toBeTruthy();
   expect(preview.queryByText(/ffff/)).toBeNull();
@@ -404,6 +490,67 @@ it("shows filter counts and requests the selected severity and domain", async ()
     expect(params?.has("domain")).toBe(false);
     expect(params?.has("scope")).toBe(false);
   });
+});
+
+const bruteFinding = {
+  ...problem, rule_code: "semantic.qw.password-brute-force", occurrence_count: 1293339,
+  queue_attack: { accounts: ["Administrator"], addresses: ["198.51.100.10"], address_count: 387,
+    event_count: 1293339, successful_sign_in: false, successful_sign_in_count: 0 },
+};
+
+async function openBruteDrawer(finding: ReportResultDto["items"][number], canEvidence = true,
+  details: Promise<ReportResultDto> = Promise.resolve(page([finding]))) {
+  vi.spyOn(api, "problemsTrend").mockRejectedValue(new ApiResponseError(500));
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => params.has("id") ? details : page([finding]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ProblemsQueue definition={canEvidence ? definition : { ...definition, detail: "none" }} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: name =>
+    name === t("security.problems.presentation.brute_title") || name === t("problems.queue.bruteSuccessTitle") }));
+  return screen.findByRole("dialog");
+}
+
+for (const locale of ["en", "ru"] as const) {
+  it.each([0, 3, null])(`matches sign-ins in the drawer and full page (${locale}, count %s)`, async count => {
+    setLocale(locale);
+    const finding = { ...bruteFinding, queue_attack: { ...bruteFinding.queue_attack,
+      successful_sign_in: count !== 0, successful_sign_in_count: count } };
+    const expected = t("problems.queue.successTotal", { count: count === null ? t("problems.queue.successObserved") : String(count) });
+    const dialog = await openBruteDrawer(finding, false);
+    expect(dialog.textContent).toContain(expected);
+    expect(dialog.textContent).toContain(formatNumber(1293339));
+    expect(within(dialog).queryByRole("link", { name: t("problems.drawer.journal") })).toBeNull();
+    expect(api.reportV2Detail).not.toHaveBeenCalled();
+    cleanup();
+    renderQueue(() => page([finding]), "domain=7&id=41");
+    await screen.findByText(expected, { exact: false });
+    expect((await problemPage()).textContent).toContain(expected);
+  });
+}
+
+it.each([
+  { successful_sign_in: null, successful_sign_in_count: null, addresses: null, address_count: null },
+  { successful_sign_in: false, successful_sign_in_count: null },
+  {},
+])("omits unavailable sign-ins in the drawer (%j)", async fields => {
+  const dialog = await openBruteDrawer({ ...bruteFinding, next_text: "Check the source address.",
+    queue_attack: { ...problem.queue_attack, ...fields } });
+  expect(dialog.textContent).not.toContain("Successful sign-ins");
+  expect(dialog.textContent).toContain("Check the source address.");
+  expect(await within(dialog).findByRole("link", { name: t("problems.drawer.journal") })).toBeTruthy();
+});
+
+it("replaces the listed zero when drawer details report success without a count", async () => {
+  let resolve!: (result: ReportResultDto) => void;
+  const details = new Promise<ReportResultDto>(done => { resolve = done; });
+  const dialog = await openBruteDrawer(bruteFinding, true, details);
+  expect(dialog.textContent).toContain("Successful sign-ins from these addresses: 0");
+  resolve(page([{ ...bruteFinding, queue_attack: { ...bruteFinding.queue_attack,
+    successful_sign_in: true, successful_sign_in_count: null } }]));
+  await waitFor(() => expect(dialog.textContent).toContain("Successful sign-ins from these addresses: observed"));
+  expect(dialog.textContent).not.toContain("Successful sign-ins from these addresses: 0");
 });
 
 it("shows a 14-account spray and a distinct brute-force problem with 38 sources", async () => {

@@ -251,6 +251,19 @@ function booleanValueText(kind: SettingKind, enabled: boolean) {
   return t(enabled ? "agents.auditTable.val.enabled" : "agents.auditTable.val.disabled");
 }
 
+function splitPolicyNames(value: string | null | undefined): string[] {
+  if (!value) return [];
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const part of value.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    names.push(trimmed);
+  }
+  return names;
+}
+
 function ownerLabel(
   current: boolean,
   state: string,
@@ -259,7 +272,10 @@ function ownerLabel(
   sliManaged: boolean,
 ) {
   if (!current) return "—";
-  if (state === "managed_by_gpo") return policyName?.trim() || t("agents.auditTable.owner.gpo");
+  if (state === "managed_by_gpo") {
+    const names = splitPolicyNames(policyName);
+    return names.length ? names.join(", ") : t("agents.auditTable.owner.gpo");
+  }
   if (enabledAt || (sliManaged && state === "ok")) return "SLI";
   if (state !== "unknown") return "Windows";
   return "—";
@@ -519,7 +535,7 @@ export function AgentAuditTable({ agent, options, enable = "", canManage, timeZo
     const inForceCount = counted.filter(item => item.inForce === true).length;
     const disabledCount = counted.filter(item => item.inForce === false).length;
     const gpoItems = counted.filter(item => item.gpoManaged);
-    const policyNames = [...new Set(gpoItems.map(item => item.policyName).filter((name): name is string => Boolean(name)))];
+    const policyNames = [...new Set(gpoItems.flatMap(item => splitPolicyNames(item.policyName)))];
     const isGpoControlled = gpoItems.length > 0;
     const isEnabled = total > 0 && inForceCount === total;
 

@@ -1722,7 +1722,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.Equal(before, await History());
     }
 
-    private sealed class ObservedWindows : IWindowsAuditApi
+    internal sealed class ObservedWindows : IWindowsAuditApi
     {
         public (int Build, int Ubr)? Patch { get; set; }
         public (int Build, int Ubr)? ReadDcPatch() => Patch;

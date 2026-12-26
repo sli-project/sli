@@ -1,4 +1,4 @@
-import { auditGroups } from "./audit-change";
+import { auditChange, auditGroups } from "./audit-change";
 import { DateInput } from "../../design-system/PeriodPicker";
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1237,9 +1237,23 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
   const byFirst = new Map(groups.map((group) => [group.members[0], group]));
   const folded = new Set(groups.flatMap(({ members }) => members.slice(1)));
   const events = originals.filter((row) => !folded.has(row));
+  const source = (row: RecordRow) => hostText(row.source) || hostText(row.hostname);
+  const account = (row: RecordRow) => hostText(row.account_raw) || hostText(row.account);
+  const summarySource = (row: RecordRow) => {
+    const value = source(row);
+    return byFirst.get(row)?.members.some(member => source(member) !== value) ? EMPTY_VALUE : value || EMPTY_VALUE;
+  };
+  const summaryAccount = (row: RecordRow) => {
+    const value = hostText(row.account);
+    const group = byFirst.get(row);
+    if (!group) return value;
+    const identity = account(row);
+    return group.members.every(member => hostText(member.account) === value && account(member) === identity)
+      ? value || EMPTY_VALUE : EMPTY_VALUE;
+  };
+  const eventTime = (row: RecordRow) => timeLabel(asText(row.time_created_utc ?? row.observed_at_utc), zone, true);
   const timeColumn: TableColumn<RecordRow> = { key: "time", label: t("problems.queue.time"),
-    width: card ? "150px" : "calc(var(--sli-space-10) * 5)",
-    render: (row) => timeLabel(asText(row.time_created_utc ?? row.observed_at_utc), zone, true) };
+    width: card ? "150px" : "calc(var(--sli-space-10) * 5)", render: eventTime };
   const cardColumns: TableColumn<RecordRow>[] = [
     timeColumn,
     { key: "event", label: t("problems.queue.event"), render: (row) => {
@@ -1253,12 +1267,11 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
         style={group ? { whiteSpace: "normal", overflowWrap: "anywhere", height: "auto", textAlign: "left" } : undefined}
         onClick={() => setExpandedEvent(id === expandedEvent ? null : id)}>{label}</Button>;
     } },
-    { key: "account", label: t("problems.queue.account"), value: (row) => hostText(row.account) },
-    { key: "source", label: t("problems.queue.source"), width: "170px",
-      value: (row) => hostText(row.source) || hostText(row.hostname) || EMPTY_VALUE },
+    { key: "account", label: t("problems.queue.account"), value: summaryAccount },
+    { key: "source", label: t("problems.queue.source"), width: "170px", value: summarySource },
   ];
   const columns: TableColumn<RecordRow>[] = card ? cardColumns.filter(({ key }) =>
-    key !== "source" || events.some((row) => hostText(row.source) || hostText(row.hostname))) : [
+    key === "source" ? originals.some(source) : key !== "account" || originals.some(row => hostText(row.account))) : [
     timeColumn,
     { key: "code", label: t("problems.queue.code"), render: (row) => {
       const href = eventHref(row);
@@ -1280,19 +1293,27 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
       <td>{formatDateTime(asText(event.time_created_utc ?? event.observed_at_utc), zone, { withYear: false, seconds: true })}</td>
       <td>{byFirst.get(event)?.title ?? (evidenceTitle(event) || (asCount(event.event_id) ?? EMPTY_VALUE))}
         {asCount(event.event_id) === 4624 && hostText(event.hostname) ? ` → ${hostText(event.hostname)}` : null}</td>
-      <td>{hostText(event.source) || hostText(event.hostname) || EMPTY_VALUE}</td>
+      <td>{summarySource(event)}</td>
     </tr>)}</tbody>
   </table>;
+  function eventFacts(row: RecordRow, grouped: boolean) {
+    const actor = grouped ? account(row) : row.account_raw;
+    return [
+      ...(grouped ? [
+        { label: t("problems.queue.time"), value: eventTime(row) },
+        { label: t("reports.domain_changes.change"), value: auditChange(asText(row.observed_value), true) },
+        { label: t("problems.queue.source"), value: source(row) || EMPTY_VALUE },
+      ] : []),
+      { label: t("problems.queue.log"), value: text(row.channel) },
+      { label: t("problems.queue.windowsRecord"), value: row.event_record_id == null ? EMPTY_VALUE : String(row.event_record_id) },
+      ...(actor ? [{ label: t("problems.queue.account"), value: hostText(actor) }] : []),
+    ];
+  }
   const tableLabel = headingId ? { labelledBy: headingId } : { caption: t("problems.queue.proof") };
   return <>{events.length > 0 && <DataTable {...tableLabel} rows={events} columns={columns} density="compact" stickyHeader={false}
-    rowKey={key} expandedContent={card ? (first) => expandedEvent === key(first)
+    showEmptyColumns={groups.length > 0} rowKey={key} expandedContent={card ? (first) => expandedEvent === key(first)
       ? (byFirst.get(first)?.members ?? [first]).map((row) => <div key={key(row)}>
-        <FactList facts={[
-          ...(byFirst.has(first) ? [{ label: t("problems.queue.time"), value: timeLabel(asText(row.time_created_utc), zone, true) }] : []),
-          { label: t("problems.queue.log"), value: text(row.channel) },
-          { label: t("problems.queue.windowsRecord"), value: row.event_record_id == null ? EMPTY_VALUE : String(row.event_record_id) },
-          ...(row.account_raw ? [{ label: t("problems.queue.account"), value: hostText(row.account_raw) }] : []),
-        ]}/>
+        <FactList facts={eventFacts(row, byFirst.has(first))}/>
         {eventHref(row) ? <a href={eventHref(row)}>{t("problems.queue.original")}</a> : <span>{EMPTY_VALUE}</span>}
       </div>) : null : undefined}
     showFooter={false}/>}
