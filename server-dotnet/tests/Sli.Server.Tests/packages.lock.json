@@ -190,6 +190,7 @@
       "sli.agent.core": {
         "type": "Project",
         "dependencies": {
+          "BouncyCastle.Cryptography": "[2.7.0, 2.7.0]",
           "Sli.Agent.Protocol": "[0.3.5, )"
         }
       },
