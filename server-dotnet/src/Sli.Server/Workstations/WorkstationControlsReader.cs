@@ -129,7 +129,7 @@ internal static class WorkstationControlsReader
         DateTimeOffset boundary,
         DateTimeOffset now,
         CancellationToken ct,
-        string? eventSql = null, string? collection = null, Principal? principal = null)
+        string? eventSql = null, string? collection = null, Principal? principal = null, string? category = null)
     {
         var scope = WorkstationAgentScope.Build(facts, access, reportKey: WorkstationWorkspaceReader.Key, workspace: true);
         bool hasHardware = await TableExistsAsync(db, tx, "public.workstation_hardware_latest465", ct);
@@ -323,10 +323,7 @@ internal static class WorkstationControlsReader
         var exceptionsByCat = exceptions
             .GroupBy(e => e.Text("category_id")!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-        var hitsByCat = allSoftwareHits
-            .Where(h => h["excepted"]?.GetValue<bool>() != true)
-            .GroupBy(h => h.Text("category_id")!, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var hitsByCat = ActiveHitsByCategory(allSoftwareHits);
 
         foreach (var cat in categories)
         {
@@ -391,7 +388,7 @@ internal static class WorkstationControlsReader
             ["posture_summary"] = postureSummary,
             ["fleet_posture"] = fleetPosture,
             ["remote_sessions"] = Ws.Array(remoteSessions),
-            ["fleet_software"] = Ws.Array(allSoftwareHits.Take(500)),
+            ["fleet_software"] = Ws.Array(SoftwarePage(allSoftwareHits, hitsByCat, category)),
             ["software_inventory"] = Ws.Array(softwareInventory),
             ["software_changes"] = Ws.Array(softwareChanges),
             ["unwanted_categories"] = categoriesJson,
@@ -854,6 +851,16 @@ internal static class WorkstationControlsReader
         cmd.Parameters.AddWithValue("to", to.UtcDateTime);
         return await Ws.Rows(cmd, ct);
     }
+
+    internal static Dictionary<string, List<JsonObject>> ActiveHitsByCategory(IEnumerable<JsonObject> hits) =>
+        hits.Where(h => h["excepted"]?.GetValue<bool>() != true)
+            .GroupBy(h => h.Text("category_id")!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+    internal static IEnumerable<JsonObject> SoftwarePage(List<JsonObject> allHits,
+        Dictionary<string, List<JsonObject>> activeByCategory, string? category) =>
+        // The category drill-down must match its counter, including the same exception and fallback decisions.
+        (category is null ? allHits : activeByCategory.GetValueOrDefault(category, [])).Take(500);
 
     private static bool IsFallback(string id) => id == "unsigned_user";
 
