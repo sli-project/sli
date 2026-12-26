@@ -14,11 +14,10 @@ import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 
-
 ID = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13")
 HELPERS = ("native_host.py", "native_runtime.py", "native_install.py", "native_backup.py", "native_upgrade.py",
-           "operation_wait.py", "native_remove.py", "native_update.py",
+           "operation_wait.py", "native_remove.py", "native_update.py", "native_resume.py",
            "native_clickhouse_endpoint.py", "native_setup.py", "native_diagnostics.py", "native_preinstall.py", "native_pins.json", "secrets-manifest.json", "backup_policy.py")
 
 
@@ -96,7 +95,10 @@ def scripts(release, version):
                      '    recovery=$(sli_preinstall --recovery-kind)\n'
                      '    if test "$recovery" = accepted; then\n'
                      "    accepted=$(readlink -f /opt/sli/current)\n"
-                     "    sli_clean_bytecode\n"
+                     '    seal="/var/lib/sli/recovery/${accepted##*/}/recovery.json"\n'
+                     '    if test -e "$seal" || test -L "$seal"; then\n'
+                     '      sli_clean_bytecode\n'
+                     '    fi\n'
                      f"    exec /usr/bin/python3 -I -B /usr/lib/sli/native_upgrade.py dispatch configure-package {release} '{version}'\n"
                      f"    else exec /usr/sbin/sli-native-install stage {release}; fi ;;\n"
                      "  abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;\n  *) exit 1 ;;\nesac\n"),
@@ -190,6 +192,18 @@ def build(source, output, release, version, runtime_version, previous=None, *, c
         write(host, "usr/sbin/sli-remove", "#!/bin/sh\nset -eu\nexec /usr/bin/python3 -I -B /usr/lib/sli/native_remove.py \"$@\"\n", 0o755)
         write(host, "usr/sbin/sli-rollback", "#!/bin/sh\nset -eu\nexec /usr/sbin/sli-native-upgrade rollback latest \"$@\"\n", 0o755)
         write(host, "DEBIAN/prerm", retain_recovery_prerm(), 0o755)
+        write(host, "DEBIAN/postinst", '#!/bin/sh\nset -eu\ncase "$1" in\n configure)\n'
+              '  if [ -d /run/systemd/system ]; then\n'
+              '    systemctl daemon-reload\n'
+              '    systemctl enable sli-upgrade-resume.timer\n'
+              '  fi ;;\n abort-upgrade|abort-remove|abort-deconfigure) ;;\n'
+              ' *) exit 1 ;;\nesac\n', 0o755)
+        write(host, "DEBIAN/postrm", '#!/bin/sh\nset -eu\ncase "$1" in\n remove|purge)\n'
+              '  if [ -d /run/systemd/system ]; then\n'
+              '    systemctl disable --now sli-upgrade-resume.timer || true\n'
+              '    systemctl daemon-reload\n'
+              '  fi ;;\n upgrade|failed-upgrade|abort-install|abort-upgrade|disappear) ;;\n'
+              ' *) exit 1 ;;\nesac\n', 0o755)
         payload = staging / ("sli-release-" + release)
         control(payload, payload.name, version, f"sli-runtime-{runtime} (= {runtime_version})",
                 "SLI immutable application release")

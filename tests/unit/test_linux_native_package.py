@@ -13,7 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from deploy.linux import native_backup, native_dotnet_generator, native_preinstall, native_upgrade
+from deploy.linux import (
+    native_backup,
+    native_dotnet_generator,
+    native_preinstall,
+    native_upgrade,
+)
 from deploy.linux import native_host as host
 from deploy.linux import native_install as install
 from deploy.linux import native_package as package
@@ -131,6 +136,7 @@ def test_package_requires_dotnet_before_writing(payload, tmp_path):
 def test_archive_imports_in_packaged_host_and_immutable_release_without_checkout(payload, dotnet_payload, tmp_path, monkeypatch):
     """Use the actual trees handed to dpkg-deb. Do not install or launch services."""
     import importlib.util
+
     from deploy.linux import build_beta_kit as kit
 
     staged = tmp_path / "stage"
@@ -241,8 +247,8 @@ def test_clean_apt_install_needs_no_manual_postgresql_common_step(payload, dotne
     PostgreSQL-common must own its config before SLI's real preinst guard edits
     it. Otherwise its later unpack needs a manual keep/replace decision.
     """
-    from email import message_from_string
     import stat
+    from email import message_from_string
 
     from deploy.linux import native_preinstall as preinstall
 
@@ -333,6 +339,19 @@ def test_package_split_exact_dependencies_and_previous_retention(payload, dotnet
     assert "usr/lib/sli/native_backup.py" in captured["sli-host"]
     assert 'native_backup.py launch "$@"' in captured["sli-host"]["usr/sbin/sli-native-backup"]
     assert "usr/lib/sli/native_upgrade.py" in captured["sli-host"]
+    assert "usr/lib/sli/native_resume.py" in captured["sli-host"]
+    assert "usr/lib/systemd/system/sli-upgrade-resume.service" in captured["sli-host"]
+    assert "usr/lib/systemd/system/sli-upgrade-resume.timer" in captured["sli-host"]
+    assert "usr/lib/systemd/system/multi-user.target.d/50-sli-upgrade-resume.conf" not in captured["sli-host"]
+    resume_unit = captured["sli-host"]["usr/lib/systemd/system/sli-upgrade-resume.service"]
+    assert "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_resume.py\n" in resume_unit
+    assert "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n" in resume_unit
+    resume_timer = captured["sli-host"]["usr/lib/systemd/system/sli-upgrade-resume.timer"]
+    assert "OnBootSec=" in resume_timer
+    assert "Unit=sli-upgrade-resume.service\n" in resume_timer
+    assert "WantedBy=timers.target\n" in resume_timer
+    assert "systemctl enable sli-upgrade-resume.timer" in captured["sli-host"]["DEBIAN/postinst"]
+    assert "systemctl disable --now sli-upgrade-resume.timer" in captured["sli-host"]["DEBIAN/postrm"]
     assert 'native_upgrade.py launch "$@"' in captured["sli-host"]["usr/sbin/sli-native-upgrade"]
     for files in captured.values():
         for name, body in files.items():
@@ -786,16 +805,22 @@ def test_package_scripts_reinstall_and_remove_without_adopting_data(tmp_path, wo
         body = body.replace('package_install(sys.argv[2], sys.argv[3])',
                             f'package_install(sys.argv[2], sys.argv[3], root=Path({str(tmp_path)!r}))')
         body = body.replace('readlink -f /opt/sli/current', "printf '%s' /opt/sli/releases/test")
+        body = body.replace('/var/lib/sli/recovery/', (tmp_path / 'recovery').as_posix() + '/')
         body = body.replace('cleanup_recovery(accepted.name)',
                             f"cleanup_recovery(accepted.name, recovery=Path({str(tmp_path / 'recovery')!r}))")
         body = body.replace('logger -t sli-setup native_host_still_installed', ':')
         script = tmp_path / 'maintainer.sh'
         script.write_text(body, newline='\n')
-        return subprocess.run([shell, script.as_posix(), *args], capture_output=True, text=True, check=False)
+        env = {**os.environ, 'MSYS_NO_PATHCONV': '1'}
+        return subprocess.run([shell, script.as_posix(), *args], capture_output=True, text=True, check=False, env=env)
 
     for name, args in [('prerm', ('upgrade', '2.0-1~deb13')),
                        ('prerm', ('failed-upgrade', '0.9-1~deb13')),
                        ('preinst', ('upgrade', '0.9-1~deb13')), ('postinst', ('configure',))]:
+        if working and name == 'postinst':
+            seal = tmp_path / 'recovery/test/recovery.json'
+            seal.parent.mkdir(parents=True, exist_ok=True)
+            seal.write_text('{}')
         result = run(scripts[name], *args)
         assert result.returncode == int(working), result.stderr
     retain = package.retain_recovery_prerm()
@@ -817,6 +842,58 @@ def test_package_scripts_reinstall_and_remove_without_adopting_data(tmp_path, wo
         assert record.read_text().splitlines() == ['stage test', 'remove', 'stage test']
     assert json.loads((state / 'package-install.json').read_text()) == receipt
     assert data.read_bytes() == b'18\n' and conf.read_bytes() == b'# synthetic configuration\n'
+
+
+@pytest.mark.parametrize('broken_seal', [False, True])
+def test_postinst_configures_an_upgrade_interrupted_before_the_seal(tmp_path, broken_seal):
+    shell = shutil.which('sh')
+    if not shell:
+        pytest.skip('POSIX shell is required for Debian maintainer scripts')
+    state = tmp_path / 'var/lib/sli/state'
+    state.mkdir(parents=True)
+    (state / 'package-install.json').write_text(json.dumps({
+        'schema_version': 1, 'release': 'test', 'status': 'configured',
+        'first_start_pending': False, 'site_sha256': '1' * 64,
+    }))
+    (state / 'installed.json').write_text('{}')
+    recovery = tmp_path / 'recovery'
+    saved = recovery / 'test'
+    saved.mkdir(parents=True)
+    if broken_seal:
+        (saved / 'recovery.json').write_text('{not valid json')
+    calls = tmp_path / 'upgrade-calls.jsonl'
+    recorder = tmp_path / 'native_upgrade.py'
+    recorder.write_text(
+        'import json, sys\n'
+        'from pathlib import Path\n'
+        f'with Path({str(calls)!r}).open("a", encoding="utf-8") as stream:\n'
+        '    stream.write(json.dumps(sys.argv[1:]) + "\\n")\n',
+        newline='\n',
+    )
+    body = package.scripts('test', VERSION)['postinst']
+    body = body.replace('/usr/bin/python3', shlex.quote(Path(sys.executable).as_posix()))
+    body = body.replace('/usr/lib/sli/native_upgrade.py', shlex.quote(recorder.as_posix()))
+    body = body.replace('/var/lib/sli/state/reuse-package.json',
+                        shlex.quote((state / 'reuse-package.json').as_posix()))
+    body = body.replace('/var/lib/sli/recovery/', recovery.as_posix() + '/')
+    body = body.replace("if __name__ == '__main__':",
+                        "trusted = lambda path: None\nos.geteuid = lambda: 0\nif __name__ == '__main__':")
+    body = body.replace('recovery_required() else', f'recovery_required(root=Path({str(tmp_path)!r})) else')
+    body = body.replace('readlink -f /opt/sli/current', "printf '%s' /opt/sli/releases/test")
+    body = body.replace('cleanup_recovery(accepted.name)',
+                        f'cleanup_recovery(accepted.name, recovery=Path({str(recovery)!r}))')
+    script = tmp_path / 'postinst'
+    script.write_text(body, newline='\n')
+    env = {**os.environ, 'MSYS_NO_PATHCONV': '1'}
+    result = subprocess.run([shell, script.as_posix(), 'configure'],
+                            capture_output=True, text=True, check=False, env=env)
+    if broken_seal:
+        assert result.returncode == 1, result.stderr
+        assert not calls.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        recorded = [json.loads(line) for line in calls.read_text(encoding='utf-8').splitlines()]
+        assert recorded == [['dispatch', 'configure-package', 'test', VERSION]]
 
 
 @pytest.mark.parametrize('accepted', [False, True])
@@ -1146,3 +1223,73 @@ def test_health_retries_when_a_worker_restarts_after_a_successful_probe(monkeypa
 
     install.wait_health(check_services=check_services)
     assert len(checks) == 2 and checks[0] == 0 and checks[1] >= 5
+
+
+def test_resume_timer_replaces_multi_user_wants_and_is_disabled_on_removal(payload, dotnet_payload, tmp_path, monkeypatch):
+    from deploy.linux import native_remove as removal
+
+    # Point 1 contract: sli_clean_bytecode stands on its own line in postinst.
+    postinst = package.scripts("new", VERSION)["postinst"]
+    assert postinst.index("sli_clean_bytecode\n") < postinst.index(" dispatch ")
+
+    # Point 3 contract: packaged units use an OnBootSec timer, not multi-user.target Wants.
+    assert "sli-upgrade-resume.timer" in runtime.PACKAGE_UNITS
+    assert not any(name.startswith("multi-user.target.d/") for name in runtime.PACKAGE_UNITS)
+    assert all("Wants=sli-upgrade-resume.service" not in body for body in runtime.PACKAGE_UNITS.values())
+    timer = runtime.PACKAGE_UNITS["sli-upgrade-resume.timer"]
+    assert "OnBootSec=" in timer and "Unit=sli-upgrade-resume.service\n" in timer
+
+    captured = {}
+
+    def fake_build(argv, **kwargs):
+        root = Path(argv[3])
+        captured[root.name] = {
+            p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+            for p in root.rglob("*") if p.is_file()
+        }
+
+    monkeypatch.setattr(package.subprocess, "run", fake_build)
+    package.build(payload, tmp_path / "out", "new", VERSION, VERSION, dotnet_published=dotnet_payload)
+    host_files = captured["sli-host"]
+    assert "usr/lib/systemd/system/sli-upgrade-resume.timer" in host_files
+    assert not any(name.startswith("usr/lib/systemd/system/multi-user.target.d/") for name in host_files)
+    assert "systemctl enable sli-upgrade-resume.timer" in host_files["DEBIAN/postinst"]
+    assert "systemctl disable --now sli-upgrade-resume.timer" in host_files["DEBIAN/postrm"]
+
+    # Package removal via native_remove stops and disables sli-upgrade-resume.timer.
+    vendor = tmp_path / "usr/lib/systemd/system"
+    vendor.mkdir(parents=True)
+    timer_path = vendor / "sli-upgrade-resume.timer"
+    timer_path.write_text(timer, encoding="utf-8")
+    service_path = vendor / "sli-upgrade-resume.service"
+    service_path.write_text(runtime.PACKAGE_UNITS["sli-upgrade-resume.service"], encoding="utf-8")
+    monkeypatch.setattr(removal, "VENDOR_UNITS", vendor)
+    monkeypatch.setattr(removal, "SYSTEM_UNITS", tmp_path / "etc/systemd/system")
+    monkeypatch.setattr(removal, "GENERATED_UNITS", tmp_path / "run/systemd/generator")
+    monkeypatch.setattr(removal, "TRANSIENT_UNITS", tmp_path / "run/systemd/transient")
+    original_lstat = Path.lstat
+    monkeypatch.setattr(
+        Path, "lstat",
+        lambda self: SimpleNamespace(st_uid=0, st_mode=original_lstat(self).st_mode & ~0o022),
+    )
+
+    calls = []
+
+    def fake_run(*argv, capture=False):
+        calls.append(argv)
+        if argv[:2] == ("dpkg-query", "--listfiles"):
+            return f"{timer_path}\n{service_path}\n"
+        if argv[:2] == ("systemctl", "list-unit-files"):
+            return "sli-upgrade-resume.timer enabled\nsli-upgrade-resume.service static\n"
+        if argv[:2] == ("systemctl", "list-units"):
+            return "sli-upgrade-resume.timer loaded active waiting timer\n"
+        if argv[:3] == ("systemctl", "show", "-p"):
+            return str(vendor / argv[-1])
+        return ""
+
+    monkeypatch.setattr(removal, "run", fake_run)
+    owned, _ = removal.unit_inventory({"sli-host": False})
+    plan = removal.service_plan(owned)
+    removal.stop_services(plan)
+    assert ("systemctl", "stop", "sli-upgrade-resume.timer") in calls
+    assert ("systemctl", "disable", "sli-upgrade-resume.timer") in calls

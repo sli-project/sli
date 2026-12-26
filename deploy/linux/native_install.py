@@ -900,6 +900,7 @@ def configure(release, *, operation_locked=False):
         atomic(STATE / "package-install.json", dict(receipt_base, status="configured", first_start_pending=False))
         command(["systemctl", "enable", "sli.target"])
         command(["systemctl", "start", "sli.target"])
+        command(["systemctl", "enable", "sli-upgrade-resume.timer"])
         start_backup_schedule(schedule)
     except Exception:
         # Do not declare a partially accepted install reusable. No automatic destructive retry.
@@ -936,6 +937,11 @@ def preserve_recovery(root, manifest, digest, *, staging=None):
             staging = None
         else:
             ensure_directory(staging, 0o700)
+    else:
+        require(not destination.is_symlink(), "native_install_symlink")
+        seal = destination / "recovery.json"
+        if destination.exists() and not seal.exists() and not seal.is_symlink():
+            operation_wait.remove_tree(destination)
     recovery = (staging or RECOVERY) / release
     ensure_directory(recovery, 0o700)
     for name in ("native_host.py", "native_runtime.py", "native_install.py", "native_backup.py", "native_upgrade.py",
