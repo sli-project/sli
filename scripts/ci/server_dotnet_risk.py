@@ -17,6 +17,15 @@ RISKS = {
             "Sli.Server.Tests.Workstations.WorkstationInventoryJobPostgresTests",
         ),
     ),
+    "account-logons": (
+        (
+            "config/postgres_migrations/762_last_account_logon.sql",
+            "config/postgres_migrations/762_last_account_logon.rollback.sql",
+            "server-dotnet/src/Sli.Server/Ad/AdLastAccountLogon.cs",
+            "server-dotnet/tests/Sli.Server.Tests/Ad/AdLastAccountLogonTests.cs",
+        ),
+        ("Sli.Server.Tests.Ad.AdLastAccountLogonTests",),
+    ),
     "access": (
         ("server-dotnet/src/Sli.Server/Auth/", "server-dotnet/src/Sli.Server/Access/"),
         ("Sli.Server.Tests.Reporting.ReportStudioTests",),

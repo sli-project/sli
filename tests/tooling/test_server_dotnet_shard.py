@@ -213,6 +213,10 @@ def test_profiles_keep_security_and_new_cases_required_and_move_only_marked_test
     ("deploy/linux/native_upgrade.py", ["recovery"]),
     ("server-dotnet/src/Sli.Server/Storage/Sample.cs", ["storage"]),
     ("config/i18n/server.ru.json", ["names"]),
+    ("config/postgres_migrations/762_last_account_logon.sql", ["migrations", "account-logons"]),
+    ("config/postgres_migrations/762_last_account_logon.rollback.sql", ["migrations", "account-logons"]),
+    ("server-dotnet/src/Sli.Server/Ad/AdLastAccountLogon.cs", ["account-logons"]),
+    ("server-dotnet/tests/Sli.Server.Tests/Ad/AdLastAccountLogonTests.cs", ["account-logons"]),
     ("frontend/src/config/postgres_migrations/sample.ts", []),
     ("deploy/linux/native_backup.py.notes", []),
 ])
