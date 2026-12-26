@@ -149,6 +149,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                 {
                     request.Headers.Add(DcAuditPlan.SupportHeader, "1");
                     request.Headers.Add(WorkstationAuditPlan.SupportHeader, "1");
+                    request.Headers.Add(JournalBoundary.SupportHeader, "1");
                     request.Headers.Add(NpsWindowsAudit.Header, "1");
                     request.Headers.Add(DcAuditPlan.ChannelsHeader, "1");
                     request.Headers.Add(DcLdapAudit.SupportHeader, "1");

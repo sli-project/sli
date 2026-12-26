@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Agent.Core;
+using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Tests.Storage;
 using Xunit;
@@ -9,6 +10,22 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed class AgentJournalGapTests
 {
+    [Fact]
+    public void JournalLossIsNegotiatedForEachCheckInAndNeverChangesLegacyReplies()
+    {
+        var agent = new JsonObject {
+            ["id"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ["assigned_modules"] = new JsonArray(),
+            ["policy_revision"] = 4, ["collection_policy"] = new JsonObject { ["state"] = "drain" }
+        };
+        var legacy = AgentClientPolicy.CheckIn(agent, true);
+        Assert.False(legacy.ContainsKey(JournalBoundary.Capability));
+        var current = AgentClientPolicy.CheckIn(agent, true, journalLoss: true);
+        Assert.True(current[JournalBoundary.Capability]!.GetValue<bool>());
+        current.Remove(JournalBoundary.Capability);
+        Assert.True(JsonNode.DeepEquals(legacy, current));
+        Assert.True(JsonNode.DeepEquals(legacy, AgentClientPolicy.CheckIn(agent, true)));
+    }
+
     private static JsonObject Gap() => new()
     {
         ["channel"] = "Security", ["anchor_id"] = 100L, ["first_id"] = 120L,

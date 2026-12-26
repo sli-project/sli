@@ -13,7 +13,8 @@ internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
         bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false, JsonArray? folderAuditTargets = null,
-        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false,
+        bool journalLoss = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -77,7 +78,7 @@ internal static class AgentClientPolicy
             if (firewallRoleConfirmed && AgentFirewallAuditConsent.AuthorizedSelection(agent, firewall || workstationFirewall) is { } selected)
                 result[FirewallAuditPlan.Selection] = JsonSerializer.SerializeToNode(selected);
         }
-        result[JournalBoundary.Capability] = true;
+        if (journalLoss) result[JournalBoundary.Capability] = true;
         if (sessions) result[WorkstationSessions.Capability] = true;
         if ((!adminEvents || !hostIntegrity || !sessions || !workstationFirewall) &&
             AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(),WorkstationsModule.ModuleId)?["config"] is JsonObject config)

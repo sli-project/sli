@@ -46,6 +46,7 @@ public sealed record SourceBatch(IReadOnlyList<EventRow> Rows, bool BookmarkReco
 public sealed record JournalBoundary(long Id, DateTimeOffset Utc, DateTimeOffset Created)
 {
     public const string Capability = "journal_loss_v1";
+    public const string SupportHeader = "X-SLI-Journal-Loss-V1";
 
     public static JournalBoundary? Confirm(ChannelProgress anchor, Func<JournalBoundary?> oldest, Func<bool> cleared)
     {
