@@ -1247,9 +1247,8 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
     const value = hostText(row.account);
     const group = byFirst.get(row);
     if (!group) return value;
-    const identity = account(row);
-    return group.members.every(member => hostText(member.account) === value && account(member) === identity)
-      ? value || EMPTY_VALUE : EMPTY_VALUE;
+    // Even a domain-qualified name can be reused by different accounts.
+    return group.members.length > 1 ? EMPTY_VALUE : value || EMPTY_VALUE;
   };
   const eventTime = (row: RecordRow) => timeLabel(asText(row.time_created_utc ?? row.observed_at_utc), zone, true);
   const timeColumn: TableColumn<RecordRow> = { key: "time", label: t("problems.queue.time"),

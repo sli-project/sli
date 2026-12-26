@@ -221,10 +221,7 @@ it.each([
   expect(table.queryByRole("link")).toBeNull();
 });
 
-it.each([
-  ["TEST\\alice", "Alice"],
-  ["OTHER\\alice", "—"],
-])("compares original 4719 accounts and separates sources and opposing changes (%s)", async (other, common) => {
+it.each(["TEST\\alice", "OTHER\\alice"])("keeps original 4719 accounts per record and separates sources and opposing changes (%s)", async other => {
   renderQueue(undefined, "domain=7&problem=43");
   vi.mocked(api.reportV2Detail).mockResolvedValue(page([
     { ...auditEvent(3), source: "dc-a", account: "Alice", account_raw: "TEST\\alice" },
@@ -232,7 +229,7 @@ it.each([
   ]));
   const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
   const button = table.getByRole("button", { name: "Logon: success auditing removed · success audit enabled" });
-  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual([common, "—"]);
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual(["—", "—"]);
   await userEvent.click(button);
   const record3 = within(table.getByText("5003").closest("dl")!);
   const record4 = within(table.getByText("5004").closest("dl")!);
@@ -242,6 +239,41 @@ it.each([
   expect(record4.getByText("success audit enabled")).toBeTruthy();
   expect(record3.getByText("TEST\\alice")).toBeTruthy();
   expect(record4.getByText(other)).toBeTruthy();
+});
+
+it.each([
+  ["en", "alex", "alex"],
+  ["ru", "alex", "alex"],
+  ["en", "EXAMPLE\\alex", "OTHER\\alex"],
+  ["ru", "EXAMPLE\\alex", "OTHER\\alex"],
+  ["en", "EXAMPLE\\alex", "EXAMPLE\\alex"],
+  ["ru", "EXAMPLE\\alex", "EXAMPLE\\alex"],
+] as const)("checks the projected 4719 actor across pages in %s (%s and %s)", async (locale, left, right) => {
+  setLocale(locale);
+  const user = userEvent.setup();
+  renderQueue(undefined, "domain=7&problem=43");
+  const first = { ...auditEvent(3), account: left, hostname: "dc-a.example.test", source: "dc-a.example.test",
+    event_link_available: false };
+  const next = { ...auditEvent(4, "9215", "%%8450"), account: right, hostname: "dc-b.example.test",
+    source: "dc-b.example.test", event_link_available: false, time_created_utc: "2026-11-22T11:53:46Z",
+    subcategory_guid: first.subcategory_guid.slice(1, -1).toLowerCase() };
+  vi.mocked(api.reportV2Detail).mockImplementation(async (_, __, params) => params.get("cursor")
+    ? page([next]) : { ...page([first]), has_more: true, next_cursor: "next" });
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: /^(Logon|Вход в систему):/ });
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent))
+    .toEqual([left, first.source]);
+  await user.click(button);
+  await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
+  const record4 = within((await table.findByText("5004")).closest("dl")!);
+  const record3 = within(table.getByText("5003").closest("dl")!);
+  expect(record3.getByText(left)).toBeTruthy();
+  expect(record4.getByText(right)).toBeTruthy();
+  expect(record3.getByText(first.source)).toBeTruthy();
+  expect(record4.getByText(next.source)).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+  expect(within(table.getByRole("button").closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent))
+    .toEqual(["—", "—"]);
 });
 
 it("does not borrow missing 4719 fields or decode restricted rows", async () => {
@@ -285,30 +317,44 @@ it("groups copied audit settings across pages and discloses even unlinked member
   expect(await table.findByText("5003")).toBeTruthy();
   expect(table.getByText("5004")).toBeTruthy();
   expect(table.getAllByRole("button", { name: /Вход в систему:/ })).toHaveLength(1);
+  expect(table.queryByRole("columnheader", { name: t("problems.queue.account") })).toBeNull();
   expect(table.getByText(logon + " · аудит отказа отключён")).toBeTruthy();
   expect(table.getByText("Изменение состояния безопасности: аудит успеха включён")).toBeTruthy();
   expect(table.getByText(/4625/)).toBeTruthy();
   expect(table.getAllByRole("link").map(a => a.getAttribute("href"))).toEqual(["/app/events/3", "/app/events/4"]);
 });
 
-it("limits the preview after grouping and keeps unrelated events", async () => {
+it.each([
+  ["en", "dc-b", "—"],
+  ["en", "dc-a", "dc-a"],
+  ["ru", "dc-b", "—"],
+  ["ru", "dc-a", "dc-a"],
+] as const)("limits the preview after grouping and keeps unrelated events in %s with second source %s", async (locale, source, expected) => {
+  setLocale(locale);
   vi.spyOn(api, "problemsTrend").mockResolvedValue({
     from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [],
     open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [],
   });
   vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
   vi.spyOn(api, "reportV2Data").mockResolvedValue(page([third]));
-  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([{ ...auditEvent(1), source: "dc-a" }, { ...auditEvent(2), source: "dc-b" }, evidence,
-    auditEvent(3, "9210", "%%8449"), auditEvent(4, "ffff")]));
+  const account = "EXAMPLE\\alex";
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([
+    { ...auditEvent(1), source: "dc-a", account }, { ...auditEvent(2), source, account }, evidence,
+    auditEvent(3, "9210", "%%8449"), auditEvent(4, "ffff"),
+  ]));
   render(<QueryClientProvider client={new QueryClient()}><OverlayProvider>
     <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
   </OverlayProvider></QueryClientProvider>);
   await userEvent.click(await screen.findByRole("link", { name: third.title_text }));
   const preview = within(await screen.findByRole("dialog"));
-  const group = await preview.findByText("Logon: success auditing removed");
-  expect(within(group.closest("tr")!).getByText("—")).toBeTruthy();
-  expect(preview.getByText("Security State Change: success audit enabled")).toBeTruthy();
-  expect(preview.getByText("Failed logon")).toBeTruthy();
+  const group = await preview.findByText(locale === "en" ? "Logon: success auditing removed" : "Вход в систему: аудит успеха отключён");
+  const table = within(group.closest("table")!);
+  expect(table.queryByRole("columnheader", { name: t("problems.queue.account") })).toBeNull();
+  expect(table.queryByText(/alex/)).toBeNull();
+  expect(within(group.closest("tr")!).getByText(expected)).toBeTruthy();
+  expect(preview.getByText(locale === "en" ? "Security State Change: success audit enabled"
+    : "Изменение состояния безопасности: аудит успеха включён")).toBeTruthy();
+  expect(preview.getByText(t("home.event.4625"))).toBeTruthy();
   expect(preview.queryByText(/ffff/)).toBeNull();
 });
 

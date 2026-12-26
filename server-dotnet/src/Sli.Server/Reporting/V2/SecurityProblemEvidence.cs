@@ -75,7 +75,7 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
                 or exists(select 1 from public.event_cold_facts f where f.event_id=e.event_db_id and f.time_created_utc=e.time_created_utc))
                     as event_link_available,
                case when $6::boolean then e.domain_id end as account_domain,
-               case when $6::boolean then case when e.event_id in (4728,4729,4732,4733,4756,4757)
+               case when $6::boolean and not audit_event.policy then case when e.event_id in (4728,4729,4732,4733,4756,4757)
                    then e.subject_user_sid else e.target_user_sid end end as account_sid,
                case when $6::boolean and e.event_id=4776 and e.channel='Security'
                    and e.identity_provider='Microsoft-Windows-Security-Auditing'
@@ -85,7 +85,10 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
                case when e.channel is not null and e.identity_provider is not null and e.event_id is not null
                    then concat(left(e.channel,128),':',left(e.identity_provider,128),':',e.event_id,'.title')
                end as event_title_code,
-               case when $6::boolean then left(case when e.event_id in (4728,4729,4732,4733,4756,4757)
+               audit_event.policy as audit_actor,
+               case when $6::boolean and $7::boolean and audit_event.policy
+                   then left(e.subject_domain_name,256) end as audit_actor_domain,
+               case when $6::boolean then left(case when audit_event.policy or e.event_id in (4728,4729,4732,4733,4756,4757)
                    then e.subject_user_name
                    when finding.password then nullif(nullif(e.target_user_name,''),'-')
                    else coalesce(nullif(nullif(e.target_user_name,''),'-'),e.subject_user_name)
@@ -103,11 +106,12 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
                    where btrim(value) not in ('','-','—') order by ordinal limit 1),
                    case when not finding.password then e.hostname end),256) end as source
         from page e cross join finding
+        cross join lateral (select (e.event_id=4719 and e.channel='Security'
+            and e.identity_provider='Microsoft-Windows-Security-Auditing') is true as policy) audit_event
         left join finding_event_copies337 copy on $7::boolean and e.event_id in (4624,4625,4776)
             and (copy.finding_id,copy.time_created_utc,copy.event_id,copy.evidence_role)
                 =(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
-        left join finding_event_copies337 audit on $7::boolean and e.event_id=4719 and e.channel='Security'
-            and e.identity_provider='Microsoft-Windows-Security-Auditing'
+        left join finding_event_copies337 audit on $7::boolean and audit_event.policy
             and (audit.finding_id,audit.time_created_utc,audit.event_id,audit.evidence_role)
                 =(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
         """;
@@ -143,7 +147,8 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
         Task<JsonArray> Rows(string sql, params object?[] values) => session.QueryAsync(sql, ct, values);
         watermark ??= (await Rows("select clock_timestamp()::text as watermark"))[0]!["watermark"]!.ToString();
         var allowed = new JsonArray();
-        if (c.FieldAccess(["security", "raw_evidence", "identity_basic", "technical"])) {
+        bool fullEvidence = c.FieldAccess(["security", "raw_evidence", "identity_basic", "technical"]);
+        if (fullEvidence) {
             var resources = (await Rows("select public.read_file_acl_finding_resources_v265($1::bigint,$2::bigint[]) as resources", finding, c.DomainIds))[0]!["resources"] as JsonArray ?? [];
             if (resources.Count > 128) throw new ReportRequestException("file_audit_access_denied", 403);
             foreach (var resource in resources.OfType<JsonObject>()) {
@@ -187,8 +192,21 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
                 row["evidence_role"]?.DeepClone(), row["priority"]?.DeepClone()).ToJsonString();
             string account = row.Text("account");
             string? display = ProblemPresentation.DisplayAccount(labels.GetValueOrDefault(index) ?? account, c.Language);
+            if (row.Flag("audit_actor"))
+            {
+                // Use the actor as recorded, never a target or a directory label shared by different principals.
+                if (c.DomainIds is not null && (row["account_domain"] is not { } domainId
+                    || !c.DomainIds.Contains(domainId.GetValue<long>()))) display = null;
+                string domain = row.Text("audit_actor_domain").Trim();
+                if (fullEvidence && display is not null && display == account.Trim() && !display.Contains('\\')
+                    && domain.Length > 0 && !domain.Contains('\\') && domain.Length + display.Length < 256
+                    && ProblemPresentation.DisplayAccount(domain, c.Language) == domain)
+                    display = domain + "\\" + display;
+            }
+            else if (account.Length > 0 && display != account) row["account_raw"] = account;
             row["account"] = display;
-            if (account.Length > 0 && display != account) row["account_raw"] = account;
+            row.Remove("audit_actor");
+            row.Remove("audit_actor_domain");
             row.Remove("priority");
             row.Remove("account_sid");
             row.Remove("account_sam");
