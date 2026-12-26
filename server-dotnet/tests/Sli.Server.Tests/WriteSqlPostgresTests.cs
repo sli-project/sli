@@ -743,6 +743,33 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         if (string.IsNullOrEmpty(exceptionId)) failures.Add("Unwanted exception creation did not return exception_id");
         else await Check($"/api/v2/reports/workstations.overview/unwanted-software/exceptions/{exceptionId}", null, method: "DELETE");
 
+        const string categoriesPath = "/api/v2/reports/workstations.overview/unwanted-software/categories";
+        const string categoryName = "Synthetic SQL category";
+        var createdCategory = await Check(categoriesPath,
+            new { name = categoryName, severity = "low", enabled = true, patterns = new[] { "Synthetic SQL app" } },
+            expected: 201);
+        string? categoryId = createdCategory?["category_id"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(categoryId) || createdCategory?["version"]?.GetValue<long>() is not long categoryVersion
+            || categoryVersion < 1 || createdCategory["name_en"]?.GetValue<string>() != categoryName
+            || createdCategory["severity"]?.GetValue<string>() != "low")
+            failures.Add("Category creation did not return the requested category with an ID and version");
+        else
+        {
+            var savedCard = await Check($"{categoriesPath}/{categoryId}/card",
+                new { expected_version = categoryVersion, severity = "high" }, expected: 200, method: "PUT");
+            if (savedCard?["category_id"]?.GetValue<string>() != categoryId
+                || savedCard?["version"]?.GetValue<long>() != categoryVersion + 1
+                || savedCard?["severity"]?.GetValue<string>() != "high")
+                failures.Add("Category card update did not return the same ID, incremented version and new severity");
+
+            var editor = await Check(categoriesPath, null, method: "GET");
+            var stored = editor?["items"]?.AsArray().OfType<JsonObject>()
+                .Where(item => item["category_id"]?.GetValue<string>() == categoryId).ToArray();
+            if (stored?.Length != 1 || stored[0]["version"]?.GetValue<long>() != categoryVersion + 1
+                || stored[0]["name_en"]?.GetValue<string>() != categoryName || stored[0]["severity"]?.GetValue<string>() != "high")
+                failures.Add("Category card version and severity were not preserved on readback");
+        }
+
         var folderAuditCreated = await Check(
             "/api/v2/reports/workstations.overview/folder-audits",
             new { station_key = softwareAgent.ToString("D"), local_path = @"C:\Finance\Bank", recursive = true, audit_read = false, audit_write_delete = true, audit_permissions = true, audit_denials = true },
