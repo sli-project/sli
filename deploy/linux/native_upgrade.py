@@ -60,6 +60,7 @@ def require(condition, code='native_upgrade_invalid'):
 
 
 FAILURE_MESSAGES = {
+    'native_database_filesystem_readonly': 'Cannot confirm write access to the database filesystem / Не подтверждена доступность файловой системы БД для записи.',
     'native_reuse_installation_required': 'A complete retained SLI installation is required / Требуется полная сохранённая установка SLI.',
     'native_reuse_coordinator_mismatch': 'Run sli-setup --reuse-existing from the newly installed package / Запустите sli-setup --reuse-existing из нового комплекта.',
     'native_reuse_readiness_failed': 'Retained databases failed readiness; preserve state and inspect the reuse check unit / Сохранённые БД не прошли проверку; сохраните данные и проверьте службу sli-reuse-check.',
@@ -774,13 +775,20 @@ def cleanup_recovery_copies(journal):
         print('native_upgrade_recovery_cleanup_unconfirmed', file=sys.stderr, flush=True)
 
 
-def check_checkpoint_space():
+def check_checkpoint_space(*, root=None, database=None):
     from deploy.linux import backup_policy, native_backup as native, native_host
 
-    estimate = native_host.Host().backup_space_estimate(native.ROOT)
+    root = native.ROOT if root is None else root
+    machine = native_host.Host()
+    if database is None:
+        estimate = machine.backup_space_estimate(root)
+    else:
+        # The removed bind mount is empty; measure the verified offline source.
+        pg_bytes = backup_policy.tree_bytes(database, excluded={'clickhouse'})
+        estimate = machine.backup_space_estimate(root, pg_bytes=pg_bytes)
     # Capture needs its own space; an explicit drill admits its workspace.
     for volume, required in backup_policy.space_requirements(
-            native.ROOT, native.DRILLS, estimate, include_drill=False).items():
+            root, native.DRILLS, estimate, include_drill=False).items():
         free = shutil.disk_usage(backup_policy.existing_parent(volume)).free
         if free < required:
             backup_policy.report_refusal({'reason': 'insufficient_backup_disk_space', 'volume': str(volume),
@@ -1196,6 +1204,126 @@ def run_package_recovery(package, version, journal):
     require(result == 0, 'native_upgrade_recovery_pending')
 
 
+def removed_kit_database(machine):
+    """Inspect retained data before setup restores the archived bind mount."""
+    from deploy.linux import native_host as host, native_install as install, native_preinstall
+
+    path = install.STATE / 'host-prepared.json'
+    saved = json.loads(install.trusted(path))
+    machine.validate_receipt_file(path)
+    require(saved.get('version') == 1 and saved.get('mount') == host.MOUNT, 'native_reuse_installation_required')
+    require(not machine.path(host.SYSTEMD_DIRECTORY + '/sli-postgresql.service').exists(),
+            'native_reuse_installation_required')
+    archive = install.STATE / 'removed-units'
+    machine.backup_trusted(archive)
+    candidates = []
+    for entry in archive.iterdir():
+        marker = entry / 'local/sli-postgresql.service'
+        native_preinstall.trusted(marker)
+        if marker.is_file():
+            candidates.append((entry.lstat().st_mtime_ns, entry.name, marker.parent))
+    require(candidates, 'native_reuse_installation_required')
+    units = max(candidates)[2]
+    local_name = host.SYSTEMD_DIRECTORY + '/' + host.MOUNT_UNIT
+    local = machine.path(local_name)
+    try:
+        local.lstat()
+    except FileNotFoundError:
+        local_unit = None
+    else:
+        local_unit = install.trusted(local)
+    mode = saved.get('storage_mode', 'uuid')
+    if mode == 'directory':
+        directory = saved['directory']
+        database = machine.validate_database_directory(
+            directory, fresh=False, filesystem_uuid=saved.get('filesystem_uuid'))
+        archived = install.trusted(units / host.MOUNT_UNIT)
+        require(archived == host.directory_mount_unit(directory).encode(), 'native_removed_units_untrusted')
+        if local_unit is not None and local_unit != archived:
+            raise host.configuration_conflict(local_name)
+
+        target = machine.path(host.MOUNT)
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            pass  # Setup creates a missing bind target.
+        else:
+            require(target.is_dir(), 'native_database_mount_mismatch')
+            # ismount() misses same-filesystem binds. Only a containing mount
+            # strictly above the target can identify an unused directory.
+            points = host.run(['findmnt', '--noheadings', '--list', '--target', str(target),
+                               '--output', 'TARGET']).splitlines()
+            if machine.backup_mounted(database, target):
+                require(points == [str(target)], 'native_database_mount_mismatch')
+                # A bind can be read-only even though its source is writable.
+                active = machine.database_filesystem(target, writable=True)
+                require(active.get('target') == str(target)
+                        and (saved.get('filesystem_uuid') is None or active.get('uuid') == saved['filesystem_uuid']),
+                        'native_database_mount_mismatch')
+                options = active.get('options', '').split(',')
+                require('rw' in options and 'ro' not in options, 'native_database_filesystem_readonly')
+            else:
+                require(len(points) == 1 and points[0] in {str(parent) for parent in target.parents}
+                        and not os.path.ismount(target) and not any(target.iterdir()),
+                        'native_database_mount_mismatch')
+    else:
+        require(mode == 'uuid' and local_unit is None and not (units / host.MOUNT_UNIT).exists()
+                and not (units / host.MOUNT_UNIT).is_symlink(), 'native_reuse_installation_required')
+        machine.mount(saved['uuid'])
+        directory = host.MOUNT
+        database = machine.path(directory)
+    pg_version = machine.path(directory + '/pgdata/18/main/PG_VERSION')
+    require(pg_version.is_file() and pg_version.read_bytes().strip() == b'18', 'native_database_mount_mismatch')
+    return database
+
+
+def removed_kit_install(version, package):
+    """Only the same kit may restore binaries after sli-remove kept the accepted state."""
+    from deploy.linux import native_host, native_install as install, native_preinstall
+    from deploy.linux import native_remove, native_runtime as runtime
+
+    current = runtime.CURRENT
+    if not current.is_symlink():
+        return False
+    target = current.readlink()
+    require(current.lstat().st_uid == 0 and target.parent == runtime.RELEASES
+            and re.fullmatch(r'[a-z0-9][a-z0-9.+-]{0,63}', target.name), 'native_upgrade_registry_mismatch')
+    native_preinstall.trusted(target)
+    if target.exists():
+        return False
+
+    native_preinstall.trusted(RUNTIME_HELPER)
+    require(package and re.fullmatch(r'\./[A-Za-z0-9][A-Za-z0-9.+_~-]*\.deb', str(package)),
+            'native_upgrade_package_invalid')
+    require(not RUNTIME_HELPER.exists() and not native_remove.package_list() and install.SITE.is_file(),
+            'native_reuse_installation_required')
+    runtime.no_transaction()
+    installed = runtime.document(runtime.STATE / 'installed.json')
+    require(installed.get('release') == str(target), 'native_upgrade_registry_mismatch')
+    native_host.validate_identity()
+    validate_reuse_receipt(target)
+    archive = RECOVERY / target.name
+    seal = runtime.document(archive / 'recovery.json')
+    manifest = install.trusted(archive / 'release/native-runtime.json')
+    meta = install.trusted(archive / 'release/native-package.json')
+    require(seal.get('release') == target.name
+            and seal.get('manifest_sha256') == installed.get('manifest_sha256') == hashlib.sha256(manifest).hexdigest()
+            and seal['content_checksums']['release/native-package.json']['sha256'] == hashlib.sha256(meta).hexdigest(),
+            'native_upgrade_recovery_mismatch')
+    saved = json.loads(meta)
+    require(saved.get('schema_version') == 1 and saved.get('release') == target.name and saved.get('version') == version,
+            'native_upgrade_package_mismatch')
+    candidate = subprocess.run(['/usr/bin/dpkg-deb', '--showformat=${Package}\n${Version}\n', '--show', str(package)],
+                               check=True, capture_output=True, text=True, timeout=10).stdout.splitlines()
+    require(candidate == ['sli-release-' + target.name, version], 'native_upgrade_package_mismatch')
+    machine = native_host.Host()
+    database = removed_kit_database(machine)
+    backup = install.site_configuration().get('backup_root')
+    root = machine.validate_backup_root(backup, database=database) / 'native' if backup else None
+    check_checkpoint_space(root=root, database=database)
+    return True
+
+
 def install_kit_upgrade(version, package, *packages, repository=False):
     from deploy.linux import native_preinstall, native_runtime as runtime
 
@@ -1213,7 +1341,9 @@ def install_kit_upgrade(version, package, *packages, repository=False):
         require(all(re.fullmatch(local_deb, name) for name in packages), 'native_upgrade_package_invalid')
         source = [*repository_options(), '--no-download']
     with operation_lock(Path('/run'), name='sli-beta-kit.lock'):
-        old = runtime.release()[0] if native_preinstall.recovery_required() else None
+        old = None
+        if native_preinstall.recovery_required() and not removed_kit_install(version, package):
+            old = runtime.release()[0]
         upgrading = old is not None and package_metadata(old)['version'] != version
         if repository:
             require(upgrading, 'native_upgrade_intent_mismatch')
@@ -1252,6 +1382,8 @@ def check_package_space(version, package=None):
     candidate_sha256 = hashlib.sha256(Path(__file__).with_name('native_runtime.py').read_bytes()).hexdigest()
     native_preinstall.check_runtime_helper(candidate_sha256, path=RUNTIME_HELPER,
                                            state=runtime.STATE, recovery=RECOVERY)
+    if removed_kit_install(version, package):
+        return
     if version == package_metadata(runtime.release()[0])['version']:
         return  # Same-version reinstall or explicit package reconciliation.
     journal = latest_package_transaction(version)
