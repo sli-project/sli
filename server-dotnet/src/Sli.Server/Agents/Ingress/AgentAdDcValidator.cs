@@ -134,6 +134,8 @@ public static class AgentAdDcValidator
             && (!recovered || !(reset||failed||previous is null||start is null||Text(previous["bookmark"]).Length==0))
             && e.LostCount==(reset||failed||recovered||oversized?null:0) && (e.ContinuityState==expected || transportGap && e.ContinuityState=="gap") && Text(packet["continuity"]!["status"])=="not_proven");
         var ids=rows.Select(r=>Id(r!["record_id"]) ?? throw new ArgumentException()).ToArray();
+        if (history && (context.ContainsKey(JournalBoundary.Capability) || current.Any(x => x.Value!.AsObject().ContainsKey("record_utc")))) throw new ArgumentException();
+        AgentJournalGap.Validate(context, channel, previous, progress, recovered, start, last, ids);
         Require(ids.All(x=>x>0) && ids.SequenceEqual(ids.Distinct().Order()) && ids.All(n=>(start is null||n>start) && last is not null && n<=last)
             && (last is null||start is null||last>=start) && (e.FilteredCount!=0||failed||last==(ids.Length>0?ids[^1]:start))
             && (e.FilteredCount==0||last is not null&&(start is null||last>start)) && (!failed||rows.Count==0&&e.FilteredCount==0&&last==start)
@@ -213,7 +215,7 @@ public static class AgentAdDcValidator
         if(!JsonRead.HasExactly(obj,"next","channels") || !JsonRead.TryInteger(obj["next"],out var n) || n<0 || n>=SupportedChannels.Length || obj["channels"] is not JsonObject channels
             || n>=Channels.Length && !channels.ContainsKey(SupportedChannels[(int)n-1])) throw new ArgumentException();
         foreach(var (name,value) in channels) {
-            if(!SupportedChannels.Contains(name) || value is not JsonObject p || p.Any(x=>x.Key is not ("record_id" or "bookmark" or "generation" or "since_utc" or "before_utc" or "complete")) || !p.ContainsKey("record_id") || !p.ContainsKey("bookmark") || !p.ContainsKey("generation")) throw new ArgumentException();
+            if(!SupportedChannels.Contains(name) || value is not JsonObject p || p.Any(x=>x.Key is not ("record_id" or "bookmark" or "generation" or "since_utc" or "before_utc" or "complete" or "record_utc")) || !ChannelProgress.ValidRecordTime(p) || !p.ContainsKey("record_id") || !p.ContainsKey("bookmark") || !p.ContainsKey("generation")) throw new ArgumentException();
             var id=Id(p["record_id"]); var bookmark=Text(p["bookmark"]); var generation=Text(p["generation"]);
             if(id<=0 || JsonRead.CodePoints(bookmark)>2048 || (bookmark.Length>0)!=(id is not null) || generation.Length==0 || JsonRead.CodePoints(generation)>128) throw new ArgumentException();
             foreach(string key in new[]{"since_utc","before_utc"}) if(p.ContainsKey(key)) _=AgentAdDcUtc.Parse(Text(p[key]));

@@ -5,7 +5,7 @@ using Sli.Agent.Protocol;
 namespace Sli.Agent.Core;
 
 /// <summary>One event as read: its XML and the bookmark that marks the position right after it.</summary>
-public sealed record EventRow(string Xml, string Bookmark, long? RecordId = null)
+public sealed record EventRow(string Xml, string Bookmark, long? RecordId = null, string? RecordUtc = null)
 {
     // A rejected event body is never a source of cursor metadata.
     public long? SkippedId(string channel, long? previous, string rangeError, string channelError, int maxBookmark = ChannelProgress.MaxBookmarkCodePoints)
@@ -41,7 +41,28 @@ public sealed record EventRow(string Xml, string Bookmark, long? RecordId = null
 /// A bounded read. <see cref="BookmarkRecovered"/> says the saved anchor was gone and the source resumed by record id,
 /// so continuity across it is unknown (the Python <c>BookmarkRecoveryBatch</c>).
 /// </summary>
-public sealed record SourceBatch(IReadOnlyList<EventRow> Rows, bool BookmarkRecovered = false);
+public sealed record SourceBatch(IReadOnlyList<EventRow> Rows, bool BookmarkRecovered = false, JournalBoundary? Loss = null);
+
+public sealed record JournalBoundary(long Id, DateTimeOffset Utc, DateTimeOffset Created)
+{
+    public const string Capability = "journal_loss_v1";
+    public const string SupportHeader = "X-SLI-Journal-Loss-V1";
+
+    public static JournalBoundary? Confirm(ChannelProgress anchor, Func<JournalBoundary?> oldest, Func<bool> cleared)
+    {
+        if (anchor.RecordId is not > 0 || !Iso8601.TryParseUtc(anchor.RecordUtc, out var start)) return null;
+        var first = oldest();
+        if (first is null || first.Id <= 1 || first.Id - 1 <= anchor.RecordId || first.Created > start
+            || first.Utc <= start || cleared()) return null;
+        return oldest() == first ? first : null;
+    }
+
+    public JsonObject Evidence(string channel, ChannelProgress anchor) => new()
+    {
+        ["channel"] = channel, ["anchor_id"] = anchor.RecordId, ["anchor_utc"] = anchor.RecordUtc,
+        ["first_id"] = Id, ["first_utc"] = Utc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)
+    };
+}
 
 /// <summary>Reads the next events of a channel after a saved position. Windows implements it with the Event Log API.</summary>
 public interface IEventLogSource

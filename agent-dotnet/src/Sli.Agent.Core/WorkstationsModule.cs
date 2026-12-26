@@ -175,7 +175,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
 /// <summary>Port of sli_agent/workstations.py. Every cursor and rate count is committed inside the signed packet.</summary>
 public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, IEventLogSource source,
     Func<JsonObject>? protectionReader = null, bool includeProcessCommandLine = false, bool collectExecutableEvidence = false,
-    WorkstationSigma? sigma = null, int folderAuditRateLimit = WorkstationFolderAudit.DefaultEventsPerMinute)
+    WorkstationSigma? sigma = null, int folderAuditRateLimit = WorkstationFolderAudit.DefaultEventsPerMinute, bool journalLoss = false)
 {
     public const string ModuleId = "sli.workstations";
     public const string ModuleVersion = "1.1.0";
@@ -221,7 +221,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                     || rateState["window"] is not null && !JsonRead.TryInteger(rateState["window"], out _)
                     || rateState["counts"] is not JsonObject counts || counts.Count > 32 || counts.Any(item => !item.Key.All(char.IsAsciiDigit) || !JsonRead.TryInteger(item.Value, out var n) || n < 0)) throw InvalidCursor();
                 foreach (var entry in saved)
-                    if (entry.Value is not JsonObject p || !JsonRead.HasExactly(p, "record_id", "bookmark", "generation")
+                    if (entry.Value is not JsonObject p || !ChannelProgress.ValidRecordTime(p) || p.Count != (p.ContainsKey("record_utc") ? 4 : 3) || !p.ContainsKey("record_id")
                         || p["record_id"] is not null && (!JsonRead.TryInteger(p["record_id"], out var n) || n < 0 || n > long.MaxValue)
                         || !JsonRead.TryString(p["bookmark"], out _) || !JsonRead.TryString(p["generation"], out _)) throw InvalidCursor();
             }
@@ -241,6 +241,12 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var reset = progress is not null && progress["generation"]!.GetValue<string>() != generation;
         if (progress is null || reset) progress = new JsonObject { ["record_id"] = null, ["bookmark"] = "", ["generation"] = generation };
         var afterId = progress["record_id"]?.GetValue<long>();
+        JsonObject Position(long? id, EventRow row)
+        {
+            var position = new JsonObject { ["record_id"] = id, ["bookmark"] = row.Bookmark, ["generation"] = generation };
+            if (journalLoss && id is > 0 && row.RecordUtc is not null) position["record_utc"] = row.RecordUtc;
+            return position;
+        }
         var previousId = afterId;
         var rate = state["rate"]!.AsObject();
         var window = now.ToUnixTimeSeconds() / policy.RateWindowSeconds;
@@ -266,8 +272,9 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         if (index == 0) bookmark = WorkstationFolderAudit.ReadBookmark(bookmark, deleteHandles, now.ToUnixTimeSeconds());
         SourceBatch batch;
         string? error = null;
-        try { batch = source.Read(channel, new ChannelProgress(afterId, bookmark, generation,
-            SinceUtc: afterId is null ? Iso8601.Format(now.AddDays(-1)) : null), policy.BatchSize); }
+        var start = new ChannelProgress(afterId, bookmark, generation,
+            SinceUtc: afterId is null ? Iso8601.Format(now.AddDays(-1)) : null, RecordUtc: journalLoss ? progress["record_utc"]?.GetValue<string>() : null);
+        try { batch = source.Read(channel, start, policy.BatchSize); }
         catch (EventLogReadException) { batch = new SourceBatch([]); error = "agent_workstations_read_failed"; }
         if (batch.BookmarkRecovered || !policy.FolderAuditEventEnabled(4660)) deleteHandles.Clear();
         if (batch.Rows.Count > policy.BatchSize) throw new AgentException("agent_workstations_range_invalid");
@@ -311,7 +318,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 var skipped = raw.SkippedId(channel, previousId, "agent_workstations_range_invalid", "agent_workstations_channel_invalid");
                 if (!AddMarker(malformed, EventRow.MalformedMarker(channel, skipped))) break;
                 previousId = skipped ?? previousId;
-                progress = new JsonObject { ["record_id"] = previousId, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
+                progress = Position(previousId, raw);
                 continue;
             }
             if (!JsonRead.TryInteger(row["record_id"], out var id) || id < 0 || id > long.MaxValue || previousId is not null && id <= previousId || string.IsNullOrEmpty(raw.Bookmark))
@@ -375,7 +382,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                         var marker = CollectionPacket.OversizedRecord(row, channel, id, size, OversizedReason);
                         if (!AddMarker(oversized, marker)) break;
                     }
-                    progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
+                    progress = Position((long)id, raw);
                     continue;
                 }
                 string? process = collectExecutableEvidence && eventKey == "4688" ? data.GetValueOrDefault("NewProcessName") : null;
@@ -414,7 +421,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             if (auditId is 4658 or 4660 or 4663)
                 WorkstationFolderAudit.ObserveHandle(deleteHandles, data,
                     auditId == 4663 && allowed && policy.FolderAuditEventEnabled(4660), now.ToUnixTimeSeconds());
-            progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
+            progress = Position((long)id, raw);
         }
         channels[channel] = progress.DeepClone();
         state["next"] = (index + 1) % rotation.Length;
@@ -445,6 +452,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             });
         }
         if (signatures.Count > 0) context["process_signatures"] = signatures;
+        if (journalLoss && batch.BookmarkRecovered && batch.Loss is { } loss) context[JournalBoundary.Capability] = loss.Evidence(channel, start);
         if (batch.BookmarkRecovered) context["bookmark_recovered"] = true;
         if (index == WorkstationPolicy.DefenderChannelIndex && policy.FamilyEnabled("protection"))
         {
@@ -472,6 +480,9 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 deleteHandles.RemoveAt(0);
             }
         }
+        if (token.Length > 4096 && progress["record_id"]?.GetValue<long>() != afterId
+            && channels[channel]!.AsObject().Remove("record_utc"))
+            token = CanonicalJson.Serialize(state);
         if (token.Length > 4096) throw new AgentException("agent_workstations_cursor_size_limit");
         var gap = reset || error is not null || batch.BookmarkRecovered || oversized.Count > 0;
         return new(new Sample(ModuleId, hostId, "workstations", hostId, before, new Cursor("bookmark", token), payload,

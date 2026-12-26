@@ -77,6 +77,7 @@ public static class AgentClientControlEndpoints
                     authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1",
                     groupOff: context.Request.Headers[WindowsAuditManager.GroupOffHeader].ToString() == "1",
                     adminEvents: context.Request.Headers[WorkstationAuditPlan.AdminHeader].ToString() == "1",
+                    journalLoss: context.Request.Headers[JournalBoundary.SupportHeader].ToString() == "1",
                     printService: context.Request.Headers[DcAuditPlan.PrintHeader].ToString() == "1",
                     adws: context.Request.Headers[DcAuditPlan.AdwsHeader].ToString() == "1",
                     templates: context.Request.Headers[DcAuditPlan.TemplateHeader].ToString() == "1",

@@ -71,6 +71,7 @@ public static class AgentWorkstationValidator
             && e.ContinuityState==(transportGap || dropped>0 || reset || readError is not null || recovered || oversized ? "gap" : filtered>0 ? "filtered" : "not_proven")
             && packet["continuity"]!["status"]!.GetValue<string>()=="not_proven"
             && (readError is null || rows.Count==0 && filtered==0 && dropped==0 && JsonNode.DeepEquals(progress,old)));
+        AgentJournalGap.Validate(context, channel, old, progress, recovered, start, last, ids);
         if(oversized) AgentAdDcValidator.ValidateOversized(context["oversized_records"],channel,start,last,ids,filtered,
             readError is not null,WorkstationsModule.MaxRecordBytes,WorkstationsModule.OversizedReason);
         AgentWorkstationEvidence.Validate(rows,context,p,channel,e.ModuleVersion,header["observed_at_utc"]!.GetValue<string>());
@@ -116,7 +117,7 @@ public static class AgentWorkstationValidator
         }
         foreach(var entry in saved)
         {
-            if (entry.Value is not JsonObject progress || !JsonRead.HasExactly(progress,"record_id","bookmark","generation")
+            if (entry.Value is not JsonObject progress || !ChannelProgress.ValidRecordTime(progress) || !progress.ContainsKey("record_id") || progress.Count != (progress.ContainsKey("record_utc") ? 4 : 3)
                 || progress["record_id"] is not null && (!JsonRead.TryInteger(progress["record_id"],out var n) || n<0)
                 || !JsonRead.TryString(progress["bookmark"],out _) || !JsonRead.TryString(progress["generation"],out _)) throw new ArgumentException();
         }
