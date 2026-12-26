@@ -1,6 +1,6 @@
 import { useId, useState, type FormEvent } from "react";
 import type { AgentItem } from "../../api/client";
-import { AgentCollectionLogs } from "./agent-collection-logs";
+import { AgentCollectionLogs, AgentEventPicker } from "./agent-collection-logs";
 import { Button, FactList } from "../../design-system";
 import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
@@ -38,6 +38,13 @@ function ids(value: string, max = 65535) {
   const parts = value.trim() ? value.split(",").map((part) => part.trim()) : [];
   if (parts.some((part) => !/^\d+$/.test(part) || Number(part) > max)) throw new Error("invalid");
   return [...new Set(parts.map(Number))];
+}
+
+function explicitSelection(value: string | undefined) {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (text === "[]") return [];
+  try { return ids(text); } catch { return undefined; }
 }
 
 function moduleDraft(module: AgentModule) {
@@ -181,6 +188,8 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
     ...(draft[moduleKey(dc, authenticationPolicyChannel)] === "true" ? [t("agents.collectionLogs.authentication.name")] : []),
     ...(draft[moduleKey(dc, smbAuditChannel)] === "true" ? [t("agents.collectionLogs.smb.name")] : []),
   ] : [];
+  const selection = dc && editing ? explicitSelection(draft[moduleKey(dc, "allow")]) : undefined;
+  const possibleLoss = selection && (!Array.isArray(allowedIds) || allowedIds.some(id => !selection.includes(id)));
   const blockedIds = dc && draft[moduleKey(dc, "enabled")] === "true"
     ? (agent.dc_unavailable_event_ids ?? []).filter(id => draft[moduleKey(dc, "allow")].split(",").some(part => Number(part.trim()) === id))
     : [];
@@ -266,6 +275,18 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
               {independentLogs.length > 0 && " " + t("agents.dcIndependentLogs", { logs: independentLogs.join(", ") })}
             </small>
           </div>
+          {selection && <AgentEventPicker
+            channels={[...managedDcChannels.filter(channel => draft[moduleKey(dc, channel)] === "true"),
+              ...(channels["Microsoft-Windows-PrintService/Admin"] === true ? ["Microsoft-Windows-PrintService/Admin"] : [])]}
+            selected={selection} unavailable={agent.dc_unavailable_event_ids ?? []}
+            change={next => {
+              const key = moduleKey(dc, "allow");
+              // Restoring the original set must not create a revision just to reorder IDs.
+              const restored = Array.isArray(allowedIds) && new Set(allowedIds).size === next.length
+                && allowedIds.every(id => next.includes(id));
+              set(key, restored ? initial[key] : next.length ? list(next) : "[]");
+            }}/>}
+          {possibleLoss && <p role="status">{t("agents.collectionLogs.unverifiedImpact")}</p>}
           {check(moduleKey(dc, "all"), t("agents.initialReadAll"))}
           {draft[moduleKey(dc, "all")] !== "true"
             ? text(moduleKey(dc, "hours"), "agents.initialReadHours", { min: 0, max: 876000, required: true }) : null}

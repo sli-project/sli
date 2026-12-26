@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { Button, DataTable, FactList } from "../../design-system";
+import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
 import { en } from "../../i18n/en";
 import { ru } from "../../i18n/ru";
@@ -57,6 +58,13 @@ export function collectionTitleKey(channel: string, id: number) {
 type LogRow = { channel: string; name: string; purpose: string; enabled?: boolean; independent: boolean };
 type SelectedEvent = { id: number; unavailable: boolean; matches: { log: LogRow; title: string }[] };
 
+function logRow(channel: string): LogRow {
+  const info = logs.get(channel);
+  return { channel, name: info?.name ? t(info.name) : channel,
+    purpose: t(info?.purpose ?? "agents.collectionLogs.noPurpose"),
+    independent: channel === authenticationPolicyChannel || channel === smbAuditChannel };
+}
+
 function logMatch(log: LogRow, id: number) {
   const key = collectionTitleKey(log.channel, id);
   return { log, title: t(key ?? "agents.collectionLogs.noTitle") };
@@ -74,7 +82,37 @@ function LogReference({ log, unavailable }: { log: LogRow; unavailable: number[]
   </>;
 }
 
-function EventSearch({ entries, log }: { entries: SelectedEvent[]; log?: LogRow }) {
+type Selection = { values: Set<number>; change: (next: number[]) => void };
+
+export function AgentEventPicker({ channels, selected, unavailable, change }: {
+  channels: string[]; selected: number[]; unavailable: number[]; change: Selection["change"];
+}) {
+  const [open, setOpen] = useState(false);
+  const toggle = <Button aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    {t("agents.collectionLogs.choose")}
+  </Button>;
+  if (!open) return toggle;
+  const values = new Set(selected);
+  const blocked = new Set(unavailable);
+  const entries = new Map<number, SelectedEvent>();
+  for (const id of values) entries.set(id, { id, unavailable: blocked.has(id), matches: [] });
+  for (const channel of channels) {
+    const log = logRow(channel);
+    if (log.independent) continue;
+    for (const id of titles.get(channel)?.keys() ?? []) {
+      if (blocked.has(id)) continue;
+      const entry: SelectedEvent = entries.get(id) ?? { id, unavailable: false, matches: [] };
+      entry.matches.push(logMatch(log, id));
+      entries.set(id, entry);
+    }
+  }
+  return <>
+    {toggle}
+    <EventSearch entries={[...entries.values()].sort((a, b) => a.id - b.id)} selection={{ values, change }}/>
+  </>;
+}
+
+function EventSearch({ entries, log, selection }: { entries: SelectedEvent[]; log?: LogRow; selection?: Selection }) {
   const [query, setQuery] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const search = query.trim().toLowerCase();
@@ -84,7 +122,8 @@ function EventSearch({ entries, log }: { entries: SelectedEvent[]; log?: LogRow 
   return <>
     <div className="sli-ds-form__actions">
       <label className="sli-ds-field">{t("agents.collectionLogs.search")}
-        <input ref={input} type="search" value={query} onChange={event => setQuery(event.target.value)}/>
+        <input ref={input} type="search" value={query} onChange={event => setQuery(event.target.value)}
+          onKeyDown={event => { if (selection && event.key === "Enter") event.preventDefault(); }}/>
       </label>
       <Button disabled={!query} onClick={() => {
         setQuery("");
@@ -94,7 +133,13 @@ function EventSearch({ entries, log }: { entries: SelectedEvent[]; log?: LogRow 
     {rows.length ? <DataTable key={query} caption={log?.name ?? t("agents.collectionLogs.shared")} compact wrapCells="all"
       rows={rows} rowKey={entry => String(entry.id)} localPagination={rows.length > 50} showFooter={rows.length > 50}
       columns={[
-        { key: "id", label: t("agents.collectionLogs.id"), render: entry => String(entry.id) },
+        { key: "id", label: t("agents.collectionLogs.id"), render: entry => selection
+          ? <Checkbox checked={selection.values.has(entry.id)} onChange={event => {
+            const next = new Set(selection.values);
+            if (event.target.checked) next.add(entry.id);
+            else next.delete(entry.id);
+            selection.change([...next]);
+          }}>{entry.id}</Checkbox> : String(entry.id) },
         { key: "name", label: t("agents.collectionLogs.event"), render: entry => entry.matches.length
           ? entry.matches.map(({ log: source, title }) => <div key={source.channel}>
             {!log ? <strong>{source.name} · </strong> : null}{title}
@@ -110,11 +155,7 @@ export function AgentCollectionLogs({ configured, enabled, reported, ids, unavai
   const [open, setOpen] = useState<string>();
   const toggle = (key: string) => setOpen(current => current === key ? undefined : key);
   const rows: LogRow[] = [...new Set([...configured, ...reported])].map(channel => {
-    const info = logs.get(channel);
-    return { channel, name: info?.name ? t(info.name) : channel,
-      purpose: t(info?.purpose ?? "agents.collectionLogs.noPurpose"),
-      enabled: configured.includes(channel) ? enabled.includes(channel) : undefined,
-      independent: channel === authenticationPolicyChannel || channel === smbAuditChannel };
+    return { ...logRow(channel), enabled: configured.includes(channel) ? enabled.includes(channel) : undefined };
   });
   const entries: SelectedEvent[] = Array.isArray(ids) ? [...new Set<number>(ids)].map(id => ({
     id, unavailable: unavailable.includes(id),

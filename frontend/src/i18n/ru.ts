@@ -9649,6 +9649,8 @@ export const ru = {
   "agents.collectionLogs.unsupported": "Недоступно этому агенту",
   "agents.collectionLogs.noPurpose": "Описание отсутствует",
   "agents.collectionLogs.defaultIds": "Агент использует список модуля",
+  "agents.collectionLogs.choose": "Выбрать по названию или номеру",
+  "agents.collectionLogs.unverifiedImpact": "Часть событий может перестать поступать из журналов с общим списком. Влияние на обнаружения пока неизвестно.",
   "agents.collectionLogs.shared": "Общий список кодов для журналов с фильтром",
   "agents.collectionLogs.emptySelection": "Для этих журналов коды не выбраны",
   "agents.collectionLogs.count": "Выбрано кодов · {count}",
