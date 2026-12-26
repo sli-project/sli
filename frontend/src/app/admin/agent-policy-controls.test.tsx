@@ -60,9 +60,42 @@ it("saves channel filters, limits, domain and schedule in one revision-checked r
   expect(screen.queryByRole("button", { name: t("agents.saveAudit") })).toBeNull();
 });
 
+it("keeps collection search local and restores the saved IDs and collapsed view after cancellation", () => {
+  const save = vi.fn();
+  const view = render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
+  const log = () => screen.getByRole("button", { name: "Security" });
+  expect(log().getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(log());
+  const name = t("events.semantic.Security:Microsoft-Windows-Security-Auditing:4624.title");
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: name } });
+  expect(screen.getByText(name)).toBeTruthy();
+  edit();
+  expect(screen.queryByRole("searchbox")).toBeNull();
+  input("agents.allowIds", "4625");
+  fireEvent.click(screen.getByRole("button", { name: t("agents.cancel") }));
+  expect(log().getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(log());
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "");
+  expect(screen.getByText(name)).toBeTruthy();
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "4624" } });
+  const other = { ...agent, id: "00000000-0000-4000-8000-000000000003", status: "disabled" as const,
+    assigned_modules: [{ ...dc, config: { ...dc.config, allow_event_ids: [4625] } }] };
+  view.rerender(<AgentCollectionControls agent={other} busy={false} save={save} timeZone="UTC"/>);
+  expect(screen.queryByRole("searchbox")).toBeNull();
+  expect(screen.getByRole("button", { name: t("agents.editCollection") })).toHaveProperty("disabled", true);
+  fireEvent.click(log());
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "");
+  expect(screen.queryByText(name)).toBeNull();
+  expect(screen.getByText(t("events.semantic.Security:Microsoft-Windows-Security-Auditing:4625.title"))).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+});
+
 it("enables only the additional DC channels the administrator explicitly selects", async () => {
   const save = vi.fn().mockResolvedValue(undefined);
   render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
+  expect(screen.getByText(t("agents.collectionLogs.count", { count: 1 }))).toBeTruthy();
+  expect(screen.queryByText("4624")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(t("agents.collectionLogs.shared")) }));
   expect(screen.getByText("4624")).toBeTruthy();
   edit();
   const shell = screen.getByRole("checkbox", { name: "Microsoft-Windows-PowerShell/Operational" });

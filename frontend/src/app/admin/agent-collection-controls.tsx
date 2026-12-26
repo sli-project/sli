@@ -1,5 +1,6 @@
 import { useId, useState, type FormEvent } from "react";
 import type { AgentItem } from "../../api/client";
+import { AgentCollectionLogs } from "./agent-collection-logs";
 import { Button, FactList } from "../../design-system";
 import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
@@ -168,7 +169,11 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
   const [error, setError] = useState<MessageKey>();
   const [saved, setSaved] = useState<Date>();
   const draft = editing?.draft ?? initial;
-  const requested = dc?.enabled ? dcPolicyChannels(dc.config.channels).filter((channel) => object(dc.config.channels)[channel] !== false) : reported;
+  const channels = object(dc?.config.channels);
+  // PrintService is an extension in AdDcConfig.PolicyChannels, outside the editable channel set.
+  const baseChannels = Object.fromEntries(Object.entries(channels).filter(([name]) => name !== "Microsoft-Windows-PrintService/Admin"));
+  const configured = dc?.enabled ? [...new Set([...dcPolicyChannels(baseChannels), ...Object.keys(channels)])] : [];
+  const requested = dc?.enabled ? configured.filter(channel => channels[channel] !== false) : reported;
   const initialDepth = dc?.config.initial_read_hours;
   const allowedIds = dc?.config.allow_event_ids;
   const blockedIds = dc && draft[moduleKey(dc, "enabled")] === "true"
@@ -223,12 +228,13 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
 
   return <>
     {agent.dc_collection_suspended && <p role="alert">{t("agents.dcCollectionSuspended")}</p>}
+    {!editing && dc?.enabled ? <AgentCollectionLogs key={JSON.stringify([agent.id, agent.policy_revision])}
+      configured={configured} enabled={requested} reported={reported} ids={allowedIds}
+      unavailable={agent.dc_unavailable_event_ids ?? []}/> : null}
     {!editing ? <FactList facts={[
       { label: t("agents.channels"), value: requested.join(", ") || t(dc?.enabled ? "agents.noChannels"
         : (dc || workstation) && !dc?.enabled && !workstation?.enabled ? "agents.off" : "reports.ad.state.not_collected") },
       { label: t(interval.label), value: agent.collection_policy?.interval_seconds == null ? EMPTY_VALUE : formatNumber(agent.collection_policy.interval_seconds) },
-      ...(dc?.enabled && Array.isArray(allowedIds) ? [{ label: t("agents.allowIds"),
-        value: list(allowedIds) || t("agents.dcNoAllowedIds") }] : []),
       ...(dc?.enabled ? [{ label: t("agents.initialReadHours"), value: initialDepth === "all" ? t("agents.initialReadAll")
         : typeof initialDepth === "number" ? formatNumber(initialDepth) : EMPTY_VALUE }] : []),
     ]}/> : null}
