@@ -35,6 +35,7 @@ internal static class WorkstationControlsEndpoints
     {
         endpoints.MapGet(ControlsRoute, HandleGetControlsAsync);
         endpoints.MapGet(CategoriesRoute, CategoryRequest(CategoryContract.Editor, service => service.ListAsync()));
+        endpoints.MapGet(CategoryRoute + "/delete-preview", CategoryRequest(CategoryContract.Editor, service => service.DeletePreviewAsync()));
         endpoints.MapPost(CategoriesRoute, CategoryRequest(CategoryContract.Editor, service => service.CreateAsync()));
         endpoints.MapPut(CategoryCardRoute, CategoryRequest(CategoryContract.Editor, service => service.SaveAsync(legacy: false)));
         endpoints.MapPut(CategoryRoute, CategoryRequest(CategoryContract.Legacy, service => service.SaveAsync(legacy: true)));

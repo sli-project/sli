@@ -10,12 +10,16 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Agent.Protocol.Compatibility;
 using Sli.Server.Access;
 using Sli.Server.Agents.Control;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Hosting;
 using Sli.Server.Infrastructure;
+using Sli.Server.Storage.Direct;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Reporting;
 using Sli.Server.Workstations;
@@ -129,6 +133,429 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
 
     private static async Task<long> Domain(NpgsqlConnection db) =>
         (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", Ct))!;
+
+    [Fact]
+    public void Impact_program_identity_separates_sources_and_stations_and_collapses_repeated_programs()
+    {
+        static JsonObject Hit(string station, string source, string scope, string id, string path) =>
+            new() { ["station_id"] = station, ["source_type"] = source, ["scope"] = scope, ["entry_id"] = id, ["location"] = path };
+        var installed = WorkstationControlsReader.ImpactProgramKey(Hit("one", "inventory", "machine", "entry", "A"));
+        Assert.Equal(installed, WorkstationControlsReader.ImpactProgramKey(Hit("one", "inventory", "user", "entry", "B")));
+        Assert.NotEqual(installed, WorkstationControlsReader.ImpactProgramKey(Hit("two", "inventory", "machine", "entry", "A")));
+        var launched = WorkstationControlsReader.ImpactProgramKey(Hit("one", "process", "process", "4688:1", @"C:\Tools\app.exe"));
+        Assert.Equal(launched, WorkstationControlsReader.ImpactProgramKey(Hit("one", "process", "process", "4688:2", " c:/tools/APP.EXE ")));
+        Assert.NotEqual(launched, WorkstationControlsReader.ImpactProgramKey(Hit("two", "process", "process", "4688:2", @"C:\Tools\app.exe")));
+        Assert.NotEqual(launched, WorkstationControlsReader.ImpactProgramKey(Hit("one", "inventory", "machine", launched.Key, launched.Key)));
+    }
+
+    [Fact]
+    public async Task Delete_preview_includes_the_station_after_the_display_limit_and_cross_source_fallback()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long domain = await Domain(db);
+        var station = await Station(db, domain, "last.example.test", "a");
+        await SeedCompleteInventory(db, domain, station.Server, station.Source);
+        await Ws.Exec(db, """
+            insert into servers(domain_id,hostname,fqdn,role)
+            select @p0,'prefix-'||n||'.example.test','prefix-'||n||'.example.test','workstation' from generate_series(1,1000) n;
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,status,policy_revision,
+                applied_policy_revision,applied_collection_state,assigned_modules,last_seen,rights_probe)
+            select ('00000000-0000-4000-8000-'||lpad(n::text,12,'0'))::uuid,gen_random_uuid(),
+                repeat(md5(n::text),2),'prefix-'||n||'.example.test','workstation','active',1,1,
+                'active',template.assigned_modules,now(),template.rights_probe
+            from sli_agents template cross join generate_series(1,1000) n where template.id=@p1;
+            select set_workstation_journal_grant412(id,true) from sli_agents where registration_host_name like 'prefix-%';
+            insert into workstation_software_checks566(server_id,domain_id,source_id,checked_at,received_at)
+            select server_id,domain_id,source_id,now(),now() from workstation_journal_grants412 where agent_id<>@p1 and enabled;
+            insert into workstation_software_scopes566(server_id,domain_id,source_id,scope,status,attempted_at,successful_at)
+            select server_id,domain_id,source_id,'machine','complete',checked_at,checked_at from workstation_software_checks566
+            where server_id<>@p2;
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p2,@p0,@p3,'machine','last-entry','{"name":"same.exe","location":"C:\\Impact\\specific"}');
+            select create_event_storage_partitions(current_date-1,current_date+1);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(880004,now()-interval '1 hour',4688,@p0,'last.example.test',
+                jsonb_build_object('$server_id',@p2,'$channel','Security',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p3::text)),
+                '{}','{"NewProcessName":"C:\\AppData\\same.exe"}')
+            """, Ct, domain, station.Id, station.Server, station.Source);
+        Assert.Equal(1000L, await Ws.Scalar(db, """
+            select count(*) from sli_agents where registration_host_name like 'prefix-%' and id::text < @p0
+            """, Ct, station.Id.ToString("D")));
+        await using var all = await Host(fixture);
+        var selected = await Send(all.Client, HttpMethod.Post, Categories, Created, Create("Specific inventory match", "specific"));
+        string id = selected.Text("category_id")!;
+        var onlySpecific = await Send(all.Client, HttpMethod.Get, Categories + "/" + id + "/delete-preview", OK);
+        // Removing the specific inventory rule loses that inventory entry and exposes a fallback launch.
+        Assert.Equal(1L, onlySpecific.Number("programs_losing_unwanted"));
+        string fallback = Categories + "/unsigned_user/delete-preview";
+        Assert.Equal(0L, (await Send(all.Client, HttpMethod.Get, fallback, OK)).Number("programs_losing_unwanted"));
+        await Send(all.Client, HttpMethod.Put, Categories + "/" + id + "/card", OK, Draft(selected,
+            new { exceptions_add = new[] { ExceptionFor(station.Id, "specific") } }));
+        Assert.Equal(0L, (await Send(all.Client, HttpMethod.Get, fallback, OK)).Number("programs_losing_unwanted"));
+
+        // The first and last stations belong to different matching batches. Admit one launch
+        // through the normal writer, which creates both hot and cold facts for this identity.
+        const long eventId = 888052;
+        await AdmitPreviewLaunch(db, fixture, station, domain, "last.example.test", eventId);
+        const string preview = Categories + "/ai/delete-preview";
+        async Task<long> Losing() => (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted");
+        Assert.Equal(1L, await Losing());
+        Assert.Equal(1L, await Ws.Scalar(db, """
+            select count(*) from event_hot h join event_cold_facts c using(time_created_utc,event_id)
+            where h.event_id=@p0 and h.method->'$origin'=c.method->'$origin'
+            """, Ct, eventId));
+
+        await Ws.Exec(db, """
+            update event_cold_facts c set domain_id=p.domain_id,computer=p.computer,
+                method=jsonb_set(jsonb_set(c.method,'{$server_id}',to_jsonb(p.server_id)),
+                                 '{$origin,source_instance_id}',to_jsonb(p.source_id::text))
+            from workstation_journal_grants412 p where p.agent_id='00000000-0000-4000-8000-000000000001' and c.event_id=@p0
+            """, Ct, eventId);
+        var conflict = await Send(all.Client, HttpMethod.Get, preview, ServiceUnavailable, error: "category_impact_unavailable");
+        Assert.False(conflict.ContainsKey("pattern_count"));
+        Assert.False(conflict.ContainsKey("programs_losing_unwanted"));
+        await Ws.Exec(db, "update event_cold_facts set event_id=event_id+1 where event_id=@p0", Ct, eventId);
+        Assert.Equal(2L, await Losing()); // Independent events at the same instant, with the same path.
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    private static async Task AdmitPreviewLaunch(NpgsqlConnection db, SqlPostgresFixture fixture,
+        (Guid Id, long Server, Guid Source) station, long domain, string computer, long eventId)
+    {
+        string source = station.Source.ToString("D");
+        var at = Iso8601.Truncate(DateTimeOffset.UtcNow.AddMinutes(-1));
+        var native = EventXml.Parse($"""
+            <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
+            <EventID>4688</EventID><EventRecordID>1</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(at)}"/>
+            <Channel>Security</Channel><Computer>{computer}</Computer></System><EventData>
+            <Data Name="NewProcessName">C:\Tools\Cursor.exe</Data></EventData></Event>
+            """, source, source, "Security");
+        var packet = Guid.NewGuid();
+        var envelope = new JsonObject
+        {
+            ["packet_id"] = packet.ToString("D"), ["agent_id"] = station.Id.ToString("D"), ["module_id"] = "sli.workstations",
+            ["policy_revision"] = "1", ["source_instance_id"] = source, ["generation"] = source,
+            ["channel"] = "workstations", ["payload_contract"] = "sli.collection-packet.v1"
+        };
+        await Ws.Exec(db, """
+            insert into log_sources(name) values('Security') on conflict do nothing;
+            insert into storage_v2_channel(value) values('Security') on conflict do nothing;
+            insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt)
+            values(@p0,'sli.workstations',1,@p1,@p2,@p3,'{"status":"committed"}');
+            insert into sli_agent_packet_inbox(packet_id,envelope,packet,event_rows,imported_at)
+            values(@p1,@p3,jsonb_build_object('contract','sli.collection-packet.v1','header',
+                jsonb_build_object('channel','Security','source',@p4),'records',
+                jsonb_build_array(jsonb_build_object('payload',@p5))),jsonb_build_array(@p5),now());
+            insert into storage_v2_event_identity_allocations(id,server_id,channel_id,event_record_id,time_created_utc,normalized_hash)
+            select @p6,@p7,id,1,@p8,decode(@p9,'hex') from storage_v2_channel where value='Security';
+            insert into event_source_representations_v2(event_id,normalized_hash,identity_version,canonical_hash,representation,representation_sha256)
+            values(@p6,decode(@p9,'hex'),2,decode(@p9,'hex'),@p5,decode(@p10,'hex'))
+            """, Ct, station.Id, packet, Packets.Digest(envelope), envelope, computer, native,
+            eventId, station.Server, at.UtcDateTime, DirectEventIdentity.Hash(native), Ws.Sha(SourceJson.SerializeSorted(native)));
+        var row = Assert.IsType<ShortEventRow>(ShortEventRow.Create(eventId, domain, native,
+            Direct4624Projection.Create(native), station.Server, workstation: true))
+            with { Computer = computer, PacketId = packet, PacketOrdinal = 0 };
+        await using var app = await new Connections(fixture).OpenAsync(Ct);
+        await Ws.Exec(app, "select public.write_workstation_journal412(@p0,@p1)", Ct, packet, ShortEventWriter.Encode([row]));
+    }
+
+    private sealed class PreviewClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static Task SeedCompleteInventory(NpgsqlConnection db, long domain, long server, Guid source) =>
+        Ws.Exec(db, """
+            insert into workstation_software_checks566(server_id,domain_id,source_id,checked_at,received_at)
+            values(@p0,@p1,@p2,now(),now());
+            insert into workstation_software_scopes566(server_id,domain_id,source_id,scope,status,attempted_at,successful_at)
+            values(@p0,@p1,@p2,'machine','complete',now(),now())
+            """, Ct, server, domain, source);
+
+    [Fact]
+    public async Task Delete_preview_counts_real_programs_across_sources_scopes_windows_and_display_limits()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long domain = await Domain(db);
+        var station = await Station(db, domain, "impact.example.test", "a");
+        await SeedCompleteInventory(db, domain, station.Server, station.Source);
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(12), TimeSpan.Zero);
+        var clock = new PreviewClock(start);
+        await using var host = await ReportFixture.Start(Admin(), workstationRoutes: true,
+            connections: new Connections(fixture), clock: clock);
+        var client = host.Client;
+        var selected = await Send(client, HttpMethod.Post, Categories, Created, Create("Removal impact", "T52Impact"));
+        string id = selected.Text("category_id")!;
+        string preview = Categories + "/" + id + "/delete-preview";
+        Task<JsonObject> Preview(string query = "") => Send(client, HttpMethod.Get, preview + query, OK);
+
+        await Ws.Exec(db, """
+            select create_event_storage_partitions(@p0::date-31,@p0::date+2);
+            insert into workstation_software_scopes566(server_id,domain_id,source_id,scope,status,attempted_at,successful_at)
+            select server_id,domain_id,source_id,'user:S-1-5-21-1-2-3-1001','complete',attempted_at,successful_at
+            from workstation_software_scopes566 where server_id=@p1 and scope='machine';
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            select server_id,domain_id,source_id,scope,'same-entry','{"name":"T52Impact Inventory"}'
+            from workstation_software_scopes566 where server_id=@p1;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 880000+n,
+                case when n=1 then @p0::timestamptz-interval '24 hours'
+                     when n=2 then @p0::timestamptz-interval '7 days'
+                     when n=3 then @p0::timestamptz-interval '30 days'
+                     when n in (4,7) then @p0::timestamptz else @p0::timestamptz-interval '1 minute' end,
+                4688,@p2,'impact.example.test',
+                jsonb_build_object('$server_id',@p1,'$channel','Security',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p3)),
+                '{}', jsonb_build_object('NewProcessName',case
+                    when n<=4 or n=7 then 'C:\Tools\'||n||'\T52Impact.exe'
+                    when n=5 then 'C:\Tools\repeat\T52Impact.exe'
+                    when n=6 then 'c:/tools/repeat/t52impact.exe'
+                    else 'C:\Other\'||n||'.exe' end)
+            from generate_series(1,510) n
+            """, Ct, start.UtcDateTime, station.Server, domain, station.Source.ToString("D"));
+        var first = await Preview();
+        Assert.Equal("24h", first.Text("period"));
+        Assert.Equal(1L, first.Number("pattern_count"));
+        Assert.Equal(3L, first.Number("programs_losing_unwanted"));
+        Assert.False(first["removes_installed_programs"]!.GetValue<bool>());
+        Assert.Equal(selected.Number("version"), first.Number("version"));
+        Assert.Equal(Tag(selected), Tag(first));
+        Assert.Equal(4L, (await Preview("?period=7d")).Number("programs_losing_unwanted"));
+        Assert.Equal(5L, (await Preview("?period=30d")).Number("programs_losing_unwanted"));
+        clock.Now = start.AddSeconds(1);
+        var shifted = await Preview();
+        Assert.Equal(4L, shifted.Number("programs_losing_unwanted"));
+        Assert.Equal(clock.Now, shifted["to_utc"]!.GetValue<DateTimeOffset>());
+        Assert.Equal(clock.Now.AddDays(-1), shifted["from_utc"]!.GetValue<DateTimeOffset>());
+        clock.Now = start.AddDays(1).AddSeconds(1);
+        Assert.Equal(1L, (await Preview()).Number("programs_losing_unwanted")); // Only current inventory remains.
+        clock.Now = start;
+        var overlap = await Send(client, HttpMethod.Post, Categories, Created, Create("Independent rule", "T52Impact"));
+        Assert.Equal(0L, (await Preview()).Number("programs_losing_unwanted"));
+        string other = Categories + "/" + overlap.Text("category_id") + "/card";
+        await Send(client, HttpMethod.Put, other, OK, Draft(overlap, new { enabled = false }));
+        Assert.Equal(3L, (await Preview()).Number("programs_losing_unwanted"));
+        await Send(client, HttpMethod.Put, Categories + "/" + id + "/card", OK, Draft(selected,
+            new { exceptions_add = new[] { ExceptionFor(station.Id, "T52Impact") } }));
+        Assert.Equal(0L, (await Preview()).Number("programs_losing_unwanted"));
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Fact]
+    public async Task Delete_preview_withholds_totals_for_missing_input_or_permissions()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long domain = await Domain(db);
+        var station = await Station(db, domain, "partial.example.test", "a");
+        const string preview = Categories + "/ai/delete-preview";
+        await using var all = await Host(fixture);
+        async Task Reject(HttpClient client, HttpStatusCode status, string code)
+        {
+            var result = await Send(client, HttpMethod.Get, preview, status, error: code);
+            Assert.False(result.ContainsKey("pattern_count"));
+            Assert.False(result.ContainsKey("programs_losing_unwanted"));
+        }
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await SeedCompleteInventory(db, domain, station.Server, station.Source);
+        Assert.Equal(0L, (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted"));
+        // A successful machine check is not evidence for an unsuccessful or orphaned user scope.
+        await Ws.Exec(db, """
+            insert into workstation_software_scopes566(server_id,domain_id,source_id,scope,status,attempted_at)
+            select server_id,domain_id,source_id,'user:S-1-5-21-1-2-3-1001','complete',checked_at
+            from workstation_software_checks566 where server_id=@p0
+            """, Ct, station.Server);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await Ws.Exec(db, """
+            update workstation_software_scopes566 set successful_at=attempted_at-interval '1 day'
+            where server_id=@p0 and scope<>'machine'
+            """, Ct, station.Server);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await Ws.Exec(db, """
+            update workstation_software_scopes566 set successful_at=attempted_at where server_id=@p0 and scope<>'machine'
+            """, Ct, station.Server);
+        Assert.Equal(0L, (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted"));
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p0,@p1,@p2,'user:S-1-5-21-1-2-3-1002','orphan','{"name":"Cursor"}')
+            """, Ct, station.Server, domain, station.Source);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await Ws.Exec(db, "delete from workstation_software_entries566 where server_id=@p0 and entry_id='orphan'", Ct, station.Server);
+        await using var noJournal = await Host(fixture, WorkstationWorkspaceTests.AuthorizedFacts(journal: false) with { Role = "admin" });
+        await Reject(noJournal.Client, Forbidden, "insufficient_permissions");
+        long otherDomain = (long)(await Ws.Scalar(db, """
+            insert into domains(forest_id,fqdn) select forest_id,'other.example.test' from domains where id=@p0 returning id
+            """, Ct, domain))!;
+        var other = await Station(db, otherDomain, "hidden.other.example.test", "b");
+        await SeedCompleteInventory(db, otherDomain, other.Server, other.Source);
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p0,@p1,@p2,'machine','a','{"name":"Cursor"}'),(@p3,@p4,@p5,'machine','b','{"name":"Cursor"}')
+            """, Ct, station.Server, domain, station.Source, other.Server, otherDomain, other.Source);
+        await using var restricted = await Host(fixture, Admin(domain));
+        await Reject(restricted.Client, Forbidden, "insufficient_permissions");
+        Assert.Equal(2L, (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted"));
+        await Send(all.Client, HttpMethod.Post, Exceptions, Created,
+            new { category_id = "ai", station_key = other.Id, pattern = "Cursor", reason = "Approved" });
+        await Reject(restricted.Client, Forbidden, "insufficient_permissions");
+        Assert.Equal(1L, (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted"));
+        await Ws.Exec(db, """
+            select create_event_storage_partitions(current_date-1,current_date+1);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(880001,now()-interval '1 hour',4688,@p0,'partial.example.test',
+                jsonb_build_object('$server_id',@p1,'$channel','Security',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p2)), '{}', '{}')
+            """, Ct, domain, station.Server, station.Source.ToString("D"));
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await Ws.Exec(db, """
+            update event_cold_facts set fields='{"NewProcessName":{}}' where event_id=880001
+            """, Ct);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await Ws.Exec(db, """
+            update event_cold_facts set fields=jsonb_build_object('NewProcessName',repeat('x',256)) where event_id=880001
+            """, Ct);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await Ws.Exec(db, """
+            update event_cold_facts set method=method-'$channel',fields='{"NewProcessName":"C:\\Tools\\Cursor.exe"}'
+            where event_id=880001
+            """, Ct);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        // The same missing channel is irrelevant outside the requested window.
+        await Ws.Exec(db, """
+            select create_event_storage_partitions(current_date-3,current_date+1);
+            update event_cold_facts set time_created_utc=now()-interval '2 days' where event_id=880001
+            """, Ct);
+        Assert.Equal(1L, (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted"));
+        await Ws.Exec(db, """
+            insert into sli_plugin_workstations.station_inventory(station_id,ad_computer_id,domain_id,ad_snapshot_metadata)
+            values('ws:ad:92001',92001,@p0,'{"dns_host_name":"absent.example.test"}')
+            """, Ct, domain);
+        await Reject(all.Client, ServiceUnavailable, "category_impact_unavailable");
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Fact]
+    public async Task Mixed_preview_requires_an_observed_fleet_and_an_unambiguous_owner_for_every_fact()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long domain = await Domain(db);
+        const string preview = Categories + "/ai/delete-preview";
+        await using var all = await Host(fixture);
+        async Task Unknown()
+        {
+            var result = await Send(all.Client, HttpMethod.Get, preview, ServiceUnavailable, error: "category_impact_unavailable");
+            Assert.False(result.ContainsKey("pattern_count"));
+            Assert.False(result.ContainsKey("programs_losing_unwanted"));
+        }
+        async Task Known(long expected)
+        {
+            var result = await Send(all.Client, HttpMethod.Get, preview, OK);
+            Assert.Equal(expected, result.Number("programs_losing_unwanted"));
+        }
+        await Unknown(); // No computer has produced a complete inventory.
+        await Ws.Exec(db, """
+            insert into storage_v2_entity_type(value) values('ad_computer'),('device') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select 92010,id,'preview-directory','Catalogue only',@p0,decode(repeat('01',32),'hex')
+            from storage_v2_entity_type where value='ad_computer';
+            insert into sli_plugin_workstations.station_inventory(station_id,ad_computer_id,domain_id,station_type,ad_snapshot_metadata)
+            values('ws:ad:92010',92010,@p0,'workstation','{"dns_host_name":"catalog.example.test"}')
+            """, Ct, domain);
+        await Unknown(); // A directory-only fleet still has no observations.
+        var station = await Station(db, domain, "observed.example.test", "a");
+        await SeedCompleteInventory(db, domain, station.Server, station.Source);
+        await Known(0);
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p0,@p1,@p2,'machine','preview-app','{"name":"Cursor"}')
+            """, Ct, station.Server, domain, station.Source);
+        await Known(1);
+        await using var scoped = await Host(fixture, Admin(domain));
+        await Send(scoped.Client, HttpMethod.Get, preview, Forbidden, error: "insufficient_permissions");
+
+        // A retained inventory source and an in-window launch without a current binding
+        // must each prevent exclusion even though the directory row looks identical.
+        var prior = Guid.NewGuid();
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p0,@p1,@p2,'machine','old-entry','{"name":"Cursor"}')
+            """, Ct, station.Server, domain, prior);
+        await Unknown();
+        await Ws.Exec(db, """
+            delete from workstation_software_entries566 where source_id=@p0;
+            select create_event_storage_partitions(current_date-3,current_date+1);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(880077,now()-interval '1 hour',4688,@p1,'retained.example.test',
+                jsonb_build_object('$server_id',@p2,'$channel','Security',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p0::text)),
+                '{}','{"NewProcessName":"C:\\Tools\\Cursor.exe"}')
+            """, Ct, prior, domain, station.Server);
+        await Unknown();
+        await Ws.Exec(db, "update event_cold_facts set time_created_utc=now()-interval '2 days' where event_id=880077", Ct);
+        await Known(1);
+
+        // Both transports and both inventories remain usable on their own.
+        // Only the two competing attested directory associations change the answer.
+        var second = await Station(db, domain, "another.example.test", "b");
+        await SeedCompleteInventory(db, domain, second.Server, second.Source);
+        await Known(1);
+        async Task Bind(Guid agent, Guid source, long device)
+        {
+            await Ws.Exec(db, """
+                insert into entities_v2(id,entity_type_id,natural_key,display_name,source_core_sha256)
+                select @p0,id,@p1,'test-device',sha256(convert_to(@p2,'UTF8')) from storage_v2_entity_type where value='device';
+                insert into core_entity_observations(observation_sha256,plugin_id,source_instance_id,entity_kind,entity_id,
+                    observed_at_utc,identifiers_json,evidence_refs,resolution)
+                values(sha256(convert_to(@p2,'UTF8')),'sli.workstations',@p2,'device',@p0,now(),'[{}]',array['test'],'resolved');
+                insert into core_entity_associations(source_entity_id,target_entity_id,relation,actor_id,evidence_refs)
+                select @p0,92010,'directory_computer',id,array['test'] from auth_users where username='platform-owner'
+                """, Ct, device, "core:" + Ws.Sha($"[\"device\",\"sli.agent.key\",\"agent-registry\",\"{agent}\"]"), source.ToString("D"));
+        }
+        var priorException = await Send(all.Client, HttpMethod.Post, Exceptions, Created,
+            new { category_id = "ai", station_key = station.Id, pattern = "Cursor", reason = "Approved" });
+        await Known(0);
+        await Bind(station.Id, station.Source, 92011);
+        await Unknown(); // One binding with a mismatching station address.
+        await Ws.Exec(db, """
+            update sli_plugin_workstations.station_inventory set ad_snapshot_metadata='{"dns_host_name":"observed.example.test"}'
+            where station_id='ws:ad:92010'
+            """, Ct);
+        var retained = Assert.Single((await Card(all.Client))["exceptions"]!.AsArray())!;
+        Assert.Equal(station.Id.ToString("D"), retained.Text("station_key"));
+        await Unknown(); // Resolved by the editor's agent alias; controls now matches the AD key.
+        await Send(scoped.Client, HttpMethod.Get, preview, Forbidden, error: "insufficient_permissions");
+        await Send(all.Client, HttpMethod.Delete, Exceptions + "/" + priorException.Text("exception_id"), OK);
+        await Known(1);
+        await Send(all.Client, HttpMethod.Post, Exceptions, Created,
+            new { category_id = "ai", station_key = "ws:ad:92010", pattern = "Cursor", reason = "Approved" });
+        await Known(0);
+        await Ws.Exec(db, """
+            update sli_plugin_workstations.station_inventory set ad_snapshot_metadata='{"dns_host_name":"catalog.example.test"}'
+            where station_id='ws:ad:92010'
+            """, Ct);
+        await Bind(second.Id, second.Source, 92012);
+        await Unknown();
+        Assert.Equal(2L, await Ws.Scalar(db, """
+            select count(*) from core_entity_associations where relation='directory_computer' and target_entity_id=92010
+            """, Ct));
+        // Resolve every exception before disclosing the state of the input.
+        await Ws.Exec(db, """
+            insert into workstation_unwanted_software_exceptions625(exception_id,station_key,category_id,pattern,reason,created_by)
+            values(gen_random_uuid(),'unresolved-observation','ai','Cursor','Synthetic','test')
+            """, Ct);
+        await Send(all.Client, HttpMethod.Get, preview, Conflict, error: "category_exceptions_unavailable");
+        await Send(scoped.Client, HttpMethod.Get, preview, Forbidden, error: "insufficient_permissions");
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
 
     [Fact]
     public async Task Scoped_admins_cannot_infer_other_station_edits_even_with_all_current_domains_or_an_archived_domain()
@@ -729,6 +1156,9 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
 
         config[UpgradeTestingGate.Setting] = "1";
         Assert.True(JsonNode.DeepEquals(prior, await Card(client)));
+        await SeedCompleteInventory(db, a, visible.Server, visible.Source);
+        await SeedCompleteInventory(db, b, hidden.Server, hidden.Source);
+        Assert.Equal(0L, (await Send(client, HttpMethod.Get, Categories + "/ai/delete-preview", OK)).Number("programs_losing_unwanted"));
         Assert.NotEmpty(await Report(client));
         await Paused(HttpMethod.Post, Categories, create);
         await Paused(HttpMethod.Put, Ai, save);
