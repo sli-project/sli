@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -277,11 +278,7 @@ def removal_plan(packages, **plan_options):
 
         # The backup settings service can publish its timer and reload
         # systemd during first startup. Discard the entire mixed plan.
-        while True:
-            state = run('systemctl', 'show', '-p', 'SystemState', '-p', 'NJobs', capture=True)
-            props = dict(line.split('=', 1) for line in state.splitlines())
-            if props['SystemState'] != 'reloading' and props['NJobs'] == '0':
-                break
+        time.sleep(0.2)
 
 
 def stop_services(plan=None, *, disable=True, retain_backup_schedule=False):

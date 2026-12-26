@@ -195,25 +195,24 @@ def test_removal_rechecks_generator_after_reload(site, kit, monkeypatch, change)
         path.unlink()
     calls, _ = mock_host(monkeypatch, site[0], kit_units=kit)
     run = removal.run
-    states = iter(['SystemState=reloading\nNJobs=0\n', 'SystemState=running\nNJobs=1\n',
-                   'SystemState=running\nNJobs=0\n'])
     settled = False
 
     def reload(*argv, capture=False):
         nonlocal settled
         if argv[:2] == ('systemctl', 'list-unit-files') and not settled:
             path.write_text(foreign if change == 'replaced_after_inventory' else body, encoding='utf-8')
-        if argv[:2] == ('systemctl', 'show') and 'SystemState' in argv:
-            state = next(states)
-            settled = state == 'SystemState=running\nNJobs=0\n'
-            if settled and change == 'foreign_after_reload':
-                path.write_text(foreign, encoding='utf-8')
-            return state
         if argv[:2] == ('dpkg-query', '--listfiles') and argv in calls:
             assert settled
         return run(*argv, capture=capture)
 
+    def settle(_):
+        nonlocal settled
+        settled = True
+        if change == 'foreign_after_reload':
+            path.write_text(foreign, encoding='utf-8')
+
     monkeypatch.setattr(removal, 'run', reload)
+    monkeypatch.setattr(removal.time, 'sleep', settle)
     if change != 'regenerated':
         with pytest.raises(RuntimeError) as error:
             removal.remove(purge_data=True)
