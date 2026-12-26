@@ -43,6 +43,171 @@ public sealed class WorkstationControlsPolishPostgresTests
         json is null ? [] : JsonNode.Parse(json)!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
 
     [Fact]
+    public async Task Category_upgrade_refuses_missing_agent_dc_gap_list_without_changing_categories()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 759);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        const string categories = """
+            select jsonb_agg(to_jsonb(c) order by c.category_id)::text
+            from public.workstation_unwanted_software_categories625 c
+            """;
+        var before = Assert.IsType<string>(await Ws.Scalar(owner, categories, ct));
+
+        string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Pg.ApplyFileAsync(migration, null, ct));
+        Assert.Contains("workstation_software_categories761_preflight", refused.Message);
+        Assert.Equal(before, await Ws.Scalar(owner, categories, ct));
+        Assert.Equal(true, await Ws.Scalar(owner, """
+            select exists(select from public.schema_migrations where version=759 and name='password_first_pass')
+                and not exists(select from public.schema_migrations where version>759)
+                and to_regclass('public.workstation_software_originals761') is null
+                and to_regclass('public.workstation_software_names_restore761') is null
+            """, ct));
+    }
+
+    [Fact]
+    public async Task Category_upgrade_preserves_local_edits_and_missing_rows_across_rollback_and_reapply()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        int previous = MigrationDirectory.Read().Last(m => m.Version < 761).Version;
+        await fixture.StartAsync(ct, throughVersion: previous);
+        string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Ws.Exec(owner, """
+            delete from public.workstation_unwanted_software_categories625 where category_id='ai';
+            update public.workstation_unwanted_software_categories625
+            set display_name_ru='Локальное имя',patterns='["Local"]',enabled=false where category_id='cloud';
+            update public.workstation_unwanted_software_categories625
+            set display_name_en='Software in the user profile (AppData / Temp)',
+                display_name_ru='ПО в профиле пользователя (AppData / Temp)',severity='low'
+            where category_id='unsigned_user';
+            """, ct);
+
+        async Task CheckUpgrade()
+        {
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+            await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select deleted_at is not null and patterns ?& array['Ollama','ChatGPT','Claude']
+                    and not exists(select from public.workstation_unwanted_software_categories625 where category_id='ai')
+                from public.workstation_software_originals761 where category_id='ai'
+                """, ct));
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select display_name_en='Personal Cloud & Messengers (DLP)' and display_name_ru='Локальное имя'
+                    and patterns='["Local"]' and not enabled
+                from public.workstation_unwanted_software_categories625 where category_id='cloud'
+                """, ct));
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select display_name_en='Programs in user folders' and display_name_ru='Программы из папок пользователя'
+                    and severity_chosen and severity='low' and version=1
+                from public.workstation_unwanted_software_categories625 where category_id='unsigned_user'
+                """, ct));
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select bool_and(has_column_privilege(table_schema||'.'||table_name,column_name,'UPDATE')
+                                = (column_name in ('deleted_at','deleted_by')))
+                from information_schema.columns where table_schema='public' and table_name='workstation_software_originals761'
+                """, ct));
+        }
+
+        await CheckUpgrade();
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(true, await Ws.Scalar(owner, """
+            select display_name_en='Software in the user profile (AppData / Temp)'
+                and display_name_ru='ПО в профиле пользователя (AppData / Temp)' and severity='low'
+                and to_regclass('public.workstation_software_originals761') is null
+                and not (to_jsonb(c) ?| array['version','severity_chosen'])
+            from public.workstation_unwanted_software_categories625 c where category_id='unsigned_user'
+            """, ct));
+        Assert.Equal("Remote Access (RMM)", await Ws.Scalar(owner, """
+            select display_name_en from public.workstation_unwanted_software_categories625 where category_id='rmm'
+            """, ct));
+        await CheckUpgrade();
+        await owner.CloseAsync();
+        await fixture.Pg.RestartExistingAsync(ct);
+        await using var restarted = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        Assert.Equal(true, await Ws.Scalar(restarted, """
+            select o.deleted_at is not null and c.category_id is null
+            from public.workstation_software_originals761 o
+            left join public.workstation_unwanted_software_categories625 c using(category_id)
+            where o.category_id='ai'
+            """, ct));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
+    [InlineData("read committed", null)]
+    [InlineData("read committed", "Local profile rule")]
+    [InlineData("repeatable read", "Local profile rule")]
+    [InlineData("serializable", "Local profile rule")]
+    public async Task Category_rollback_waits_for_a_concurrent_explicit_high_before_checking_the_row(
+        string isolation, string? customName)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 761);
+        string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        string rollback = await File.ReadAllTextAsync(Path.ChangeExtension(migration, ".rollback.sql"), ct);
+        await using var writer = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await using var attempt = await fixture.Pg.OpenAsync(ct);
+        // Commit the local label first, so the rollback's name restoration cannot update this row.
+        if (customName is not null)
+            Assert.Equal(customName, await Ws.Scalar(writer, """
+                update public.workstation_unwanted_software_categories625 set display_name_en=@p0
+                where category_id='unsigned_user' returning display_name_en
+                """, ct, customName));
+        Assert.Equal(isolation, await Ws.Scalar(attempt,
+            "select set_config('default_transaction_isolation', @p0, false)", ct, isolation));
+        Assert.Equal(isolation, await Ws.Scalar(attempt, "show transaction_isolation", ct));
+        await using var tx = await writer.BeginTransactionAsync(ct);
+        Assert.Equal(2L, await Ws.Scalar(writer, """
+            update public.workstation_unwanted_software_categories625
+            set severity='high',severity_chosen=true,version=version+1 where category_id='unsigned_user'
+            returning version
+            """, ct));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        // The writer has not committed yet. Wait for the real lock conflict, not a timing assumption.
+        var pending = PostCollectionPostgres.Sql(attempt, rollback, ct);
+        bool blocked = false;
+        while (!pending.IsCompleted)
+        {
+            blocked = (bool)(await Ws.Scalar(writer, """
+                select exists(select from pg_locks where pid=@p0 and not granted
+                    and relation='public.workstation_unwanted_software_categories625'::regclass
+                    and mode='AccessExclusiveLock' and pg_backend_pid()=any(pg_blocking_pids(pid)))
+                """, ct, attempt.ProcessID))!;
+            if (blocked) break;
+            await Task.Delay(10, ct);
+        }
+        Assert.True(blocked);
+        await tx.CommitAsync(ct);
+        PostgresException? refusal = null;
+        try { await pending; }
+        catch (PostgresException error)
+        {
+            refusal = error;
+            await PostCollectionPostgres.Sql(attempt, "rollback", ct);
+        }
+        Assert.Equal(isolation, await Ws.Scalar(attempt, "show default_transaction_isolation", ct));
+        Assert.Equal(isolation, await Ws.Scalar(attempt, "show transaction_isolation", ct));
+
+        // Read the committed state even if a faulty rollback dropped the marker and version.
+        await using var fresh = await writer.BeginTransactionAsync(ct);
+        var state = Assert.IsType<string>(await Ws.Scalar(writer, """
+            select concat_ws('|', (select max(version) from public.schema_migrations), display_name_en, severity,
+                coalesce(to_jsonb(c)->>'severity_chosen','missing'), coalesce(to_jsonb(c)->>'version','missing'))
+            from public.workstation_unwanted_software_categories625 c where category_id='unsigned_user'
+            """, ct));
+        await fresh.CommitAsync(ct);
+        Assert.Equal(("55000", $"761|{customName ?? "Programs in user folders"}|high|true|2"),
+            (refusal?.SqlState ?? "committed", state));
+        Assert.Equal("workstation_software_categories761_rollback_explicit_high", refusal?.MessageText);
+    }
+
+    [Fact]
     public async Task Migrations_658_and_659_apply_rollback_and_reapply_cleanly()
     {
         var ct = TestContext.Current.CancellationToken;

@@ -424,6 +424,292 @@ public sealed class WorkstationsV2ControlsPostgresTests
         Assert.Equal(@"*\Temp\*.exe", WorkstationUnwantedSoftwareMatcher.FindMatch(unsignedPatterns, "drop.exe", @"C:\Users\alice\Temp\drop.exe"));
     }
 
+    private static async Task<(long Server, Guid Agent, Guid Source)> CategoryStation(
+        NpgsqlConnection db, long domain, string name, string fingerprint, CancellationToken ct)
+    {
+        var agent = Guid.NewGuid();
+        var source = Guid.NewGuid();
+        var server = (long)(await Ws.Scalar(db, """
+            insert into servers(domain_id,hostname,fqdn,role) values(@p0,@p1,@p1,'workstation') returning id
+            """, ct, domain, name))!;
+        var policy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+        await Ws.Exec(db, """
+            update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running'
+                where plugin_id='sli.workstations';
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,status,
+                policy_revision,applied_policy_revision,applied_collection_state,assigned_modules,last_seen,rights_probe)
+            values(@p0,@p1,repeat(@p2,64),@p3,'workstation','active',1,1,'active',
+                jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@p4)),
+                now(),'{"windows_product_type":"WinNT","workstation_audit_client_v1":true}');
+            select set_workstation_journal_grant412(@p0,true);
+            """, ct, agent, source, fingerprint, name, policy);
+        return (server, agent, source);
+    }
+
+    private static async Task<JsonObject> Controls(ReportFixture.Host host, CancellationToken ct)
+    {
+        using var response = await host.Client.GetAsync(ControlsRoute, ct);
+        response.EnsureSuccessStatusCode();
+        return await ReportFixture.Body(response);
+    }
+
+    [Fact]
+    public async Task Profile_severity_survives_760_upgrade_for_inventory_and_repeated_launches()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 760);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var domain = (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", ct))!;
+        const string name = "profile.example.test";
+        var station = await CategoryStation(db, domain, name, "a", ct);
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p0,@p1,@p2,'machine','helper','{"name":"helper.exe","location":"C:\\Users\\alice\\AppData\\Local\\helper.exe"}');
+            select create_event_storage_partitions(@p3::date-1,@p3::date);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select id,@p3 - age * interval '1 second',4688,@p1,@p4,
+                jsonb_build_object('$server_id',@p0::text,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p2::text)),
+                '{}',jsonb_build_object('NewProcessName','C:\Users\alice\AppData\Local\' || file,'ProcessSignatureStatus',sig)
+            from (values (76101,1,'repeat.exe','signed'),(76102,2,'repeat.exe','unsigned'),
+                         (76103,3,'single.exe','unsigned')) launches(id,age,file,sig)
+            """, ct, station.Server, domain, station.Source, DateTime.UtcNow.AddMinutes(-2), name);
+        await using var connections = await Connections.CreateAsync(fixture, db, ct);
+        await using var admin = await ReportFixture.Start(AdminFacts(), workstationRoutes: true, connections: connections);
+        admin.Auth.Role = "admin";
+        var before = await Controls(admin, ct);
+        async Task Check(string category, string unsigned, bool chosen)
+        {
+            var result = await Controls(admin, ct);
+            var profile = Assert.Single(result["unwanted_categories"]!.AsArray().OfType<JsonObject>(),
+                c => c.Text("category_id") == "unsigned_user");
+            var hits = result["fleet_software"]!.AsArray().OfType<JsonObject>()
+                .Where(h => h.Text("category_id") == "unsigned_user").ToList();
+            string? Severity(string file, string source) =>
+                Assert.Single(hits, h => h.Text("name") == file && h.Text("source_type") == source).Text("severity");
+            Assert.Equal((category, category, unsigned, unsigned),
+                (profile.Text("severity"), Severity("helper.exe", "inventory"),
+                 Severity("single.exe", "process"), Severity("repeat.exe", "process")));
+            Assert.Equal(chosen, profile["severity_chosen"]!.GetValue<bool>());
+        }
+        async Task Edit(object change)
+        {
+            using var response = await admin.Client.PutAsync($"{CategoriesRoute}/unsigned_user", JsonBody(change), ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        var migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        foreach (string severity in new[] { "low", "medium", "critical", "high" })
+        {
+            // Reproduce the legacy PUT state. An actor was also recorded for enabled/pattern edits.
+            await Ws.Exec(db, """
+                update workstation_unwanted_software_categories625
+                set severity=@p0,updated_by='operator',updated_at=statement_timestamp() where category_id='unsigned_user'
+                """, ct, severity);
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+            bool chosen = severity != "high";
+            await Check(chosen ? severity : "medium", severity, chosen);
+            await Edit(new { enabled = true });
+            await Check(chosen ? severity : "medium", severity, chosen);
+            if (chosen)
+            {
+                var rollback = Path.ChangeExtension(migration, ".rollback.sql");
+                await fixture.Pg.ApplyFileAsync(rollback, null, ct);
+                Assert.Equal(severity, await Ws.Scalar(db, """
+                    select severity from workstation_unwanted_software_categories625 where category_id='unsigned_user'
+                    """, ct));
+                await fixture.Pg.ApplyFileAsync(migration, null, ct);
+                await Check(severity, severity, true);
+                await fixture.Pg.ApplyFileAsync(rollback, null, ct);
+            }
+        }
+        await Edit(new { severity = "high" });
+        await Edit(new { patterns = new[] { @"*\AppData\*", @"*\Temp\*.exe" } });
+        await Check("high", "high", true);
+        Assert.All(before["unwanted_categories"]!.AsArray().OfType<JsonObject>(), c => Assert.False(c.ContainsKey("version")));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Profile_rollback_rejects_explicit_high_and_reapplies_automatic_high(bool explicitHigh, bool patternsOnlyEdit)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 760);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var domain = (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", ct))!;
+        const string name = "profile.example.test";
+        var station = await CategoryStation(db, domain, name, "a", ct);
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry)
+            values(@p0,@p1,@p2,'machine','helper','{"name":"helper.exe","signature_status":"signed","location":"C:\\Users\\alice\\AppData\\Local\\helper.exe"}');
+            select create_event_storage_partitions(@p3::date-1,@p3::date);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select id,@p3 - age * interval '1 second',4688,@p1,@p4,
+                jsonb_build_object('$server_id',@p0::text,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p2::text)),
+                '{}',jsonb_build_object('NewProcessName','C:\Users\alice\AppData\Local\' || file,'ProcessSignatureStatus',sig)
+            from (values (76101,1,'repeat.exe','signed'),(76102,2,'repeat.exe','unsigned'),
+                         (76103,3,'single.exe','signed'),(76104,4,'twice.exe','signed'),(76105,5,'twice.exe','signed')) launches(id,age,file,sig)
+            """, ct, station.Server, domain, station.Source, DateTime.UtcNow.AddMinutes(-2), name);
+        await using var connections = await Connections.CreateAsync(fixture, db, ct);
+        await using var admin = await ReportFixture.Start(AdminFacts(), workstationRoutes: true, connections: connections);
+        admin.Auth.Role = "admin";
+        var migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        const string state = """
+            select (to_jsonb(c) - 'updated_at')::text from workstation_unwanted_software_categories625 c
+            where category_id='unsigned_user'
+            """;
+        async Task Check(bool fixedHigh)
+        {
+            var result = await Controls(admin, ct);
+            var profile = Assert.Single(result["unwanted_categories"]!.AsArray().OfType<JsonObject>(),
+                c => c.Text("category_id") == "unsigned_user");
+            var hits = result["fleet_software"]!.AsArray().OfType<JsonObject>()
+                .Where(h => h.Text("category_id") == "unsigned_user").ToList();
+            string? Severity(string file, string source) =>
+                Assert.Single(hits, h => h.Text("name") == file && h.Text("source_type") == source).Text("severity");
+            string level = fixedHigh ? "high" : "medium";
+            Assert.Equal((fixedHigh, level, level, level, level, "high"),
+                (profile["severity_chosen"]!.GetValue<bool>(), profile.Text("severity"), Severity("helper.exe", "inventory"),
+                 Severity("single.exe", "process"), Severity("twice.exe", "process"), Severity("repeat.exe", "process")));
+        }
+        async Task Edit(object change)
+        {
+            using var response = await admin.Client.PutAsync($"{CategoriesRoute}/unsigned_user", JsonBody(change), ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await Check(false);
+        if (explicitHigh)
+        {
+            await Edit(new { severity = "high" });
+            await Check(true);
+        }
+        if (patternsOnlyEdit)
+        {
+            await Edit(new { patterns = new[] { @"*\AppData\*", @"*\Temp\*.exe", "local-extra.exe" } });
+            await Check(explicitHigh);
+        }
+        var selected = JsonNode.Parse((string)(await Ws.Scalar(db, state, ct))!)!.AsObject();
+        Assert.Equal(explicitHigh, selected["severity_chosen"]!.GetValue<bool>());
+        Assert.Equal("high", selected.Text("severity"));
+        Assert.Equal(1L + (explicitHigh ? 1 : 0) + (patternsOnlyEdit ? 1 : 0), selected["version"]!.GetValue<long>());
+        var rollback = Path.ChangeExtension(migration, ".rollback.sql");
+        if (explicitHigh)
+        {
+            const string snapshot = """
+                select jsonb_build_object(
+                    'schema', (select jsonb_agg(m order by version) from schema_migrations m where version>=760),
+                    'categories', (select jsonb_agg(c order by category_id) from workstation_unwanted_software_categories625 c),
+                    'originals', (select jsonb_agg(o order by category_id) from workstation_software_originals761 o),
+                    'restore', (select jsonb_agg(r order by category_id) from workstation_software_names_restore761 r),
+                    'access', (select jsonb_agg(jsonb_build_array(t.oid,t.relowner,t.relacl,a.attname,a.attacl)
+                                                order by t.oid,a.attnum)
+                        from pg_class t join pg_attribute a on a.attrelid=t.oid
+                        where t.oid in ('public.workstation_unwanted_software_categories625'::regclass,
+                                        'public.workstation_software_originals761'::regclass,
+                                        'public.workstation_software_names_restore761'::regclass)
+                          and a.attnum>0 and not a.attisdropped))::text
+                """;
+            var before = Assert.IsType<string>(await Ws.Scalar(db, snapshot, ct));
+            await fixture.AssertNoSqlErrorsAsync(ct);
+            await using (var attempt = await fixture.Pg.OpenAsync(ct))
+            {
+                var sql = await File.ReadAllTextAsync(rollback, ct);
+                var error = await Assert.ThrowsAsync<PostgresException>(() => PostCollectionPostgres.Sql(attempt, sql, ct));
+                Assert.Equal("55000", error.SqlState);
+                Assert.Equal("workstation_software_categories761_rollback_explicit_high", error.MessageText);
+                await PostCollectionPostgres.Sql(attempt, "rollback", ct);
+            }
+            await using (var fresh = await fixture.Pg.OpenAsync(ct))
+            {
+                await using var tx = await fresh.BeginTransactionAsync(ct);
+                Assert.Equal(before, await Ws.Scalar(fresh, snapshot, ct));
+                Assert.Equal(true, await Ws.Scalar(fresh, """
+                    select (select max(version) from schema_migrations)=761
+                        and exists(select from schema_migrations where version=761 and name='workstation_software_categories')
+                        and has_column_privilege('adlog_user','public.workstation_software_originals761','deleted_at','UPDATE')
+                        and not has_column_privilege('adlog_user','public.workstation_software_originals761','patterns','UPDATE')
+                        and not has_table_privilege('adlog_user','public.workstation_software_names_restore761','SELECT')
+                    """, ct));
+                await tx.CommitAsync(ct);
+            }
+            await Check(true);
+            return;
+        }
+        await fixture.Pg.ApplyFileAsync(rollback, null, ct);
+        var legacy = JsonNode.Parse((string)(await Ws.Scalar(db, state, ct))!)!.AsObject();
+        Assert.Equal("high", legacy.Text("severity"));
+        Assert.False(legacy.ContainsKey("severity_chosen"));
+        Assert.False(legacy.ContainsKey("version"));
+        Assert.True(JsonNode.DeepEquals(selected["patterns"], legacy["patterns"]));
+        await Check(false);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await Check(false);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Exception_in_another_domain_advances_only_the_stored_category_version()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var domain = (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", ct))!;
+        var other = (long)(await Ws.Scalar(db, """
+            insert into domains(forest_id,fqdn) select forest_id,'other.example.test' from domains where id=@p0 returning id
+            """, ct, domain))!;
+        var visible = await CategoryStation(db, domain, "first.example.test", "a", ct);
+        var hidden = await CategoryStation(db, other, "second.other.example.test", "b", ct);
+        var facts = WorkstationWorkspaceTests.AuthorizedFacts(
+            JsonSerializer.Serialize(new { kind = "domain", ids = new[] { domain } }), journal: false);
+        await using var connections = await Connections.CreateAsync(fixture, db, ct);
+        await using var reader = await ReportFixture.Start(facts, workstationRoutes: true, connections: connections);
+        await using var admin = await ReportFixture.Start(AdminFacts(), workstationRoutes: true, connections: connections);
+        admin.Auth.Role = "admin";
+
+        async Task<long> Version() => (long)(await Ws.Scalar(db, """
+            select version from workstation_unwanted_software_categories625 where category_id='ai'
+            """, ct))!;
+        async Task<JsonArray> Categories()
+        {
+            // No domain filter: the viewer's actual grant must hide the second station.
+            var report = await Controls(reader, ct);
+            var row = Assert.Single(report["fleet_posture"]!.AsArray())!;
+            Assert.Equal(visible.Server, row["server_id"]!.GetValue<long>());
+            var categories = report["unwanted_categories"]!.AsArray();
+            var ai = Assert.Single(categories.OfType<JsonObject>(), c => c.Text("category_id") == "ai");
+            Assert.Empty(ai["exceptions"]!.AsArray());
+            return categories;
+        }
+
+        var before = await Categories();
+        long version = await Version();
+        using var added = await admin.Client.PostAsync(ExceptionsRoute, JsonBody(new
+        {
+            station_key = hidden.Agent.ToString("D"), category_id = "ai", pattern = "Cursor", reason = "Approved IDE"
+        }), ct);
+        Assert.Equal(HttpStatusCode.Created, added.StatusCode);
+        string id = (await ReportFixture.Body(added)).Text("exception_id")!;
+        Assert.Equal(version + 1, await Version());
+        var during = await Categories();
+        using var removed = await admin.Client.DeleteAsync($"{ExceptionsRoute}/{id}", ct);
+        Assert.Equal(HttpStatusCode.OK, removed.StatusCode);
+        Assert.Equal(version + 2, await Version());
+        var after = await Categories();
+        Assert.Equal(before.ToJsonString(), during.ToJsonString());
+        Assert.Equal(before.ToJsonString(), after.ToJsonString());
+        Assert.All(before.OfType<JsonObject>(), c => Assert.False(c.ContainsKey("version")));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
     [Fact]
     public async Task Controls_api_enforces_rbac_folder_limits_policy_delivery_and_aggregates_posture()
     {
@@ -856,8 +1142,18 @@ public sealed class WorkstationsV2ControlsPostgresTests
         var categories = controls["unwanted_categories"]!.AsArray().OfType<JsonObject>().ToArray();
         Assert.Equal(7, categories.Length);
         var aiCat = categories.Single(c => c.Text("category_id") == "ai");
+        Assert.Equal("AI programs", aiCat.Text("display_name_en"));
+        Assert.False(aiCat.ContainsKey("version"));
+        Assert.Equal(3L, await Ws.Scalar(owner, """
+            select version from public.workstation_unwanted_software_categories625 where category_id='ai'
+            """, ct));
+        Assert.True(aiCat["severity_chosen"]!.GetValue<bool>());
+        Assert.True(aiCat["built_in"]!.GetValue<bool>());
         Assert.Equal(1, aiCat.Number("hit_count"));
         var unsignedCat = categories.Single(c => c.Text("category_id") == "unsigned_user");
+        Assert.Equal("Programs in user folders", unsignedCat.Text("display_name_en"));
+        Assert.Equal("medium", unsignedCat.Text("severity"));
+        Assert.False(unsignedCat["severity_chosen"]!.GetValue<bool>());
         Assert.Equal(1, unsignedCat.Number("hit_count"));
 
         var folderAudits = controls["folder_audits"]!.AsObject();
@@ -880,6 +1176,54 @@ public sealed class WorkstationsV2ControlsPostgresTests
 
         // 4. Delete exception & revoke all folder audit targets -> verify removal from CheckIn policy + audit log
         Assert.Equal(HttpStatusCode.OK, (await host.Client.DeleteAsync($"{ExceptionsRoute}/{exceptionId}", ct)).StatusCode);
+        Assert.Equal(4L, await Ws.Scalar(owner, """
+            select version from public.workstation_unwanted_software_categories625 where category_id='ai'
+            """, ct));
+
+        await Ws.Exec(owner, """
+            insert into public.event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,actor,method,outcome,fields)
+            select id,@p0 - age * interval '1 second',4688,@p1,@p2,'alice.admin',@p3::jsonb,'{}',
+                jsonb_build_object('NewProcessName','C:\Users\alice\AppData\Local\launch.exe','ProcessSignatureStatus',signature)
+            from (values (625094,1,'signed'),(625095,2,'unsigned')) as launches(id,age,signature)
+            """, ct, now.AddMinutes(-2).UtcDateTime, domainId, hostName, hotMethodSecurity);
+        var automatic = await ReadControls();
+        Assert.Contains(automatic["fleet_software"]!.AsArray().OfType<JsonObject>(),
+            h => h.Text("name") == "launch.exe" && h.Text("severity") == "high");
+        using var choose = await host.Client.PutAsync($"{CategoriesRoute}/unsigned_user", JsonBody(new { severity = "low" }), ct);
+        Assert.Equal(HttpStatusCode.OK, choose.StatusCode);
+        using var toggle = await host.Client.PutAsync($"{CategoriesRoute}/unsigned_user", JsonBody(new { enabled = true }), ct);
+        Assert.Equal(HttpStatusCode.OK, toggle.StatusCode);
+        var chosen = await ReadControls();
+        var profile = Assert.Single(chosen["unwanted_categories"]!.AsArray().OfType<JsonObject>(),
+            c => c.Text("category_id") == "unsigned_user");
+        Assert.True(profile["severity_chosen"]!.GetValue<bool>());
+        Assert.Equal("low", profile.Text("severity"));
+        var profileHits = chosen["fleet_software"]!.AsArray().OfType<JsonObject>()
+            .Where(h => h.Text("category_id") == "unsigned_user").ToList();
+        Assert.Contains(profileHits, h => h.Text("name") == "helper.exe");
+        Assert.Single(profileHits, h => h.Text("name") == "launch.exe");
+        Assert.All(profileHits, h => Assert.Equal("low", h.Text("severity")));
+
+        await Ws.Exec(owner, """
+            insert into public.workstation_unwanted_software_categories625
+                (category_id,display_name_en,display_name_ru,severity,patterns,sort_order)
+            values ('local','Local','Локальные','high','["helper.exe","launch.exe"]',8)
+            """, ct);
+        var specific = await ReadControls();
+        Assert.Contains(specific["unwanted_categories"]!.AsArray().OfType<JsonObject>(),
+            c => c.Text("category_id") == "local" && !c["built_in"]!.GetValue<bool>());
+        Assert.Contains(specific["software_inventory"]!.AsArray().OfType<JsonObject>(),
+            r => r.Text("name") == "helper.exe" && r.Text("category_id") == "local");
+        foreach (string name in new[] { "helper.exe", "launch.exe" })
+            Assert.Equal("local", Assert.Single(specific["fleet_software"]!.AsArray().OfType<JsonObject>(),
+                h => h.Text("name") == name).Text("category_id"));
+
+        await Ws.Exec(owner, "delete from public.workstation_unwanted_software_categories625", ct);
+        var withoutCategories = await ReadControls();
+        Assert.Empty(withoutCategories["unwanted_categories"]!.AsArray());
+        Assert.Empty(withoutCategories["fleet_software"]!.AsArray());
+        Assert.NotEmpty(withoutCategories["software_inventory"]!.AsArray());
+
         var primaryId = Guid.Parse(primaryTargetId);
         await Ws.Exec(owner, """
             update public.workstation_folder_audit_targets625
