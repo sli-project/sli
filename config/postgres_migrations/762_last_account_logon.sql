@@ -27,8 +27,13 @@ grant select on public.last_account_logon762 to adlog_user;
 -- the authorized directory snapshot, which may arrive after the event.
 create function public.account_sid762(actor text) returns text
 language plpgsql immutable strict as $$
-declare sid text := lower(btrim(actor,U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') collate "C");
+declare sid text collate "C" := lower(actor collate "C");
 begin
+    -- A canonical SID cannot start or end in whitespace. Avoid constructing
+    -- the multibyte trim set on every distinct identity in a batch.
+    if not starts_with(sid,'s-') or right(sid,1) not between '0' and '9' then
+        sid := btrim(sid,U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000');
+    end if;
     if sid collate "C" ~ '^s-1-5-21-((0|[1-9][0-9]{0,9})-){3}[1-9][0-9]{0,9}$' then
         if 4294967295 >= all(string_to_array(substr(sid,10),'-')::bigint[]) then return sid; end if;
     end if;
@@ -38,8 +43,11 @@ revoke all on function public.account_sid762(text) from public;
 
 create function public.account_logon_type762(method jsonb) returns boolean
 language sql immutable as $$
-    select btrim(method->>'LogonType',U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') collate "C"
-        in ('2','3','4','7','8','10','11')
+    -- Most events already contain the exact Windows value. Preserve the
+    -- whitespace rules for older senders without trimming the entire feed.
+    select case when (method->>'LogonType') collate "C" in ('2','3','4','7','8','10','11') then true
+        else btrim(method->>'LogonType',U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') collate "C"
+            in ('2','3','4','7','8','10','11') end
 $$;
 revoke all on function public.account_logon_type762(jsonb) from public;
 

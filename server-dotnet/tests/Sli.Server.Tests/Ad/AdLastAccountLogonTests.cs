@@ -52,6 +52,25 @@ public sealed class AdLastAccountLogonTests(ITestOutputHelper output)
         Assert.Single(await AdLastAccountLogon.ReadAsync(db, [(71,Sid,true)], [71], Ct)).Value;
 
     [Fact]
+    public async Task Canonical_and_padded_logons_use_the_same_validation_and_upper_bounds()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await Seed(db);
+        await Write(db, Event(1, "3", Prefix+"4294967295"), Event(2, " 3", "\u3000"+Prefix+"4294967295"),
+            Event(3, "11\u00a0", Prefix+"4294967295\u2009"), Event(4, "3", Prefix+"4294967296"),
+            Event(5, "03", Prefix+"4294967295"), Event(6, "3", Prefix+"0001"),
+            Event(7, "3", "S-1-5-21-4294967296-1-2-3"), Event(8, "3", Prefix+"0"));
+        await using var query = new NpgsqlCommand("select sid,last_seen_utc from last_account_logon762", db);
+        await using var rows = await query.ExecuteReaderAsync(Ct);
+        Assert.True(await rows.ReadAsync(Ct));
+        Assert.Equal((Prefix+"4294967295").ToLowerInvariant(), rows.GetString(0));
+        Assert.Equal(At.AddSeconds(3), rows.GetDateTime(1));
+        Assert.False(await rows.ReadAsync(Ct));
+    }
+
+    [Fact]
     public async Task Only_own_successes_advance_unique_authorized_users_on_current_DCs()
     {
         await using var fixture = new SqlPostgresFixture();
