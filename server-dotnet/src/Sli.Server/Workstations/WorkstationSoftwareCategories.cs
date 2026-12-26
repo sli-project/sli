@@ -290,6 +290,9 @@ internal sealed class WorkstationSoftwareCategories(
         var (stations, incomplete) = await PreviewStationsAsync();
         var rows = await ReadCategoriesAsync();
         await LoadExceptionsAsync(rows);
+        string id = context.Request.RouteValues["categoryId"]?.ToString() ?? "";
+        var selected = rows.SingleOrDefault(category => category.Text("category_id") == id)
+            ?? throw new WorkstationException("unwanted_category_not_found", 404);
         // The editor accepts a retained agent key, but report matching uses the current station ID.
         // Keep authorization and unresolved exceptions ahead of an indeterminate impact.
         var agentAliases = stations.Select(s => s.Text("agent_key")).Where(key => key is not null)
@@ -297,9 +300,6 @@ internal sealed class WorkstationSoftwareCategories(
         if (incomplete || stations.Count == 0 || rows.SelectMany(row => row["exceptions"]!.AsArray())
             .Any(exception => agentAliases.Contains(exception!.Text("station_key"))))
             throw new WorkstationException("category_impact_unavailable", 503);
-        string id = context.Request.RouteValues["categoryId"]?.ToString() ?? "";
-        var selected = rows.SingleOrDefault(category => category.Text("category_id") == id)
-            ?? throw new WorkstationException("unwanted_category_not_found", 404);
         long losing = await WorkstationControlsReader.DeletionImpactAsync(db, tx, stations, rows, id, from, to, access, ct);
         return (200, new JsonObject
         {

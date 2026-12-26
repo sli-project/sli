@@ -348,6 +348,35 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
     }
 
     [Fact]
+    public async Task Delete_preview_checks_visibility_then_existence_before_impact()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var all = await Host(fixture);
+        const string missing = Categories + "/1/delete-preview";
+        const string existing = Categories + "/ai/delete-preview";
+        async Task Refuses(HttpClient client, string route, HttpStatusCode status, string code)
+        {
+            Assert.Single(await Send(client, HttpMethod.Get, route, status, error: code));
+        }
+
+        await Refuses(all.Client, missing, NotFound, "unwanted_category_not_found");
+        await Refuses(all.Client, existing, ServiceUnavailable, "category_impact_unavailable");
+        await using var noJournal = await Host(fixture, WorkstationWorkspaceTests.AuthorizedFacts(journal: false) with { Role = "admin" });
+        foreach (string route in new[] { existing, missing })
+            await Refuses(noJournal.Client, route, Forbidden, "insufficient_permissions");
+
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        await Ws.Exec(db, """
+            insert into workstation_unwanted_software_exceptions625(exception_id,station_key,category_id,pattern,reason,created_by)
+            values(gen_random_uuid(),'unresolved-preview-station','ai','Cursor','Synthetic','test')
+            """, Ct);
+        foreach (string route in new[] { existing, missing })
+            await Refuses(all.Client, route, Conflict, "category_exceptions_unavailable");
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Fact]
     public async Task Delete_preview_withholds_totals_for_missing_input_or_permissions()
     {
         await using var fixture = new SqlPostgresFixture();
@@ -405,6 +434,8 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         await Send(all.Client, HttpMethod.Post, Exceptions, Created,
             new { category_id = "ai", station_key = other.Id, pattern = "Cursor", reason = "Approved" });
         await Reject(restricted.Client, Forbidden, "insufficient_permissions");
+        Assert.Single(await Send(restricted.Client, HttpMethod.Get, Categories + "/1/delete-preview", Forbidden,
+            error: "insufficient_permissions"));
         Assert.Equal(1L, (await Send(all.Client, HttpMethod.Get, preview, OK)).Number("programs_losing_unwanted"));
         await Ws.Exec(db, """
             select create_event_storage_partitions(current_date-1,current_date+1);
