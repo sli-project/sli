@@ -403,12 +403,17 @@ public sealed class DcHistoryScheduleTests
         internal int Old = 100;
         internal int Fresh;
         internal int HistoryReads;
+        internal Action? OnHistoryRead;
         internal DateTimeOffset FreshAt = Helpers.Now;
 
         public SourceBatch Read(string channel, ChannelProgress progress, int limit)
         {
             bool history = progress.BeforeUtc is not null;
-            if (history) HistoryReads++;
+            if (history)
+            {
+                HistoryReads++;
+                OnHistoryRead?.Invoke();
+            }
             long last = progress.RecordId ?? 0;
             int count = (int)Math.Clamp((history ? Old : Fresh) - last, 0, limit);
             string stamp = Iso8601.Format(history ? Helpers.Now.AddHours(-2) : FreshAt);
@@ -436,6 +441,7 @@ public sealed class DcHistoryScheduleTests
             ? new CapturedPosition(value.Generation, value.CursorAfter) : null;
         public SignedPacket Capture(IPacketSigner signer, string agentId, Sample sample, DateTimeOffset now)
         {
+            OnCapture?.Invoke();
             long sequence = (_last.GetValueOrDefault(sample.ModuleId)?.Sequence ?? 0) + 1;
             var packet = Packets.Make(signer, agentId, sequence, sample, now,
                 () => new Guid(++_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1));
@@ -443,6 +449,7 @@ public sealed class DcHistoryScheduleTests
             _pending.Add(packet);
             return packet;
         }
+        internal Action? OnCapture;
         internal Action? OnPending;
         internal Action? OnPrepare;
         internal Action? OnAcknowledge;
@@ -525,6 +532,464 @@ public sealed class DcHistoryScheduleTests
         TimeSpan fileAuditTime = default, CancellationToken token = default, TimeSpan lateBy = default) =>
         DcHistorySchedule.DeliverAsync(delivery ?? _delivery, policy, _attempts, _clock.Now, _clock, token,
             last: _last, fileAuditTime: fileAuditTime, lateBy: lateBy);
+
+    [Fact]
+    public Task LiveDeadlineWithoutHistory() => CheckLiveDeadline(history: false);
+
+    [Fact]
+    public Task LiveDeadlineWithHeldHistory() => CheckLiveDeadline(history: true);
+
+    private (int Count, bool Immediate, bool Complete, bool Wait) Turn(DcHistorySchedule.HistoryRead reader,
+        AgentPolicy policy, IEventLogSource source, CancellationToken token = default, long? started = null, Action? beforeSchedule = null)
+    {
+        reader.Reconcile(policy, _queue, Helpers.AgentId, Helpers.HostId);
+        int captured = 0;
+        var module = new AdDcModule(Helpers.HostId, AdDcConfig.ParseHistory(policy.AdDcHistory, Catalog),
+            source, Catalog, history: true);
+        var (complete, wait) = DcHistorySchedule.Capture(DcHistorySchedule.Budget(policy, _queue), module,
+            _queue, _queue, Helpers.AgentId, _queue.Captured, _clock, started ?? _clock.GetTimestamp(), token,
+            ref captured, reader);
+        beforeSchedule?.Invoke();
+        var immediate = DcHistorySchedule.ContinueImmediately(policy, true, _attempts.Count, wait, false,
+            complete, false, _queue.Pending(), reader);
+        return (captured, immediate, complete, wait);
+    }
+
+    private sealed class Barrier
+    {
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal void Hold()
+        {
+            Entered.TrySetResult();
+            Release.Task.GetAwaiter().GetResult();
+        }
+    }
+
+    private async Task CheckLiveDeadline(bool history)
+    {
+        var policy = Policy(history: history, interval: 60);
+        var interval = TimeSpan.FromSeconds(policy.Control.IntervalSeconds);
+        var due = Helpers.Now + interval;
+        _reader.FreshAt = due.AddSeconds(-1);
+        var barrier = new Barrier();
+        var source = new Source { Old = 0, OnHistoryRead = barrier.Hold };
+        using var reader = new DcHistorySchedule.HistoryRead();
+        TimeSpan? observed = null, delivered = null;
+        try
+        {
+            // The real delivery, collection and delay decisions. History stays held past the second delivery.
+            for (int turn = 0; turn < 8; turn++)
+            {
+                await Deliver(policy);
+                if (_transport.Posted.Contains((Live, 2L)))
+                {
+                    delivered = _clock.Now - Helpers.Now;
+                    break;
+                }
+                if (_last.At is null || _clock.Now - _last.At.Value >= interval)
+                {
+                    if (_clock.Now >= _reader.FreshAt) _reader.Fresh = 1;
+                    var packet = ObserveLive(policy);
+                    if (packet.Envelope.RecordCount == 1) observed = _clock.Now - Helpers.Now;
+                    _last = new(_clock.Now, policy.Revision, DcHistorySchedule.CapturePolicy(policy), false);
+                }
+                bool immediate = policy.AdDcHistory is null
+                    ? DcHistorySchedule.ContinueImmediately(policy, true, _attempts.Count, false, false, false, false, _queue.Pending())
+                    : Turn(reader, policy, source).Immediate;
+                if (history && turn == 0)
+                {
+                    Assert.NotNull(reader.Completion);
+                    await Task.WhenAny(reader.Completion, barrier.Entered.Task);
+                    Assert.True(barrier.Entered.Task.IsCompleted);
+                }
+                if (!immediate)
+                    _clock.Now += WorkerDelay.Calculate(policy.Control.IntervalSeconds, 0, null, TimeSpan.Zero, TimeSpan.Zero);
+            }
+            Assert.Equal(history ? 1 : 0, source.HistoryReads);
+            Assert.Equal(history, reader.Completion is { IsCompleted: false });
+            Assert.Equal([1L, 2L], _transport.Posted.Where(p => p.Module == Live).Select(p => p.Sequence));
+            Assert.Equal(interval, observed);
+            Assert.Equal(interval, delivered);
+            Assert.Null(_queue.Captured(History));
+        }
+        finally
+        {
+            _clock.Now = due.AddSeconds(30);
+            barrier.Release.TrySetResult();
+        }
+        if (history)
+        {
+            await reader.Completion!;
+            Assert.Null(_queue.Captured(History));
+            Assert.Equal(1, Turn(reader, policy, source).Count);
+        }
+    }
+
+    [Fact]
+    public async Task CancelDuringHeldHistoryMustNotCommitLateSample()
+    {
+        using var stop = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _reader.OnHistoryRead = () =>
+        {
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+        };
+        var policy = Policy();
+        var module = new AdDcModule(Helpers.HostId, AdDcConfig.ParseHistory(policy.AdDcHistory, Catalog),
+            _reader, Catalog, history: true);
+        int captured = 0;
+        var capture = Task.Run(() => DcHistorySchedule.Capture(DcHistorySchedule.Budget(policy, _queue), module,
+            _queue, _queue, Helpers.AgentId, _queue.Captured, _clock, _clock.GetTimestamp(), stop.Token, ref captured));
+        bool runningAfterStop;
+        try
+        {
+            await Task.WhenAny(capture, entered.Task);
+            stop.Cancel();
+            runningAfterStop = !capture.IsCompleted;
+        }
+        finally
+        {
+            release.TrySetResult();
+            try { await capture; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+        Assert.True(entered.Task.IsCompleted);
+        Assert.True(captured == 0 && _queue.Captured(History) is null && _queue.Pending().Count == 0,
+            $"Running after stop {runningAfterStop}, captures {captured}, pending {_queue.Pending().Count}");
+    }
+
+    [Fact]
+    public async Task RetiredReadCannotCommitAfterReplacementOrRemoval()
+    {
+        using var reader = new DcHistorySchedule.HistoryRead();
+        Assert.Equal(1, Capture(Policy(batch: 1)).Count);
+        var packet = Assert.Single(_queue.Pending());
+        var position = _queue.Captured(History);
+        var policy = Policy(batch: 2);
+        var barrier = new Barrier();
+        var source = new Source { OnHistoryRead = barrier.Hold };
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        var old = reader.Completion!;
+        try
+        {
+            await Task.WhenAny(old, barrier.Entered.Task);
+            Assert.True(barrier.Entered.Task.IsCompleted);
+            var replacement = policy with { Revision = policy.Revision + 1 };
+            Assert.Equal(0, Turn(reader, replacement, source).Count);
+            reader.Reconcile(Policy(history: false), _queue, Helpers.AgentId, Helpers.HostId);
+            // Reapplying the previous assignment cannot revive its old operation.
+            Assert.Equal(0, Turn(reader, policy, source).Count);
+            Assert.Same(old, reader.Completion);
+            Assert.Equal(1, source.HistoryReads);
+        }
+        finally { barrier.Release.TrySetResult(); }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => old);
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        Assert.NotSame(old, reader.Completion);
+        await reader.Completion!;
+        Assert.Equal(position, _queue.Captured(History));
+        Assert.Same(packet, Assert.Single(_queue.Pending()));
+        Assert.Equal(1, Turn(reader, policy, source).Count);
+        Assert.Equal([1L, 2L], _queue.Pending().Select(p => p.Envelope.Sequence));
+        Assert.Equal(position!.CursorAfter, _queue.Pending()[1].Envelope.CursorBefore);
+    }
+
+    [Fact]
+    public async Task StopWaitsForRetiringSourceAndPreservesQueuedProgress()
+    {
+        using var stop = new CancellationTokenSource();
+        var barrier = new Barrier();
+        var source = new Source { OnHistoryRead = barrier.Hold };
+        using var reader = new DcHistorySchedule.HistoryRead();
+        var live = ObserveLive(Policy());
+        Assert.Equal(0, Turn(reader, Policy(), source, stop.Token).Count);
+        var operation = reader.Completion!;
+        Task? shutdown = null;
+        try
+        {
+            await Task.WhenAny(operation, barrier.Entered.Task);
+            Assert.True(barrier.Entered.Task.IsCompleted);
+            stop.Cancel();
+            Assert.False(operation.IsCompleted);
+            Assert.ThrowsAny<OperationCanceledException>(() => Turn(reader, Policy(), source, stop.Token));
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            shutdown = Task.Run(() => { started.SetResult(); reader.Dispose(); });
+            await started.Task;
+            Assert.False(shutdown.IsCompleted);
+        }
+        finally
+        {
+            barrier.Release.TrySetResult();
+            if (shutdown is not null) await shutdown;
+        }
+        Assert.True(operation.IsCanceled);
+        Assert.Null(reader.Completion);
+        Assert.Null(_queue.Captured(History));
+        Assert.Same(live, Assert.Single(_queue.Pending()));
+    }
+
+    [Fact]
+    public async Task CompletedReadRechecksCursorAndTurnBudgetBeforeCommit()
+    {
+        using var reader = new DcHistorySchedule.HistoryRead();
+        var policy = Policy(batch: 1);
+        var source = new Source();
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        await reader.Completion!;
+        // Simulate a recovered queue checkpoint in the foreground.
+        Assert.Equal(1, Capture(policy).Count);
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        var position = _queue.Captured(History);
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        await reader.Completion!;
+        Assert.Equal(2, source.HistoryReads);
+        long start = _clock.GetTimestamp();
+        _clock.Now += CaptureRunner.WallBudget;
+        Assert.Equal(0, Turn(reader, policy, source, started: start).Count);
+        Assert.Empty(_queue.Pending());
+        Assert.Equal(1, Turn(reader, policy, source).Count);
+        var next = Assert.Single(_queue.Pending());
+        Assert.Equal(position!.CursorAfter, next.Envelope.CursorBefore);
+        Assert.Equal(2L, next.Envelope.Sequence);
+        Assert.Equal(2L, next.Payload["records"]![0]!["record_id"]!.GetValue<long>());
+    }
+
+    private sealed class DamagedHistory(int valid) : IEventLogSource
+    {
+        internal readonly List<string> Attempts = [];
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit)
+        {
+            Attempts.Add($"{progress.Bookmark ?? "start"}/{limit}");
+            var good = new Source { Old = valid }.Read(channel, progress with { RecordId = null }, valid);
+            EventRow[] rows = [new("<", "opaque-A"), new("<", "opaque-B"), .. good.Rows];
+            int offset = progress.Bookmark is null ? 0 : Array.FindIndex(rows, row => row.Bookmark == progress.Bookmark) + 1;
+            return new SourceBatch(rows.Skip(offset).Take(limit).ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task RejectedHistoryCaptureDiscardsTheUnsavedBookmark()
+    {
+        var policy = Policy(batch: 2);
+        var rows = new DamagedHistory(2);
+        using var reader = new DcHistorySchedule.HistoryRead();
+        Assert.Equal(0, Turn(reader, policy, rows).Count);
+        await reader.Completion!;
+        _queue.OnCapture = () => throw new InvalidOperationException("synthetic rejection");
+        Assert.Throws<InvalidOperationException>(() => Turn(reader, policy, rows));
+        Assert.Null(reader.Completion);
+        Assert.Null(_queue.Captured(History));
+        Assert.Empty(_queue.Pending());
+        _queue.OnCapture = null;
+        Assert.Equal(0, Turn(reader, policy, rows).Count);
+        await reader.Completion!;
+        Assert.Equal(2, rows.Attempts.Count);
+        Assert.Equal(rows.Attempts[0], rows.Attempts[1]);
+        Assert.Equal(1, Turn(reader, policy, rows).Count);
+        await reader.Completion!;
+        Assert.Equal("opaque-B/1", rows.Attempts[2]);
+        Assert.Equal(1L, Assert.Single(_queue.Pending()).Envelope.Sequence);
+    }
+
+    [Fact]
+    public Task DamagedHistoryThenOneValidRecord() => CheckDamagedHistory(1);
+
+    [Fact]
+    public Task DamagedHistoryThenTwoValidRecords() => CheckDamagedHistory(2);
+
+    private async Task CheckDamagedHistory(int valid)
+    {
+        var policy = Policy(batch: 2);
+        var referenceRows = new DamagedHistory(valid);
+        var module = new AdDcModule(Helpers.HostId, AdDcConfig.ParseHistory(policy.AdDcHistory, Catalog),
+            referenceRows, Catalog, history: true);
+        var reference = new List<string>();
+        CapturedPosition? previous = null;
+        static string Describe(JsonObject payload, Cursor after)
+        {
+            var records = string.Join(",", payload["records"]!.AsArray().Select(row => row!["record_id"]!.ToString()));
+            int markers = payload["context"]!["ad_dc"]!["malformed_records"]?.AsArray().Count ?? 0;
+            return $"[{records}] +{markers}" + (DcCursor.Parse(after).Progress["Security"].Complete == true ? " end" : "");
+        }
+
+        for (int i = 0; i < 6; i++)
+        {
+            var sample = module.Collect(previous, _clock.Now).Sample;
+            if (sample is null) break;
+            reference.Add(Describe(sample.Payload, sample.CursorAfter));
+            previous = new CapturedPosition(sample.Generation, sample.CursorAfter);
+        }
+
+        var asynchronous = new DamagedHistory(valid);
+        var actual = new List<string>();
+        using var reader = new DcHistorySchedule.HistoryRead();
+        bool complete = false;
+        var validIds = new List<long>();
+        var markersSent = 0;
+        var markerSlots = 0;
+        var endings = 0;
+        long? start = null;
+        for (int cycle = 0; cycle < 7 && !complete; cycle++)
+        {
+            await Deliver(policy);
+            var turn = Turn(reader, policy, asynchronous);
+            complete = turn.Complete;
+            foreach (var packet in _queue.Pending())
+            {
+                var envelope = packet.Envelope;
+                var records = packet.Payload["records"]!.AsArray();
+                var markers = packet.Payload["context"]!["ad_dc"]!["malformed_records"]?.AsArray();
+                var progress = DcCursor.Parse(envelope.CursorAfter).Progress["Security"];
+                Assert.Equal(0, endings);
+                Assert.True(records.Count + envelope.FilteredCount <= policy.Control.BatchSize);
+                Assert.Equal((long)(markers?.Count ?? 0), envelope.FilteredCount);
+                if (markers is not null)
+                    Assert.All(markers, marker => Assert.Null(marker!["record_id"]));
+                if (progress.Complete == true)
+                {
+                    endings++;
+                    Assert.Empty(records);
+                    Assert.Equal(0L, envelope.FilteredCount);
+                }
+                if (progress.RecordId is long last && (start is null || last > start))
+                {
+                    // Every advance must come from a genuine fixture event. The server
+                    // only permits markers on advancing packets within the batch limit.
+                    Assert.Equal(records.Last()!["record_id"]!.GetValue<long>(), last);
+                    markerSlots += policy.Control.BatchSize - records.Count;
+                }
+                else Assert.Equal(0L, envelope.FilteredCount);
+                start = progress.RecordId;
+                validIds.AddRange(records.Select(row => row!["record_id"]!.GetValue<long>()));
+                markersSent += markers?.Count ?? 0;
+                actual.Add(Describe(packet.Payload, envelope.CursorAfter));
+            }
+            if (reader.Completion is { } work) await work;
+        }
+        Assert.True(complete && reference.SequenceEqual(actual) && referenceRows.Attempts.SequenceEqual(asynchronous.Attempts),
+            $"Serial reads {string.Join(", ", referenceRows.Attempts)} => {string.Join(", ", reference)}. " +
+            $"Cycle reads {string.Join(", ", asynchronous.Attempts)} => {string.Join(", ", actual)}, complete={complete}.");
+        Assert.Equal(Enumerable.Range(1, actual.Count).Select(n => (long)n), _transport.Posted.Select(p => p.Sequence));
+        Assert.Equal(Enumerable.Range(1, valid).Select(n => (long)n), validIds);
+        Assert.Equal(1, endings);
+        Assert.Equal(Math.Min(2, markerSlots), markersSent);
+        if (valid == 1) Assert.True(markerSlots < 2, "A second marker needs another verified advance or a different contract.");
+        else Assert.Equal(2, markersSent);
+    }
+
+    [Fact]
+    public async Task ReplacedHistoryCannotCarryAnOpaqueBookmarkIntoANewAssignment()
+    {
+        var policy = Policy(batch: 2);
+        var damaged = new DamagedHistory(2);
+        using var reader = new DcHistorySchedule.HistoryRead();
+        Assert.Equal(0, Turn(reader, policy, damaged).Count);
+        await reader.Completion!;
+        Assert.Equal(1, Turn(reader, policy, damaged).Count);
+        await reader.Completion!;
+        var original = Assert.Single(_queue.Pending());
+        var next = policy with { Revision = policy.Revision + 1 };
+        var clean = new Source { Old = 1 };
+        Assert.Equal(0, Turn(reader, next, clean).Count);
+        Assert.Same(original, Assert.Single(_queue.Pending()));
+        await reader.Completion!;
+        Assert.Equal(1, Turn(reader, next, clean).Count);
+        var accepted = _queue.Pending()[1];
+        Assert.Equal(original.Envelope.CursorAfter, accepted.Envelope.CursorBefore);
+        Assert.Equal(1L, Assert.Single(accepted.Payload["records"]!.AsArray())!["record_id"]!.GetValue<long>());
+        Assert.Null(accepted.Payload["context"]!["ad_dc"]!["malformed_records"]);
+        Assert.Equal(1, clean.HistoryReads);
+    }
+
+    [Fact]
+    public async Task ReadyHistoryAtEndOfTurnDoesNotSleepOrSpinAfterCompletion()
+    {
+        using var reader = new DcHistorySchedule.HistoryRead();
+        var source = new Source { Old = 0 };
+        var policy = Policy();
+        var turn = Turn(reader, policy, source, beforeSchedule: () => reader.Completion!.GetAwaiter().GetResult());
+        Assert.Equal((0, true, false, false), turn);
+        Assert.Empty(_queue.Pending());
+        Assert.Equal(1, Turn(reader, policy, source).Count);
+        await reader.Completion!;
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        Assert.Equal((0, false, true, false), Turn(reader, policy, source));
+        Assert.Equal((0, false, true, false), Turn(reader, policy, source));
+        Assert.Null(reader.Completion);
+        Assert.Equal(1, source.HistoryReads);
+    }
+
+    [Fact]
+    public async Task IndependentReaderPreservesTheQuietSingleSlotAndNextLiveDelivery()
+    {
+        using var reader = new DcHistorySchedule.HistoryRead();
+        var source = new Source { Old = 1 };
+        var policy = Policy(rate: 1, interval: 180);
+        Assert.Equal(0, (await Deliver(policy)).Attempted);
+        ObserveLive(policy);
+        _last = new(_clock.Now, policy.Revision, DcHistorySchedule.CapturePolicy(policy), false);
+        Assert.True(Turn(reader, policy, source).Immediate);
+        await reader.Completion!;
+        _clock.Now += TimeSpan.FromMilliseconds(250);
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        Assert.Equal((1, false, false, false), Turn(reader, policy, source));
+        for (int i = 1; i <= 3; i++)
+        {
+            _clock.Now += WorkerDelay.Calculate(policy.Control.IntervalSeconds, 0, null, TimeSpan.Zero, TimeSpan.Zero);
+            if (i == 3) _reader.Fresh = 1;
+            // At 120.25 less than one minute remains before the next live observation.
+            Assert.Equal(i == 1 ? 1 : 0, (await Deliver(policy)).Attempted);
+            if (i == 3)
+            {
+                Assert.Equal(1, ObserveLive(policy).Envelope.RecordCount);
+                _last = new(_clock.Now, policy.Revision, DcHistorySchedule.CapturePolicy(policy), false);
+            }
+            if (reader.Completion is { } completion) await completion;
+            Assert.Equal(i == 3, Turn(reader, policy, source).Immediate);
+        }
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        Assert.Equal([(Live, 1L), (History, 1L), (Live, 2L)], _transport.Posted);
+        _clock.Now += WorkerDelay.Calculate(policy.Control.IntervalSeconds, 0, null, TimeSpan.Zero, TimeSpan.Zero);
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        Assert.Equal([(Live, 1L), (History, 1L), (Live, 2L), (History, 2L)], _transport.Posted);
+    }
+
+    [Fact]
+    public async Task ReadErrorIsReportedOnceThenHistoryRecoversAndCompletes()
+    {
+        using var reader = new DcHistorySchedule.HistoryRead();
+        var source = new Source { Old = 1, OnHistoryRead = () => throw new EventLogReadException() };
+        var policy = Policy(batch: 2);
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        await reader.Completion!;
+        Assert.Equal((1, false, false, true), Turn(reader, policy, source));
+        var gap = Assert.Single(_queue.Pending());
+        Assert.NotNull(gap.Payload["context"]?["ad_dc"]?["read_error"]);
+        Assert.Null(reader.Completion);
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        source.OnHistoryRead = null;
+        Assert.Equal(0, Turn(reader, policy, source).Count);
+        await reader.Completion!;
+        Assert.Equal(1, Turn(reader, policy, source).Count);
+        Assert.Equal(1, Assert.Single(_queue.Pending()).Envelope.RecordCount);
+        await reader.Completion!;
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        Assert.Equal(1, Turn(reader, policy, source).Count);
+        var end = Assert.Single(_queue.Pending());
+        Assert.Equal(0, end.Envelope.RecordCount);
+        Assert.Null(end.Payload["context"]?["ad_dc"]?["read_error"]);
+        await reader.Completion!;
+        Assert.Equal(1, (await Deliver(policy)).Attempted);
+        Assert.Equal((0, false, true, false), Turn(reader, policy, source));
+        Assert.Equal([1L, 2L, 3L], _transport.Posted.Select(p => p.Sequence));
+        Assert.Equal(3, source.HistoryReads);
+        Assert.Empty(_queue.Pending());
+        Assert.Null(reader.Completion);
+    }
 
     [Fact]
     public void ControlBatchOneBoundsHistoryCapture()

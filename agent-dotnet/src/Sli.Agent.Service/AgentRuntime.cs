@@ -73,6 +73,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private FileAuditManager? _fileAudit;
     private HashSet<Guid>? _backupKeys;
     internal TimeSpan FileAuditCycleTime { get; private set; }
+    private readonly DcHistorySchedule.HistoryRead _historyRead = new();
     private DcHistorySchedule.WakeBudget _historyWake;
     private DcHistorySchedule.WakeBudget _missedWake;
     internal TimeSpan DelayAfterCycle(int failures, string? errorCode) =>
@@ -316,6 +317,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             IntervalSeconds = policy.Control.IntervalSeconds;
             _queue!.MaxBytes = policy.Control.SpoolMaxBytes;
             var state = policy.Control.State;
+            _historyRead.Reconcile(policy, _queue, _identity.AgentId, sourceHostId);
             _snapshots ??= new SnapshotCapture(Path.Combine(_options.StateDir, "snapshots"), _files, snapshotReader ?? new DirectorySnapshotReader(), clock);
             if (state != "active") _snapshots.Cancel(clearFailures: true);
             var workstation = policy.Workstations is { } config ? WorkstationPolicy.Parse(config) : null;
@@ -736,8 +738,11 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     var historyModule = new AdDcModule(sourceHostId, AdDcConfig.ParseHistory(policy.AdDcHistory, _catalog), historySource!, _catalog, history: true);
                     try
                     {
+                        // Only independent readers may overlap. A single injected source is shared
+                        // with live capture and must remain serial.
+                        var isolated = ReferenceEquals(historySource, source) ? null : _historyRead;
                         (historyComplete, historyNeedsInterval) = DcHistorySchedule.Capture(historyBudget, historyModule,
-                            _queue, _identity.Signer, _identity.AgentId, Position, clock, historyStarted, cancellationToken, ref captured);
+                            _queue, _identity.Signer, _identity.AgentId, Position, clock, historyStarted, cancellationToken, ref captured, isolated);
                     }
                     catch (QueueFullException) { historyYielded = true; }
                     catch (Exception exception) when (Skip(exception, "agent_ad_dc_history_failed")) { historyNeedsInterval = true; }
@@ -916,7 +921,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                         || !pending.Any(packet => WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)));
                     ContinueImmediately = workstationCanContinue && _workstationCatchUpChannels.Count > 0
                         || DcHistorySchedule.ContinueImmediately(policy, eventActive, _attempts.Count, historyNeedsInterval,
-                            fileAuditDeferred, historyComplete, historyYielded, pending)
+                            fileAuditDeferred, historyComplete, historyYielded, pending, _historyRead)
                         || pending.Any(packet => policy.FileAuditActivity && !fileAuditDeferred && packet.Envelope.ModuleId == FileAuditModule.ModuleId
                         || softwareAssigned && WorkstationSoftware.IsPacket(packet.Envelope, packet.Payload)
                         // Empty observations stay on the normal collection interval.
@@ -1369,6 +1374,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
 
     public void Dispose()
     {
+        _historyRead.Dispose();
         StopHardwareRead();
         StopSoftwareRead();
         _snapshots?.Dispose();
@@ -1465,35 +1471,162 @@ internal static class DcHistorySchedule
         }
     }
 
+    // A single owner polls the result after a fresh check-in. Only the module and immutable
+    // starting position cross the thread boundary. Signing and durable progress stay in Capture.
+    internal sealed class HistoryRead : IDisposable
+    {
+        private sealed record Assignment(IPacketQueue Queue, string Agent, string Host, long Revision,
+            string CapturePolicy, string History);
+        private Assignment? _assignment;
+        // Opaque bookmarks without advancing record IDs are private to the module.
+        // Continue with that instance only after the queue confirms its next position.
+        private AdDcModule? _module;
+        private CapturedPosition? _position;
+        private CapturedPosition? _completedAt;
+        private bool _complete;
+        private Task<CollectResult>? _read;
+        private CancellationTokenSource? _stop;
+        internal Task? Completion => _read;
+
+        internal void Reconcile(AgentPolicy policy, IPacketQueue queue, string agentId, string hostId)
+        {
+            var current = policy.Control.State == "active" && policy.AdDc is not null && policy.AdDcHistory is not null
+                ? new Assignment(queue, agentId, hostId, policy.Revision, CapturePolicy(policy),
+                    CanonicalJson.Serialize(policy.AdDcHistory))
+                : null;
+            if (_assignment != current || _stop?.IsCancellationRequested == true) Invalidate();
+            _assignment = current;
+        }
+
+        private static Task<CollectResult> Start(AdDcModule module, CapturedPosition? position,
+            DateTimeOffset now, CancellationToken token) => Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            var result = module.Collect(position, now);
+            token.ThrowIfCancellationRequested();
+            return result;
+        }, token);
+
+        internal CollectResult? Poll(AdDcModule module, CapturedPosition? position, DateTimeOffset now,
+            CancellationToken token)
+        {
+            if (_assignment is null) return null;
+            // Once all configured channels have a confirmed end cursor, polling an
+            // unchanged assignment must not keep generating empty check-ins.
+            if (_complete && position == _completedAt) return new CollectResult(null, null);
+            _complete = false;
+            if (_position != position || _stop?.IsCancellationRequested == true) Invalidate();
+            if (_read is null)
+            {
+                _position = position;
+                _stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+                _module ??= module;
+                _read = Start(_module, position, now, _stop.Token);
+                return null;
+            }
+            if (!_read.IsCompleted || _stop!.IsCancellationRequested) return null;
+            try
+            {
+                var result = _read.GetAwaiter().GetResult();
+                token.ThrowIfCancellationRequested();
+                if (_stop.IsCancellationRequested)
+                {
+                    _module = null;
+                    return null;
+                }
+                if (result.Sample is null)
+                {
+                    _complete = true;
+                    _completedAt = position;
+                    _module = null;
+                }
+                return result;
+            }
+            finally { Clear(); }
+        }
+
+        internal void Confirm(Sample sample, CapturedPosition accepted)
+        {
+            if (sample.Generation == accepted.Generation && sample.CursorAfter == accepted.CursorAfter)
+                _position = accepted;
+            else Invalidate();
+        }
+
+        internal void Invalidate() => Retire(wait: false);
+
+        private void Clear()
+        {
+            _read = null;
+            _stop!.Dispose();
+            _stop = null;
+        }
+
+        private void Retire(bool wait)
+        {
+            _module = null;
+            _position = null;
+            _complete = false;
+            _completedAt = null;
+            if (_read is null) return;
+            _stop!.Cancel();
+            if (!wait && !_read.IsCompleted) return;
+            // Read is synchronous and has no cancellation contract. Discard superseded
+            // outcomes, but never release ownership on shutdown until Read actually exits.
+            try { _read.GetAwaiter().GetResult(); }
+            catch (Exception) when (_read.IsCanceled || _read.IsFaulted) { }
+            finally { Clear(); }
+        }
+
+        public void Dispose()
+        {
+            _assignment = null;
+            Retire(wait: true);
+        }
+    }
+
     internal static int Budget(AgentPolicy policy, IPacketQueue queue) =>
         Math.Max(0, BatchSize(policy) - queue.Pending().Count(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId));
 
     internal static (bool Complete, bool NeedsInterval) Capture(int budget, AdDcModule module, IPacketQueue queue,
         IPacketSigner signer, string agentId, Func<string, CapturedPosition?> position, TimeProvider clock,
-        long started, CancellationToken cancellationToken, ref int captured)
+        long started, CancellationToken cancellationToken, ref int captured, HistoryRead? reader = null)
     {
         CapturedPosition? historyPosition = null;
-        for (var step = 0; step < budget; step++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (clock.GetElapsedTime(started) >= CaptureRunner.WallBudget) break;
-            var result = module.Collect(historyPosition ?? position(FilePacketQueue.HistoryModuleId), clock.GetUtcNow());
-            if (result.Sample is null) return (true, false);
-            var packet = queue.Capture(signer, agentId, result.Sample, clock.GetUtcNow());
-            captured++;
-            historyPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
-            if (result.Sample.Payload["context"]?["ad_dc"]?["read_error"] is not null) return (false, true);
+            for (var step = 0; step < budget; step++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (clock.GetElapsedTime(started) >= CaptureRunner.WallBudget) break;
+                var cursor = historyPosition ?? position(FilePacketQueue.HistoryModuleId);
+                var result = reader is null ? module.Collect(cursor, clock.GetUtcNow())
+                    : reader.Poll(module, cursor, clock.GetUtcNow(), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (result is null) break;
+                if (result.Sample is null) return (true, false);
+                var packet = queue.Capture(signer, agentId, result.Sample, clock.GetUtcNow());
+                captured++;
+                historyPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
+                reader?.Confirm(result.Sample, historyPosition);
+                if (result.Sample.Payload["context"]?["ad_dc"]?["read_error"] is not null) return (false, true);
+            }
+            return (false, false);
         }
-        return (false, false);
+        catch
+        {
+            reader?.Invalidate();
+            throw;
+        }
     }
 
     internal static bool ContinueImmediately(AgentPolicy policy, bool eventActive, int attempts, bool needsInterval,
-        bool fileAuditDeferred, bool complete, bool yielded, IReadOnlyList<SignedPacket> pending)
+        bool fileAuditDeferred, bool complete, bool yielded, IReadOnlyList<SignedPacket> pending, HistoryRead? reader = null)
     {
         if (policy.AdDc is null || attempts >= policy.Control.RateLimitPerMinute) return false;
         if (pending.Any(packet => packet.Envelope.ModuleId == AdDcModule.ModuleId)) return true;
         return eventActive && policy.AdDcHistory is not null && !needsInterval && !fileAuditDeferred
             && attempts + 1 < policy.Control.RateLimitPerMinute
-            && (!complete && !yielded || pending.Any(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId));
+            && (!complete && !yielded && reader?.Completion is not { IsCompleted: false }
+                || pending.Any(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId));
     }
 }
