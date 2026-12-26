@@ -282,3 +282,37 @@ def test_postinst_stages_fresh_install_instead_of_starting_database():
     body = scripts('beta', '1.0-1~deb13')['postinst']
     assert 'sli-native-install stage beta' in body
     assert 'dispatch configure-package' in body
+
+
+@pytest.mark.parametrize('has_directory', [True, False])
+def test_cleanup_requires_recovery_seal(debian_tree, has_directory):
+    recovery = debian_tree / 'var/lib/sli/recovery'
+    runtimes = debian_tree / 'opt/sli/runtimes'
+    recovery.mkdir(parents=True)
+    runtimes.mkdir(parents=True)
+    if has_directory:
+        (recovery / 'new').mkdir()
+    with pytest.raises(FileNotFoundError):
+        pre.cleanup_recovery('new', recovery=recovery, runtimes=runtimes)
+
+
+@pytest.mark.parametrize('case', ['broken_json', 'wrong_release'])
+def test_cleanup_rejects_broken_or_mismatched_recovery_seal(debian_tree, case):
+    recovery = debian_tree / 'var/lib/sli/recovery'
+    runtimes = debian_tree / 'opt/sli/runtimes'
+    saved = recovery / 'new'
+    saved.mkdir(parents=True)
+    runtimes.mkdir(parents=True)
+    seal = saved / 'recovery.json'
+    if case == 'broken_json':
+        seal.write_text('{not valid json')
+        with pytest.raises(ValueError):
+            pre.cleanup_recovery('new', recovery=recovery, runtimes=runtimes)
+    else:
+        seal.write_text(json.dumps({
+            'schema_version': 1, 'release': 'other',
+            'python': str(runtimes / 'rt/bin/python3.14'),
+            'content_checksums': {}, 'runtime_inventory': {},
+        }))
+        with pytest.raises(RuntimeError, match='^native_recovery_cache_invalid$'):
+            pre.cleanup_recovery('new', recovery=recovery, runtimes=runtimes)

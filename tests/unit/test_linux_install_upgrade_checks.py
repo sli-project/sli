@@ -431,7 +431,7 @@ def test_apt_candidate_migrates_and_reconfigures_without_manual_steps(runtime_ho
     monkeypatch.setattr(install, "STATE", state)
     monkeypatch.setattr(install, "RELEASES", system.root)
     monkeypatch.setattr(upgrade, "systemd_available", lambda: False)
-    monkeypatch.setattr(upgrade, "operation_lock", lambda root: nullcontext())
+    monkeypatch.setattr(upgrade, "operation_lock", lambda root, *, wait=False, name=".backup.lock": nullcontext())
     monkeypatch.setattr(install, "setup_deadline", nullcontext)
     monkeypatch.setattr(install, "ensure_directory", lambda path, *a, **kw: path.mkdir(parents=True, exist_ok=True))
     if os.name == "nt":
