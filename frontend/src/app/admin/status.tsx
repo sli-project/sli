@@ -1,7 +1,7 @@
 import { currentSmtpFailure } from "./channel-test";
-import { useEffect, useState, type ReactNode } from "react";
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../api/client";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { api, ApiResponseError } from "../../api/client";
 import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, useOverlays, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { resolveMessage } from "../../i18n/messages";
@@ -12,8 +12,8 @@ import { downloadOperationsExport } from "../operations-actions";
 import { overdueSnapshots, statusAdDcImportIssue, statusAdPublicationIssues, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { auditEnableFlags } from "./agent-audit-plan";
 import { RestoreAgentAction } from "./agent-restore-action";
-import { agentCounts, useAgentSetup } from "./agent-state";
-import { securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
+import { agentCounts } from "./agent-state";
+import { securityEventAgeFacts, securityEventStatus } from "./agent-event-age-view";
 import "./status.css";
 import { daysLabel } from "./disk-forecast";
 import { formatByteSize } from "../../shared/byte-size";
@@ -366,6 +366,37 @@ function AcceptFileAudit({ agentId, name, revision, status }: {
   </>;
 }
 
+// The shell keeps its client and access decision across navigation. Keep only the
+// current decision's denial flags per client. Payloads still leave with the page.
+type StatusDecision = { key: string; setup?: true; age?: true };
+const statusDecisions = new WeakMap<QueryClient, StatusDecision>();
+
+async function statusResource<T>(client: QueryClient, key: string, resource: "setup" | "age",
+  queryKey: readonly unknown[], read: () => Promise<T>):
+  Promise<{ denied: true; value?: never } | { denied: false; value: T }> {
+  let decision = statusDecisions.get(client);
+  if (decision?.key !== key) {
+    decision = { key };
+    statusDecisions.set(client, decision);
+  }
+  if (decision.setup || decision[resource]) return { denied: true };
+  try {
+    const value = await read();
+    // A superseded request can finish after the denial or a change of subject.
+    if (decision.setup || decision[resource] || statusDecisions.get(client) !== decision) return { denied: true };
+    return { denied: false, value };
+  } catch (error) {
+    if (!(error instanceof ApiResponseError && error.status === 403)) throw error;
+    decision[resource] = true;
+    // A superseded fetch no longer notifies the observer. Replace only this page's
+    // matching cached result, even if its replacement request is still in flight.
+    if (statusDecisions.get(client) === decision) {
+      client.setQueriesData({ queryKey, exact: true }, { denied: true });
+    }
+    return { denied: true };
+  }
+}
+
 /** Each area keeps its health result independent of the other requests. */
 export function SystemStatusPage() {
   const access = useEffectiveAccess();
@@ -375,7 +406,35 @@ export function SystemStatusPage() {
   const [exportError, setExportError] = useState(false);
   const [exporting, setExporting] = useState(false);
   const options = { retry: false, refetchInterval: 30_000 } as const;
-  const setup = useAgentSetup();
+  const grant = ["system-status", access?.subject?.type, access?.subject?.id, access?.evaluated_at_utc] as const;
+  const client = useQueryClient();
+  const decisionKey = JSON.stringify(grant);
+  // Query observers batch view updates. A denial must revoke access synchronously,
+  // including when the request producing it has already lost its observer.
+  const subscribe = useCallback((notify: () => void) => client.getQueryCache().subscribe(notify), [client]);
+  const denied = useSyncExternalStore(subscribe, () => {
+    const current = statusDecisions.get(client);
+    if (current?.key !== decisionKey) return;
+    return current.setup ? "setup" : current.age ? "age" : undefined;
+  });
+  const setup = useQuery({
+    queryKey: ["setup-status", ...grant],
+    queryFn: ({ queryKey }) => statusResource(client, decisionKey, "setup", queryKey, api.setupStatus),
+    enabled: query => canViewAgents && denied !== "setup" && !query.state.data?.denied,
+    ...options, staleTime: 5_000, gcTime: 0,
+  });
+  const setupDenied = denied === "setup" || setup.data?.denied === true;
+  // A disabled query can still hold another session's data or finish an earlier request.
+  const setupData = canViewAgents && !setupDenied && !setup.isError ? setup.data?.value : undefined;
+  const canExport = canViewOperations && !!setupData;
+  const activeExport = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    if (!canExport) {
+      setExporting(false);
+      setExportError(false);
+    }
+    return () => { activeExport.current = null; };
+  }, [canExport]);
   const operations = useQuery({ queryKey: ["operations-workers"], queryFn: api.operationsWorkers, ...options, enabled: canViewOperations });
   const storage = useQuery({ queryKey: ["operations-storage"], queryFn: api.storageOverview, ...options, enabled: canViewOperations });
   const diagnostics = useQuery({ ...diagnosticsQuery, ...options });
@@ -385,7 +444,7 @@ export function SystemStatusPage() {
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "smtp" && channel.enabled) });
   const telegram = useQuery({ queryKey: ["telegram-setup-status"], queryFn: () => api.telegramSetup("status"), ...options,
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "telegram" && channel.enabled) });
-  const collection = setup.data?.agent_collection;
+  const collection = setupData?.agent_collection;
   const unnamed = canViewAgents ? collection?.items.filter((agent) => !agent.name.trim()
     && (agent.data_gaps?.length || agent.file_audit_sequence_gap || agent.file_audit_blocked || agent.file_rules_blocked_since || agent.file_audit_recovery || agent.dc_dropped_packets)) ?? [] : [];
   const identities = useQueries({ queries: unnamed.map(({ id }) => ({
@@ -404,8 +463,8 @@ export function SystemStatusPage() {
     queryKey: ["file-audit-status", agent.id, agent.policy_revision, access?.subject?.id, access?.evaluated_at_utc],
     queryFn: () => api.fileAuditStatus(agent.id), ...options,
   })) });
-  const domains = setup.data?.domains ?? [];
-  const adIssues: StatusRow[] = (setup.data?.ad_snapshot_issues ?? []).map((issue) => {
+  const domains = setupData?.domains ?? [];
+  const adIssues: StatusRow[] = (setupData?.ad_snapshot_issues ?? []).map((issue) => {
     const sections = issue.sections.filter((section) => Object.hasOwn(adSections, section))
       .map((section) => t(adSections[section as keyof typeof adSections]));
     return { id: `ad:${issue.domain}`, name: issue.domain, checked: checkedAt(issue.observed_at_utc, timeZone),
@@ -415,14 +474,23 @@ export function SystemStatusPage() {
   const lastCheckFull = checkedAt(health?.checked_at_utc, timeZone, { withYear: true });
   const sources = statusSources(health, domains, timeZone);
   const hosts = statusSourceHosts(health, domains, sources, timeZone);
-  const showEventAge = canViewAgents && !setup.isError && health?.state !== "unavailable" && hosts.some((host) => host.eventAgeAgent);
+  const showEventAge = !!health && health.state !== "unavailable" && hosts.some(host => host.eventAgeAgent);
   const eventAge = useQuery({
-    queryKey: ["agent-event-age", access?.subject?.type, access?.subject?.id, access?.evaluated_at_utc],
-    queryFn: ({ signal }) => api.agentEventAge(undefined, signal), enabled: showEventAge,
+    queryKey: ["agent-event-age", ...grant, setupDenied],
+    queryFn: ({ signal, queryKey }) => statusResource(client, decisionKey, "age", queryKey, () => api.agentEventAge(undefined, signal)),
+    enabled: query => showEventAge && denied !== "age" && !query.state.data?.denied,
     ...options, gcTime: 0,
   });
-  const snapshot = showEventAge && !eventAge.isError && eventAge.data?.state !== "unavailable" ? eventAge.data : undefined;
-  const ageSamples = new Map(snapshot?.items.map((sample) => [sample.agent_id, sample]));
+  const snapshot = showEventAge && !eventAge.isError && eventAge.data?.value?.state !== "unavailable"
+    ? eventAge.data?.value : undefined;
+  const securityByHost = hosts.map(host => {
+    if (denied === "age" || eventAge.data?.denied || health?.state === "unavailable") return;
+    if (host.ambiguousEventAge) return { age: undefined,
+      line: [t("systemStatus.eventAge.on", { name: host.name }), t("systemStatus.eventAge.unconfirmed")] };
+    if (showEventAge && !eventAge.isPending && host.eventAgeAgent)
+      return securityEventStatus(host.eventAgeAgent, snapshot, health?.checked_at_utc, timeZone);
+  });
+  const delayedInput = securityByHost.some(status => status?.age?.state === "delayed");
   const hostNameCounts = new Map<string, number>();
   for (const host of hosts) hostNameCounts.set(host.name.toLowerCase(), (hostNameCounts.get(host.name.toLowerCase()) ?? 0) + 1);
   const auditChecks = statusAuditChecks(health, domains);
@@ -517,6 +585,8 @@ export function SystemStatusPage() {
         </div>)}
       </>;
     }
+    if (delayedInput && service.healthy && !stoppedRules.length)
+      row.state = `${service.state} · ${t("systemStatus.eventAge.inputsDelayed")}`;
     if (liveAge != null && liveAge > 300) row.facts?.push({ label: t("systemStatus.eventAnalysis"),
       value: t("systemStatus.liveEventLag", { minutes: Math.floor(liveAge / 60), seconds: liveAge % 60 }) });
     return row;
@@ -617,14 +687,26 @@ export function SystemStatusPage() {
   return <section className="sli-ds-report" data-system-status>
     <PageHeader title={t("shell.adminNav.status")} actions={<>
       {consoleUrl ? <a className="sli-ds-button" href={consoleUrl} target="_blank" rel="noopener noreferrer">{t("systemStatus.serverConsole")}</a> : null}
-      <Button disabled={exporting} onClick={() => {
+      {canExport && <Button disabled={exporting} onClick={() => {
+        const current = statusDecisions.get(client);
+        if (!current || current.key !== decisionKey || current.setup) return;
+        const request = Symbol();
+        activeExport.current = request;
         setExporting(true);
-        void api.operations().then((data) => { downloadOperationsExport(data); setExportError(false); })
-          .catch(() => setExportError(true)).finally(() => setExporting(false));
-      }}>{t("systemStatus.download")}</Button>
+        void api.operations().then((data) => {
+          if (activeExport.current === request && statusDecisions.get(client) === current && !current.setup) {
+            downloadOperationsExport(data);
+            setExportError(false);
+          }
+        }).catch(() => {
+          if (activeExport.current === request) setExportError(true);
+        }).finally(() => {
+          if (activeExport.current === request) setExporting(false);
+        });
+      }}>{t("systemStatus.download")}</Button>}
     </>}/>
     {canViewOperations && access?.subject?.coarse_role === "admin" ? <SystemUpdate versionLine={versionLine} installedAt={release?.installed_at_utc}/> : <span>{versionLine}</span>}
-    {exportError ? <p role="alert">{t("systemStatus.downloadFailed")}</p> : null}
+    {canExport && exportError ? <p role="alert">{t("systemStatus.downloadFailed")}</p> : null}
     {showTelemetryStrip ? (
       <section className="sli-ds-flagship-stats" data-status-telemetry>
         <div className="sli-ds-stat-tile">
@@ -633,12 +715,12 @@ export function SystemStatusPage() {
             {workerItems.length > 0 ? `${formatNumber(healthyWorkers)} / ${formatNumber(workerItems.length)}` : EMPTY_VALUE}
           </span>
         </div>
-        <div className="sli-ds-stat-tile">
+        {canViewAgents && <div className="sli-ds-stat-tile">
           <span className="sli-ds-stat-tile__label">{t("flagship.status.agents")}</span>
           <span className="sli-ds-stat-tile__val" data-tone={counts && counts.online < counts.total ? "warning" : undefined}>
             {counts ? `${formatNumber(counts.online)} / ${formatNumber(counts.total)}` : t("systemStatus.notCollected")}
           </span>
-        </div>
+        </div>}
         <div className="sli-ds-stat-tile">
           <span className="sli-ds-stat-tile__label">{t("flagship.status.dbDisk")}</span>
           <span className="sli-ds-stat-tile__val" data-tone={primaryUsedPct !== null && primaryUsedPct >= 85 ? "danger" : primaryUsedPct !== null && primaryUsedPct >= 72 ? "warning" : undefined}>
@@ -673,24 +755,22 @@ export function SystemStatusPage() {
         { id: "received", name: t("systemStatus.firstData"), state: t(latest ? "systemStatus.done" : "systemStatus.step.waiting"),
           checked: checkedAt(latest, timeZone) },
       ]}/> : null}
-    <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
-      pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
-      rows={[...adIssues, ...overdueSnapshots(health, domains, timeZone), ...hosts.map((host) => {
-        const agent = host.eventAgeAgent;
-        const sample = agent && ageSamples.get(agent.id);
-        const age = sample?.policy_revision === agent?.policy_revision ? validSecurityEventAge(sample, snapshot?.checked_at_utc) : undefined;
+    {canViewAgents && <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
+      pending={setup.isPending && !setupDenied} retry={sourcesReady || setupDenied ? undefined : setup.refetch}
+      empty={setupDenied ? t("systemStatus.failed", { table: t("systemStatus.sources") }) : t("systemStatus.noSources")}
+      rows={[...adIssues, ...overdueSnapshots(health, domains, timeZone), ...hosts.map((host, index) => {
+        const security = securityByHost[index];
         const existingDetail = host.gpo ? <> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></>
           : host.issues.find((issue) => issue.state !== host.state)?.state;
         return {
           ...host, checked: host.deliveryShort ?? t("systemStatus.notCollected"),
           nameDetails: host.domains.length && (hostNameCounts.get(host.name.toLowerCase()) ?? 0) > 1 ? <div>{host.domains.join(", ")}</div> : null,
-          stateDetails: age?.state === "delayed" ? <>{existingDetail}<div>
-            {t(age.newer_pending_packets ? "systemStatus.eventAge.delayedPending" : "systemStatus.eventAge.delayed")}
-          </div></> : age?.pending_limit_reached ? <>{existingDetail}<div>{t("systemStatus.eventAge.pendingLimit")}</div></> : existingDetail,
+          stateDetails: security ? <>{existingDetail}<div>{security.line.map((part, i) =>
+            <Fragment key={i}>{i > 0 && " · "}<span>{part}</span></Fragment>)}</div></> : existingDetail,
           facts: [
             ...(lastCheckFull ? [{ label: t("systemStatus.lastCheck"), value: lastCheckFull }] : []),
             { label: t("systemStatus.collection"), value: host.collections.join(", ") || t("systemStatus.notCollected") },
-            ...(agent && showEventAge && !eventAge.isPending ? securityEventAgeFacts(age, timeZone) : []),
+            ...(security ? securityEventAgeFacts(security.age, timeZone) : []),
             ...(host.gpo ? host.currentModules.map((module) => ({
               label: module.label, value: <div>{t("systemStatus.source.receiving")} · <span>{module.time}</span></div>,
             })) : []),
@@ -717,7 +797,7 @@ export function SystemStatusPage() {
             : canViewAgents ? agentLink(host.gpo ? `/app/agents?agent_id=${encodeURIComponent(host.gpo.agentId)}`
               : host.primary?.href ?? `/app/agents?agent_id=${encodeURIComponent(host.agentId)}`) : null,
         };
-      })]}/>
+      })]}/>}
     {canViewOperations && (securityLogFull.isError || !!securityLogFull.data?.items.length) ? <StatusArea id="status-security-log"
       title={t("systemStatus.securityLogEvents")} nameLabel={t("systemStatus.computer")} retry={securityLogFull.isError ? securityLogFull.refetch : undefined}
       rows={(securityLogFull.data?.items ?? []).map((event) => ({
