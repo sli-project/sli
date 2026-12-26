@@ -224,7 +224,11 @@ def test_setup_accepts_capacity_disk_option(monkeypatch):
     seen = []
     monkeypatch.setattr(native_setup.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(native_setup, "setup_lock", nullcontext)
-    monkeypatch.setattr(native_setup, "configure", lambda args: seen.append(args.cold_tablespace_root))
+    def configure(args, *, expected):
+        assert expected is None
+        seen.append(args.cold_tablespace_root)
+
+    monkeypatch.setattr(native_setup, "configure", configure)
     assert native_setup.main(["--cold-tablespace-root", "/mnt/cold", "--server", "example.test", "--non-interactive"]) == 0
     assert seen == ["/mnt/cold"]
 

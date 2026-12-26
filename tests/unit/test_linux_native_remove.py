@@ -373,17 +373,36 @@ def test_nested_storage_prepare_purge_and_prepare_again(site, tmp_path, monkeypa
     def host_run(argv):
         nonlocal mounted
         if argv[0] == 'findmnt':
-            return json.dumps({'filesystems': [{'target': str(source.parent), 'uuid': DB_UUID,
-                                                'fstype': 'ext4', 'options': 'rw'}]})
+            volume = {'target': str(source.parent), 'uuid': DB_UUID, 'fstype': 'ext4',
+                      'options': 'rw', 'fsroot': '/'}
+            bind = dict(volume, target=str(target), fsroot='/' + source.name)
+            if '--target' in argv:
+                active = mounted and argv[argv.index('--target') + 1] == str(target)
+                return json.dumps({'filesystems': [bind if active else volume]})
+            return json.dumps({'filesystems': [volume, bind] if mounted else [volume]})
         if argv == ['systemctl', 'start', removal.DB_MOUNT]:
             mounted = True
         return ''
 
+    # Model the requested mode and owner for the fixture's root-only receipts.
+    modes = {}
+    original_stat = Path.stat
+
+    def metadata(path, **options):
+        info = original_stat(path, **options)
+        if path in modes:
+            return SimpleNamespace(st_mode=stat.S_IFREG | modes[path], st_uid=native_host.ROOT_UID)
+        return info
+
     def write(name, body, *args):
         path = machine.path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding='utf-8')
+        path.write_bytes(body.encode('utf-8'))
+        if name in (native_host.DATABASE_CHOICE, native_host.DATABASE_ORIGIN, native_host.STATE + '/host-prepared.json'):
+            assert args[0] == 0o600
+            modes[path] = args[0]
 
+    monkeypatch.setattr(Path, 'stat', metadata)
     monkeypatch.setattr(native_host, 'run', host_run)
     monkeypatch.setattr(native_host, 'validate_identity', lambda: None)
     monkeypatch.setattr(native_host, 'check_ports', lambda: None)
@@ -397,8 +416,16 @@ def test_nested_storage_prepare_purge_and_prepare_again(site, tmp_path, monkeypa
     monkeypatch.setattr(machine, 'write', write)
     monkeypatch.setattr(machine, 'backup_mounted', lambda source, target: mounted)
 
+    # A retained installation with a missing preparation receipt is not a fresh site.
+    with pytest.raises(native_host.HostError, match='^native_database_location_unconfirmed$'):
+        machine.prepare(directory=directory)
+    assert not mounted and not original_receipt.exists()
+    # Model the actual ordering: prepare, install, purge, prepare again.
+    saved_installation = tmp_path / 'fixture-installed.json'
+    installed.rename(saved_installation)
     machine.prepare(directory=directory)
     assert mounted
+    saved_installation.rename(installed)
     data = source / 'pgdata'
     data.mkdir()
     (data / 'fixture').touch()

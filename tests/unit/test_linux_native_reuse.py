@@ -2553,6 +2553,8 @@ def _synthetic_retained_lock(kit, monkeypatch):
                                st_ino=entry.st_ino, st_size=entry.st_size)
 
     class Sender:
+        name = 'posix'
+        O_DIRECTORY = 0x1000000
         O_NOFOLLOW = 0x2000000
         O_NONBLOCK = 0x4000000
 
@@ -2560,6 +2562,12 @@ def _synthetic_retained_lock(kit, monkeypatch):
             return getattr(original, name)
 
         def open(self, path, flags):
+            if flags & self.O_DIRECTORY:
+                assert flags == self.O_RDONLY | self.O_NOFOLLOW | self.O_DIRECTORY
+                assert path in (kit.state, kit.state / '.reuse-package-completing') and path.is_dir()
+                assert not kit.sender_fds and not kit.inherited
+                kit.sender_fds[62] = path
+                return 62
             assert path == kit.marker and flags == self.O_RDONLY | self.O_NOFOLLOW | self.O_NONBLOCK
             assert not kit.sender_fds and not kit.inherited
             kit.sender_fds[63] = (snapshot(path), path.read_bytes())
@@ -2578,7 +2586,13 @@ def _synthetic_retained_lock(kit, monkeypatch):
             kit.inherited = value
             kit.fd_log.append(('sender.inherit', fd))
 
+        def fsync(self, fd):
+            assert fd == 62 and kit.sender_fds[fd].is_dir()
+
         def close(self, fd):
+            if fd == 62:
+                del kit.sender_fds[fd]
+                return
             del kit.sender_fds[fd]
             kit.inherited = False
             kit.fd_log.append(('sender.close', fd))
