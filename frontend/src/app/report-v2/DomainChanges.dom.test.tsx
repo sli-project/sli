@@ -50,6 +50,48 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+it("keeps named audit changes paired through collapse, expansion and source facts", async () => {
+  setLocale("ru");
+  const logon = "{0CCE9215-69AE-11D9-BED3-505054503030}";
+  const state = logon.replace("9215", "9210");
+  const unknown = logon.replace("9215", "ffff");
+  const settings = [
+    { subcategory_guid: logon, observed_value: "%%8448" },
+    { subcategory_guid: logon.slice(1, -1).toLowerCase(), observed_value: "%%8448" },
+    { subcategory_guid: state, observed_value: "%%8449" },
+    { subcategory_guid: state, observed_value: "%%8448" },
+    { subcategory_guid: unknown, observed_value: "%%8451" },
+    { subcategory_guid: "<img src=x>", observed_value: "%%8450" },
+    { subcategory_guid: logon, observed_value: "%%9999" },
+  ];
+  const members = Array.from({ length: 16 }, (_, i) => ({
+    ...attributeChange, event_id: 4719, event_db_id: 100 + i, change_text: "Изменение политики аудита",
+    change: { kind: "audit_policy_changed", ...(settings[i] ?? settings[0]) },
+  }));
+  const batch = { ...members[0], repeat_count: 16, audit_problem_batch: true,
+    change: { ...members[0].change, audit_settings: settings, observed_values: ["%%8448", "%%8449"] } };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
+    JSON.stringify(String(input).includes("/data?") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok",
+      items: String(input).includes("batch=") ? members : [batch], has_more: false, window: windowBounds,
+    } : definition), { headers: { "Content-Type": "application/json" } },
+  )));
+  render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
+  const toggle = await screen.findByRole("button", { name: /×16/ });
+  const row = toggle.closest("tr")!.textContent!;
+  expect(row.match(/Вход в систему/g)).toHaveLength(1);
+  expect(row).toContain("Вход в систему: аудит успеха отключён");
+  expect(row).toContain("Изменение состояния безопасности: аудит успеха включён · аудит успеха отключён");
+  expect(row).toContain(unknown + ": аудит отказа включён");
+  expect(row).not.toMatch(/%%|<img/);
+  fireEvent.click(toggle);
+  const member = await screen.findByText("Изменение состояния безопасности: аудит успеха включён");
+  fireEvent.click(member.closest("tr")!);
+  const details = within(screen.getByRole("complementary", { name: "Изменение политики аудита" }));
+  expect(details.getByText("Изменение состояния безопасности: аудит успеха включён")).toBeTruthy();
+  expect(details.getByText("%%8449")).toBeTruthy();
+});
+
 function openReport(noValues = false, collection?: ReportResultDto["coverage"],
   emptyFor?: (params: URLSearchParams) => "ok" | "empty" | undefined) {
   const requests: URL[] = [];

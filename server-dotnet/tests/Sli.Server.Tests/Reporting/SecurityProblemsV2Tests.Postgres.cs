@@ -347,6 +347,51 @@ public sealed partial class SecurityProblemsV2Tests
     }
 
     [Fact]
+    public async Task Audit_evidence_uses_only_scoped_technical_fields_and_preserves_source_and_paging()
+    {
+        await using var pg = await Pg.Start();
+        await pg.Sql("""
+            insert into finding_event_details337(finding_id,event_db_id,event_id,time_created_utc,evidence_role,
+                channel,identity_provider,hostname)
+            select 7,n,4719,'2026-10-01T00:00:00Z','primary','Security',
+                case when n=2 then 'Other' else 'Microsoft-Windows-Security-Auditing' end,'dc.example.test'
+            from generate_series(1,3) n;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,evidence_role,fields,source)
+            select finding_id,event_db_id,time_created_utc,evidence_role,
+                case when event_db_id=3 then '{}'::jsonb else
+                '{"SubcategoryGuid":"-","audit_subcategory_guid":"{0CCE9215-69AE-11D9-BED3-505054503030}",
+                  "AuditPolicyChanges":"%%8448","IpAddress":"192.0.2.5","private":"excluded"}'::jsonb end,'excluded'
+            from finding_event_details337;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,evidence_role,fields)
+            values (8,3,'2026-10-01T00:00:00Z','primary','{"AuditPolicyChanges":"%%8451"}'),
+                   (7,3,'2026-10-01T00:00:00Z','other','{"AuditPolicyChanges":"%%8451"}');
+            insert into event_cold_facts(event_id,time_created_utc) values(2,'2026-10-01T00:00:00Z');
+            """);
+        var context = Context(limit: 1) with { FieldAccess = fields => !fields.Contains("identity_basic") };
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        foreach (var id in new long[] { 1, 2, 3 })
+        {
+            var page = await reader.DetailAsync(context, "7", Ct);
+            Assert.Equal(3L, page["filtered_count"]!.GetValue<long>());
+            var item = Assert.Single(page["items"]!.AsArray())!;
+            Assert.Equal(id, item["event_db_id"]!.GetValue<long>());
+            Assert.Equal(id == 2, item["event_link_available"]!.GetValue<bool>());
+            Assert.Equal("dc.example.test", item["source"]!.ToString());
+            Assert.Equal(id == 1 ? "{0CCE9215-69AE-11D9-BED3-505054503030}" : null, (string?)item["subcategory_guid"]);
+            Assert.Equal(id == 1 ? "%%8448" : null, (string?)item["observed_value"]);
+            Assert.Null(item["fields"]);
+            Assert.DoesNotContain("excluded", item.ToJsonString());
+            Assert.Equal(id < 3, page["has_more"]!.GetValue<bool>());
+            context = context with { Paging = context.Paging with { Cursor = (string?)page["next_cursor"] } };
+        }
+        var denied = await pg.Evidence.PageAsync(Context() with { FieldAccess = fields => !fields.Contains("technical") }, 7, null, Ct);
+        Assert.All(denied["items"]!.AsArray(), item => {
+            Assert.Null(item!["subcategory_guid"]);
+            Assert.Null(item["observed_value"]);
+        });
+    }
+
+    [Fact]
     public async Task Evidence_starts_with_the_first_event_and_keeps_the_successful_logon_visible()
     {
         await using var pg = await Pg.Start();

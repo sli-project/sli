@@ -233,6 +233,12 @@ internal sealed class AdSecurityQuery
         }
         string limit = Param(request.Limit + 1);
         string NativeValue(string value) => $"btrim(coalesce({value},'')) not in ('','-','—')";
+        string AuditValue(string key, string alias, string prefix = "")
+        {
+            string Clean(string field) => $"nullif(nullif(nullif(btrim({prefix}operation_values->>'{field}'),''),'-'),'—')";
+            return $"left(coalesce({Clean(key)},{Clean(alias)}),512)";
+        }
+        string auditDelta = AuditValue("AuditPolicyChanges", "audit_policy_changes");
         string AttributeValue(string group)
         {
             var names = AdHistory.Taxonomy[$"_SECURITY_EVENT_{group}_ATTRIBUTE_FIELDS"]!.AsArray()
@@ -527,7 +533,7 @@ internal sealed class AdSecurityQuery
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc,
-                    bool_or(event_id=4719 and {NativeValue("coalesce(operation_values->>'AuditPolicyChanges',operation_values->>'audit_policy_changes')")})
+                    bool_or(event_id=4719 and {auditDelta} is not null)
                         over batch as audit_has_value,
                     audit_problem_id is not null
                         and min(coalesce(source_host,'')) over batch=max(coalesce(source_host,'')) over batch as audit_batch_same_host,
@@ -580,11 +586,13 @@ internal sealed class AdSecurityQuery
             ), page as (
                 select * from selected_rows {seek} order by time_created_utc {order},event_db_id {order} limit {limit}
             ), audit_deltas as materialized (
-                select member.tab,member.group_anchor,jsonb_agg(distinct delta.value order by delta.value) as observed_values
+                select member.tab,member.group_anchor,jsonb_agg(distinct delta.value order by delta.value) as observed_values,
+                    jsonb_agg(distinct pair.setting order by pair.setting) as audit_settings
                 from grouped member
                 join page anchor on anchor.tab=member.tab and anchor.event_db_id=member.group_anchor
-                cross join lateral (values (coalesce(member.operation_values->>'AuditPolicyChanges',
-                    member.operation_values->>'audit_policy_changes'))) delta(value)
+                cross join lateral (values ({AuditValue("AuditPolicyChanges", "audit_policy_changes", "member.")},
+                    {AuditValue("SubcategoryGuid", "audit_subcategory_guid", "member.")})) delta(value,guid)
+                cross join lateral (values (jsonb_build_object('subcategory_guid',delta.guid,'observed_value',delta.value))) pair(setting)
                 where {Param(request.Filters["batch"] is null)} and anchor.audit_problem_id is not null
                     and anchor.repeat_count>1 and anchor.group_anchor=anchor.event_db_id
                     and {NativeValue("delta.value")}
@@ -593,6 +601,7 @@ internal sealed class AdSecurityQuery
             select page.*,counts.*,columns.*{problemColumns},previous.old_value as directory_previous_value,
                 previous.main_id is not null as directory_pair,
                 audit_deltas.observed_values as audit_delta_values,
+                audit_deltas.audit_settings as audit_setting_values,
                 (select min(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace}))
                  from side_links join candidates side on side.event_db_id=side_id
                  where side_links.main_id=page.event_db_id and side.event_id=5136 and side.object_field='member'

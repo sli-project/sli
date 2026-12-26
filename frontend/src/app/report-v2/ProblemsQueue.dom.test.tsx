@@ -12,7 +12,7 @@ import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { WorkspacePeriodContext } from "../workspace-period";
-import { category, ProblemsQueue } from "./ProblemsQueue";
+import { category, ProblemJournal, ProblemsQueue } from "./ProblemsQueue";
 import { ReportRenderer } from "./ReportRenderer";
 
 const access = vi.hoisted(() => ({ canManage: true }));
@@ -175,6 +175,64 @@ it("keeps the problem link and its complete details in one cell", async () => {
   expect(details.getAttribute("title")).toBe(full);
   expect(details.closest("tr")).toBe(link.closest("tr"));
   expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
+});
+const auditEvent = (id: number, setting = "9215", delta = "%%8448") => ({
+  ...evidence, event_db_id: id, evidence_id: id, event_id: 4719, event_record_id: 5000 + id,
+  subcategory_guid: `{0CCE${setting}-69AE-11D9-BED3-505054503030}`, observed_value: delta,
+});
+
+it("groups copied audit settings across pages and discloses even unlinked members", async () => {
+  setLocale("ru");
+  renderQueue(undefined, "domain=7&problem=43");
+  const first = { ...auditEvent(1), event_link_available: false, event_record_id: null, hostname: "<b>dc</b>" };
+  vi.mocked(api.reportV2Detail).mockImplementation(async (_, __, params) => params.get("cursor")
+    ? page([{ ...auditEvent(3), subcategory_guid: first.subcategory_guid.slice(1, -1).toLowerCase() },
+      auditEvent(4, "9215", "%%8450"), evidence])
+    : { ...page([first, auditEvent(2, "9210", "%%8449")]), has_more: true, next_cursor: "next" });
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const user = userEvent.setup();
+  const logon = "Вход в систему: аудит успеха отключён";
+  await user.click(table.getByRole("button", { name: logon }));
+  expect(table.getByText("Security")).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+  expect(table.getByText("<b>dc</b>").querySelector("b")).toBeNull();
+  await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
+  expect(await table.findByText("5003")).toBeTruthy();
+  expect(table.getByText("5004")).toBeTruthy();
+  expect(table.getAllByRole("button", { name: /Вход в систему:/ })).toHaveLength(1);
+  expect(table.getByText(logon + " · аудит отказа отключён")).toBeTruthy();
+  expect(table.getByText("Изменение состояния безопасности: аудит успеха включён")).toBeTruthy();
+  expect(table.getByText(/4625/)).toBeTruthy();
+  expect(table.getAllByRole("link").map(a => a.getAttribute("href"))).toEqual(["/app/events/3", "/app/events/4"]);
+});
+
+it("limits the preview after grouping and keeps unrelated events", async () => {
+  vi.spyOn(api, "problemsTrend").mockResolvedValue({
+    from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [],
+    open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [],
+  });
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([third]));
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([auditEvent(1), auditEvent(2), evidence,
+    auditEvent(3, "9210", "%%8449"), auditEvent(4, "ffff")]));
+  render(<QueryClientProvider client={new QueryClient()}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: third.title_text }));
+  const preview = within(await screen.findByRole("dialog"));
+  expect(await preview.findByText("Logon: success auditing removed")).toBeTruthy();
+  expect(preview.getByText("Security State Change: success audit enabled")).toBeTruthy();
+  expect(preview.getByText("Failed logon")).toBeTruthy();
+  expect(preview.queryByText(/ffff/)).toBeNull();
+});
+
+it("keeps the journal row and link for each repeated 4719", async () => {
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([auditEvent(1), auditEvent(2)]));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProblemJournal definition={definition} finding={43} domain="7"/>
+  </QueryClientProvider>);
+  expect((await screen.findAllByRole("link", { name: "4719" })).map(a => a.getAttribute("href")))
+    .toEqual(["/app/events/1", "/app/events/2"]);
 });
 
 it("opens a row without a cohort directly and shows its exact evidence", async () => {

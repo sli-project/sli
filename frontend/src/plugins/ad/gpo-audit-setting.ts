@@ -11,11 +11,23 @@ export function auditLeaf(name?: string, path?: string, category?: string, exten
   return undefined;
 }
 
+function auditKey(guid?: string) {
+  const id = guid?.match(/^0cce([0-9a-f]{4})-69ae-11d9-bed3-505054503030$/)?.[1];
+  return id && Object.hasOwn(subcategories, id) ? subcategories[id as keyof typeof subcategories].key
+    : namedSubcategories.get(guid?.replace(/^audit /, "") ?? "");
+}
+
+export function reportAuditSubcategory(value: string) {
+  const raw = value.trim();
+  const guid = raw.replace(/^\{(.+)\}$/, "$1").toLowerCase();
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(guid)) return "";
+  const name = auditKey(guid);
+  return name ? t(`agents.auditSubcategory.${name}` as MessageKey) : raw;
+}
+
 export function auditSubcategory(value?: string): string {
   const guid = value?.trim().replace(/^\{|\}$/g, "").toLowerCase();
-  const id = guid?.match(/^0cce([0-9a-f]{4})-69ae-11d9-bed3-505054503030$/)?.[1];
-  const name = id && Object.hasOwn(subcategories, id) ? subcategories[id as keyof typeof subcategories].key
-    : namedSubcategories.get(guid?.replace(/^audit /, "") ?? "");
+  const name = auditKey(guid);
   if (name === "logon") return t("reports.gpo.audit.logon");
   if (name) return t(`agents.auditSubcategory.${name}` as MessageKey);
   if (guid && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(guid)) return value!.trim();

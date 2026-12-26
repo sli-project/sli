@@ -14,6 +14,7 @@ import { preserveNavigationView } from "../navigation";
 import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
 import { useRouter } from "@tanstack/react-router";
 import { directoryField, directoryOperation } from "../directory-change";
+import { auditChange, auditGroups } from "./audit-change";
 import { CopyFactsButton } from "./DetailSection";
 import { ReportDenied } from "./ReportDenied";
 import { apiParams, paramOptions, searchFromValues, valuesFromSearch } from "./state";
@@ -42,6 +43,7 @@ type Change = {
   targetFilter: string;
   groupFilter: string;
   fields: { label: string; value: string; previousAt?: string }[];
+  namedAudit: boolean;
   host: string;
   result: string;
   record: string;
@@ -87,20 +89,6 @@ const displayValue = (value: unknown, timeZone: string) => {
 
 const name = (value: Row, timeZone: string) => value.display_name_unreadable ? labels("unreadable_name")
   : displayValue(value.display_name ?? value.name, timeZone);
-
-function auditChange(value: string) {
-  const codes = new Set(value.split(/[\s,;]+/).filter(Boolean));
-  if (!codes.size || [...codes].some((code) => !/^%%84(?:48|49|50|51)$/.test(code))) return "";
-  if (codes.size === 2 && codes.has("%%8449") && codes.has("%%8451")) return labels("audit_both");
-  if (codes.size === 2 && codes.has("%%8448") && codes.has("%%8450")) return labels("audit_none");
-  return [
-    ["%%8448", "%%8449", "audit_success_removed", "audit_success"],
-    ["%%8450", "%%8451", "audit_failure_removed", "audit_failure"],
-  ].flatMap(([off, on, removed, added]) => {
-    if (codes.has(off) === codes.has(on)) return [];
-    return [labels(codes.has(on) ? added : removed)];
-  }).join(" · ");
-}
 
 function accountFlags(before: unknown, after: unknown, description: unknown) {
   // Windows OldUacValue/NewUacValue are SAM account flags.
@@ -204,8 +192,7 @@ function toChange(row: Row, timeZone: string): Change {
   const attribute = text(change.attribute);
   const attributeLabel = directoryField(attribute, text(change.attribute_key));
   const observedValue = text(change.observed_value);
-  const auditCodes = Array.isArray(change.observed_values) ? change.observed_values.map(text) : auditBatch ? [] : [observedValue];
-  const auditValue = event === "4719" ? [...new Set(auditCodes.map(auditChange).filter(Boolean))].join(" · ") : "";
+  let namedAudit = false;
   let skipRow = false;
   if (attributeLabel || kind === "directory_object") {
     const permissions = change.attribute_key === "permissions" || attribute.toLowerCase() === "ntsecuritydescriptor";
@@ -221,7 +208,18 @@ function toChange(row: Row, timeZone: string): Change {
       fields.push({ label: attributeLabel || labels("object"), value: value || labels("not_recorded") });
     }
   }
-  if (auditValue) fields.push({ label: labels("audit"), value: auditValue });
+  if (event === "4719") {
+    const pairs = Array.isArray(change.audit_settings) ? change.audit_settings.map(object)
+      : auditBatch || Array.isArray(change.observed_values) ? [] : [change];
+    const groups = auditGroups(pairs);
+    namedAudit = groups.length > 0;
+    const named = new Set(groups.flatMap(({ members }) => members));
+    const codes = !pairs.length && Array.isArray(change.observed_values) ? change.observed_values.map(text)
+      : pairs.filter((pair) => !named.has(pair)).map((pair) => text(pair.observed_value));
+    const values = [...new Set(codes.map((code) => auditChange(code)).filter(Boolean))];
+    const value = [...groups.map(({ title }) => title), ...values].join(" · ");
+    if (value) fields.push({ label: namedAudit ? t("reports.gpo.audit.subcategory") : labels("audit"), value });
+  }
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
   if (flags) fields.push({ label: labels("attribute.user_account_control"), value: flags });
   if (memberName && groupName && membership) {
@@ -266,7 +264,7 @@ function toChange(row: Row, timeZone: string): Change {
     target: targetName, member: memberName, group: groupName, actor: actorDisplay, membership,
     entities: { initiator: text(actor.entity_id), member: text(member.entity_id), object: text(target.entity_id), group: text(group.entity_id) },
     actorFilter: identity(actor), targetFilter: identity(member) || identity(target), groupFilter: identity(group),
-    fields, host, result: event === "4740" ? "locked" : auditBatch ? "" : text(row.outcome_code),
+    fields, namedAudit, host, result: event === "4740" ? "locked" : auditBatch ? "" : text(row.outcome_code),
     record: text(row.event_record_id), channel: text(row.channel), sourceFacts: sourceFacts.filter(({ value }) => value),
     caller: displayValue(object(row.caller_computer).hostname, timeZone), ip: displayValue(row.source_ip, timeZone),
     paired, sideEvents,
@@ -386,6 +384,15 @@ function ChangeDetails({ change, query, timeZone, problemHref, close, pivot }: {
   </DetailDrawer>;
 }
 
+function auditColumns(rows: Change[], columns: TableColumn<Change>[]) {
+  if (!rows.length || !rows.every((row) => row.namedAudit)) return columns;
+  // Each value already includes the setting. The controller can also be the object.
+  return columns.filter(({ key }) => key !== "field"
+    && (key !== "dc" || rows.some((row) => row.host !== row.object))
+    && (key !== "result" || rows.some((row) => resultLabel(row.result))))
+    .map((column) => ({ ...column, minWidth: undefined }));
+}
+
 function BatchRows({ id, domain, params, report, columns, colSpan, select, timeZone }: {
   id: string; domain: string; params: string; report: string; columns: TableColumn<Change>[]; colSpan: number; select: (row: Change) => void; timeZone: string;
 }) {
@@ -406,7 +413,7 @@ function BatchRows({ id, domain, params, report, columns, colSpan, select, timeZ
   const first = data.data?.pages[0];
   const rows = data.data?.pages.flatMap((page) => page.items.map((row) => toChange({ ...row, repeat_count: 1 }, timeZone))) ?? [];
   const available: Record<string, boolean> | undefined = first?.change_columns;
-  const batchColumns = columns.filter(({ key }) => key === "problem"
+  const batchColumns = auditColumns(rows, columns).filter(({ key }) => key === "problem"
     ? rows.some((row) => row.problemId)
     : available?.[key] ?? true);
   return <tr><td colSpan={colSpan}>
@@ -576,7 +583,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     result: rows.some((row) => resultLabel(row.result)),
   };
   const available: Record<string, boolean> | undefined = page?.change_columns;
-  const visibleColumns = columns.filter(({ key }) => key === "problem"
+  const visibleColumns = auditColumns(rows, columns).filter(({ key }) => key === "problem"
     ? rows.some((row) => row.problemId)
     : populated[key] !== false || (available ? available[key] : !complete));
   const operations = paramOptions(definition, "event_id", page?.filter_options);

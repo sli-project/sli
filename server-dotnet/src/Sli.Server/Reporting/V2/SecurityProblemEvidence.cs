@@ -90,6 +90,10 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
                    when finding.password then nullif(nullif(e.target_user_name,''),'-')
                    else coalesce(nullif(nullif(e.target_user_name,''),'-'),e.subject_user_name)
                end,256) end as account,
+               left(coalesce(nullif(nullif(nullif(btrim(audit.fields->>'SubcategoryGuid'),''),'-'),'—'),
+                   nullif(nullif(nullif(btrim(audit.fields->>'audit_subcategory_guid'),''),'-'),'—')),512) as subcategory_guid,
+               left(coalesce(nullif(nullif(nullif(btrim(audit.fields->>'AuditPolicyChanges'),''),'-'),'—'),
+                   nullif(nullif(nullif(btrim(audit.fields->>'audit_policy_changes'),''),'-'),'—')),512) as observed_value,
                case when $7::boolean then left(coalesce(
                    (select btrim(value) from unnest(array[
                        e.ip_address,copy.fields->>'IpAddress',copy.fields->>'ClientAddress',e.workstation_name,
@@ -101,6 +105,10 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
         from page e cross join finding
         left join finding_event_copies337 copy on $7::boolean and e.event_id in (4624,4625,4776)
             and (copy.finding_id,copy.time_created_utc,copy.event_id,copy.evidence_role)
+                =(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
+        left join finding_event_copies337 audit on $7::boolean and e.event_id=4719 and e.channel='Security'
+            and e.identity_provider='Microsoft-Windows-Security-Auditing'
+            and (audit.finding_id,audit.time_created_utc,audit.event_id,audit.evidence_role)
                 =(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
         """;
 
@@ -185,6 +193,8 @@ public sealed class SecurityProblemEvidence(ISemanticDatabase database) : ISecur
             row.Remove("account_sid");
             row.Remove("account_sam");
             row.Remove("account_domain");
+            if (row["subcategory_guid"] is null) row.Remove("subcategory_guid");
+            if (row["observed_value"] is null) row.Remove("observed_value");
         }
         var combined = core.Concat(native["items"]!.AsArray()).OfType<JsonObject>().ToArray(); var items = new JsonArray(); int bytes = 0; JsonObject? next = null;
         foreach (var row in combined) {

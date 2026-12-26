@@ -1,3 +1,4 @@
+import { auditGroups } from "./audit-change";
 import { DateInput } from "../../design-system/PeriodPicker";
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1231,7 +1232,11 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
   const key = (row: RecordRow) => `${row.evidence_id ?? row.evidence_key ?? row.event_db_id}:${row.time_created_utc ?? ""}:${row.evidence_role ?? ""}`;
   const rows = evidence.data?.pages.flatMap((page) => page.items) ?? [];
   const snapshots = rows.filter((row) => row.storage_kind === "file_audit_snapshot");
-  const events = rows.filter((row) => row.storage_kind !== "file_audit_snapshot");
+  const originals = rows.filter((row) => row.storage_kind !== "file_audit_snapshot");
+  const groups = card ? auditGroups(originals.filter((row) => String(row.event_id) === "4719")) : [];
+  const byFirst = new Map(groups.map((group) => [group.members[0], group]));
+  const folded = new Set(groups.flatMap(({ members }) => members.slice(1)));
+  const events = originals.filter((row) => !folded.has(row));
   const timeColumn: TableColumn<RecordRow> = { key: "time", label: t("problems.queue.time"),
     width: card ? "150px" : "calc(var(--sli-space-10) * 5)",
     render: (row) => timeLabel(asText(row.time_created_utc ?? row.observed_at_utc), zone, true) };
@@ -1240,11 +1245,12 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
     { key: "event", label: t("problems.queue.event"), render: (row) => {
       if (row.event_id == null) return EMPTY_VALUE;
       const code = String(row.event_id);
-      const title = evidenceTitle(row);
-      const label = [title, code].filter(Boolean).join(" · ");
-      if (row.event_record_id == null && !eventHref(row)) return label;
+      const group = byFirst.get(row);
+      const label = group?.title ?? [evidenceTitle(row), code].filter(Boolean).join(" · ");
+      if (!group && row.event_record_id == null && !eventHref(row)) return label;
       const id = key(row);
       return <Button variant="ghost" aria-expanded={id === expandedEvent}
+        style={group ? { whiteSpace: "normal", overflowWrap: "anywhere", height: "auto", textAlign: "left" } : undefined}
         onClick={() => setExpandedEvent(id === expandedEvent ? null : id)}>{label}</Button>;
     } },
     { key: "account", label: t("problems.queue.account"), value: (row) => hostText(row.account) },
@@ -1272,21 +1278,23 @@ function EvidenceTable({ evidence, zone, headingId, preview = false }: {
     <thead><tr><th>{t("problems.queue.time")}</th><th>{t("problems.queue.event")}</th><th>{t("problems.queue.source")}</th></tr></thead>
     <tbody>{events.slice(0, 3).map((event) => <tr key={key(event)}>
       <td>{formatDateTime(asText(event.time_created_utc ?? event.observed_at_utc), zone, { withYear: false, seconds: true })}</td>
-      <td>{evidenceTitle(event) || (asCount(event.event_id) ?? EMPTY_VALUE)}
+      <td>{byFirst.get(event)?.title ?? (evidenceTitle(event) || (asCount(event.event_id) ?? EMPTY_VALUE))}
         {asCount(event.event_id) === 4624 && hostText(event.hostname) ? ` → ${hostText(event.hostname)}` : null}</td>
       <td>{hostText(event.source) || hostText(event.hostname) || EMPTY_VALUE}</td>
     </tr>)}</tbody>
   </table>;
   const tableLabel = headingId ? { labelledBy: headingId } : { caption: t("problems.queue.proof") };
   return <>{events.length > 0 && <DataTable {...tableLabel} rows={events} columns={columns} density="compact" stickyHeader={false}
-    rowKey={key} expandedContent={card ? (row) => expandedEvent === key(row) ? <>
-      <FactList facts={[
-        { label: t("problems.queue.log"), value: text(row.channel) },
-        { label: t("problems.queue.windowsRecord"), value: row.event_record_id == null ? EMPTY_VALUE : String(row.event_record_id) },
-        ...(row.account_raw ? [{ label: t("problems.queue.account"), value: hostText(row.account_raw) }] : []),
-      ]}/>
-      {eventHref(row) ? <a href={eventHref(row)}>{t("problems.queue.original")}</a> : <span>{EMPTY_VALUE}</span>}
-    </> : null : undefined}
+    rowKey={key} expandedContent={card ? (first) => expandedEvent === key(first)
+      ? (byFirst.get(first)?.members ?? [first]).map((row) => <div key={key(row)}>
+        <FactList facts={[
+          ...(byFirst.has(first) ? [{ label: t("problems.queue.time"), value: timeLabel(asText(row.time_created_utc), zone, true) }] : []),
+          { label: t("problems.queue.log"), value: text(row.channel) },
+          { label: t("problems.queue.windowsRecord"), value: row.event_record_id == null ? EMPTY_VALUE : String(row.event_record_id) },
+          ...(row.account_raw ? [{ label: t("problems.queue.account"), value: hostText(row.account_raw) }] : []),
+        ]}/>
+        {eventHref(row) ? <a href={eventHref(row)}>{t("problems.queue.original")}</a> : <span>{EMPTY_VALUE}</span>}
+      </div>) : null : undefined}
     showFooter={false}/>}
     {snapshots.map((row) => <SecurityProblemAclEvidence key={key(row)} row={row}/>)}
     {evidence.hasNextPage && <Button disabled={evidence.isFetchingNextPage} onClick={() => void evidence.fetchNextPage()}>{t("table.loadMore")}</Button>}
