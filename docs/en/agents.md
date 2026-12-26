@@ -390,3 +390,8 @@ For local removal, open the computer in SLI **Agents** and choose
 certificates and retains server-side history. Windows Installer handles
 removal of the local service. Standard local uninstall can retain an unsent
 queue under `%ProgramData%\SLI\AgentNet\retained-queue-*`.
+
+To point an existing agent at a reinstalled server, running the new installer
+over the old agent is enough and nothing has to be removed. The previous
+registration and events that were not sent are kept in
+`%ProgramData%\SLI\AgentNet\previous-*`.
