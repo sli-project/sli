@@ -15,6 +15,12 @@ alter table public.workstation_unwanted_software_categories625
     add column version bigint not null default 1,
     add column severity_chosen boolean not null default false;
 
+-- The 625 default was high. Legacy writes also recorded an actor for edits
+-- to patterns or enabled alone, so high cannot distinguish a choice from the default.
+update public.workstation_unwanted_software_categories625
+set severity_chosen=true
+where category_id='unsigned_user' and severity in ('low','medium','critical');
+
 create table public.workstation_software_originals761 (
     category_id text primary key,
     display_name_en text not null,

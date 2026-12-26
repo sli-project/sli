@@ -1,4 +1,6 @@
 begin;
+-- The guard needs a fresh snapshot after waiting for concurrent category edits.
+set transaction isolation level read committed;
 set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_workstation_software_categories761'));
 do $$ begin
@@ -9,6 +11,16 @@ do $$ begin
     end if;
 end $$;
 set local role adlog_storage_owner;
+
+-- Schema 760 cannot distinguish an explicit high from the automatic default.
+-- Serialize with category edits before checking the choice or dropping its marker.
+lock table public.workstation_unwanted_software_categories625 in access exclusive mode;
+do $$ begin
+    if exists(select from public.workstation_unwanted_software_categories625
+              where category_id='unsigned_user' and severity_chosen and severity='high') then
+        raise exception 'workstation_software_categories761_rollback_explicit_high' using errcode='55000';
+    end if;
+end $$;
 
 update public.workstation_unwanted_software_categories625 c
 set display_name_en=r.display_name_en, display_name_ru=r.display_name_ru

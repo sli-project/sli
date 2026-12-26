@@ -692,9 +692,10 @@ internal static class WorkstationControlsReader
     private static async Task<List<JsonObject>> LoadCategoriesAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
     {
         bool migrated = await TableExistsAsync(db, tx, "public.workstation_software_originals761", ct);
+        // The global version also tracks exceptions outside the reader's station scope.
         string metadata = migrated
-            ? "'version', version, 'severity_chosen', severity_chosen, 'built_in', exists(select from public.workstation_software_originals761 o where o.category_id=c.category_id)"
-            : "'version', 1, 'severity_chosen', false, 'built_in', category_id in ('rmm','tunnels','offensive','ai','cloud','p2p','unsigned_user')";
+            ? "'severity_chosen', severity_chosen, 'built_in', exists(select from public.workstation_software_originals761 o where o.category_id=c.category_id)"
+            : "'severity_chosen', false, 'built_in', category_id in ('rmm','tunnels','offensive','ai','cloud','p2p','unsigned_user')";
         await using var cmd = new NpgsqlCommand($"""
             select jsonb_build_object(
                 'category_id', category_id,

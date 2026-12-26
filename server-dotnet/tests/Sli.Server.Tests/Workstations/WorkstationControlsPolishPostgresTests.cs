@@ -102,7 +102,7 @@ public sealed class WorkstationControlsPolishPostgresTests
                 """, ct));
             Assert.Equal(true, await Ws.Scalar(db, """
                 select display_name_en='Programs in user folders' and display_name_ru='Программы из папок пользователя'
-                    and not severity_chosen and severity='low' and version=1
+                    and severity_chosen and severity='low' and version=1
                 from public.workstation_unwanted_software_categories625 where category_id='unsigned_user'
                 """, ct));
             Assert.Equal(true, await Ws.Scalar(db, """
@@ -116,7 +116,7 @@ public sealed class WorkstationControlsPolishPostgresTests
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         Assert.Equal(true, await Ws.Scalar(owner, """
             select display_name_en='Software in the user profile (AppData / Temp)'
-                and display_name_ru='ПО в профиле пользователя (AppData / Temp)'
+                and display_name_ru='ПО в профиле пользователя (AppData / Temp)' and severity='low'
                 and to_regclass('public.workstation_software_originals761') is null
                 and not (to_jsonb(c) ?| array['version','severity_chosen'])
             from public.workstation_unwanted_software_categories625 c where category_id='unsigned_user'
@@ -135,6 +135,76 @@ public sealed class WorkstationControlsPolishPostgresTests
             where o.category_id='ai'
             """, ct));
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
+    [InlineData("read committed", null)]
+    [InlineData("read committed", "Local profile rule")]
+    [InlineData("repeatable read", "Local profile rule")]
+    [InlineData("serializable", "Local profile rule")]
+    public async Task Category_rollback_waits_for_a_concurrent_explicit_high_before_checking_the_row(
+        string isolation, string? customName)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 761);
+        string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        string rollback = await File.ReadAllTextAsync(Path.ChangeExtension(migration, ".rollback.sql"), ct);
+        await using var writer = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await using var attempt = await fixture.Pg.OpenAsync(ct);
+        // Commit the local label first, so the rollback's name restoration cannot update this row.
+        if (customName is not null)
+            Assert.Equal(customName, await Ws.Scalar(writer, """
+                update public.workstation_unwanted_software_categories625 set display_name_en=@p0
+                where category_id='unsigned_user' returning display_name_en
+                """, ct, customName));
+        Assert.Equal(isolation, await Ws.Scalar(attempt,
+            "select set_config('default_transaction_isolation', @p0, false)", ct, isolation));
+        Assert.Equal(isolation, await Ws.Scalar(attempt, "show transaction_isolation", ct));
+        await using var tx = await writer.BeginTransactionAsync(ct);
+        Assert.Equal(2L, await Ws.Scalar(writer, """
+            update public.workstation_unwanted_software_categories625
+            set severity='high',severity_chosen=true,version=version+1 where category_id='unsigned_user'
+            returning version
+            """, ct));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+
+        // The writer has not committed yet. Wait for the real lock conflict, not a timing assumption.
+        var pending = PostCollectionPostgres.Sql(attempt, rollback, ct);
+        bool blocked = false;
+        while (!pending.IsCompleted)
+        {
+            blocked = (bool)(await Ws.Scalar(writer, """
+                select exists(select from pg_locks where pid=@p0 and not granted
+                    and relation='public.workstation_unwanted_software_categories625'::regclass
+                    and mode='AccessExclusiveLock' and pg_backend_pid()=any(pg_blocking_pids(pid)))
+                """, ct, attempt.ProcessID))!;
+            if (blocked) break;
+            await Task.Delay(10, ct);
+        }
+        Assert.True(blocked);
+        await tx.CommitAsync(ct);
+        PostgresException? refusal = null;
+        try { await pending; }
+        catch (PostgresException error)
+        {
+            refusal = error;
+            await PostCollectionPostgres.Sql(attempt, "rollback", ct);
+        }
+        Assert.Equal(isolation, await Ws.Scalar(attempt, "show default_transaction_isolation", ct));
+        Assert.Equal(isolation, await Ws.Scalar(attempt, "show transaction_isolation", ct));
+
+        // Read the committed state even if a faulty rollback dropped the marker and version.
+        await using var fresh = await writer.BeginTransactionAsync(ct);
+        var state = Assert.IsType<string>(await Ws.Scalar(writer, """
+            select concat_ws('|', (select max(version) from public.schema_migrations), display_name_en, severity,
+                coalesce(to_jsonb(c)->>'severity_chosen','missing'), coalesce(to_jsonb(c)->>'version','missing'))
+            from public.workstation_unwanted_software_categories625 c where category_id='unsigned_user'
+            """, ct));
+        await fresh.CommitAsync(ct);
+        Assert.Equal(("55000", $"761|{customName ?? "Programs in user folders"}|high|true|2"),
+            (refusal?.SqlState ?? "committed", state));
+        Assert.Equal("workstation_software_categories761_rollback_explicit_high", refusal?.MessageText);
     }
 
     [Fact]
