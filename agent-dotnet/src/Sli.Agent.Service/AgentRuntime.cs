@@ -67,6 +67,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private DateTimeOffset? _nextSoftwareRead;
     private string? _softwareHost;
     private IWindowsAudit? _audit = audit;
+    private DcAuditGroupPolicy? _dcPolicy;
     private NpsWindowsAudit? _npsAudit;
     private SnapshotCapture? _snapshots;
     private FileAuditManager? _fileAudit;
@@ -318,6 +319,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 filterSecurity: policy.AdDc is not null, workstation: policy.AdDc is null ? workstation : null,
                 firewallSecurity: firewallSecurity) : null);
             if (OperatingSystem.IsWindows()) _audit ??= new NativeWindowsAudit(Path.Combine(_options.StateDir, "audit"), _files);
+            JsonObject? dcPolicyReport = null;
+            if (OperatingSystem.IsWindows() && transportFactory is null && policy.AdDc != null && state == "active"
+                && policy.DcAuditReportV1 && policy.WindowsAuditV2 && ServerCaPin.IsFingerprint(_options.CaFingerprint))
+            {
+                try
+                {
+                    _dcPolicy ??= new DcAuditGroupPolicy(Path.Combine(_options.StateDir, "audit"), _files);
+                    using var verifier = http.DcPolicyVerificationKey();
+                    dcPolicyReport = _dcPolicy.Reconcile(assignment, verifier, Guid.Parse(_identity.AgentId), policy.Revision, clock.GetUtcNow());
+                    if (dcPolicyReport != null && _audit is NativeWindowsAudit native) native.RefreshPolicyReadback();
+                }
+                catch (Exception exception) when (Skip(exception, "dc_audit_policy_unavailable")) { }
+            }
             var fileStarted = clock.GetTimestamp();
             var fileBudget = TimeSpan.Zero;
             var fileDeadline = clock.GetUtcNow();
@@ -425,6 +439,9 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     && dcAudit["families"]?["domain_controller"] is JsonObject)
                     try { if (_snapshots.LocalHealth(clock.GetUtcNow(), cancellationToken) is { } localHealth) dcAudit["dc_health"] = localHealth; }
                     catch (Exception exception) when (Skip(exception, "dc_health_unavailable")) { }
+                if (dcPolicyReport != null && auditReport["windows_audit"] is JsonObject dcValues
+                    && dcValues["dc_audit_support"]?.ToString() == "v1" && dcValues["families"]?["domain_controller"] != null)
+                    dcValues[DcAuditPolicyCommand.Capability] = dcPolicyReport;
                 WindowsAuditManager.SignDcPatchReport(auditReport, _identity.Signer);
                 try { await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false); }
                 catch (TransportException exception) when (Refused(exception) && Skip(exception, exception.Code)) { }
@@ -1213,13 +1230,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             catch (Exception error) when (error is FormatException or CryptographicException) { throw new AgentException("agent_config_invalid"); }
         }
         var server = new Uri(_options.ServerUrl);
-        var current = AgentHttp.Create(server, identity?.Certificate, roots, _options.CaFingerprint);
+        // Only the TLS leaf authenticated by the pinned identity pool can authorize a command.
+        // Never take a verification key from the assignment or from the agent itself.
+        byte[]? primaryLeaf = null, nextLeaf = null;
+        var current = AgentHttp.Create(server, identity?.Certificate, roots, _options.CaFingerprint,
+            bytes => Volatile.Write(ref primaryLeaf, bytes));
         try
         {
             var next = nextCa is null ? null : AgentHttp.Create(server, identity?.Certificate,
                 new X509Certificate2Collection(X509CertificateLoader.LoadCertificate(Convert.FromBase64String(nextCa.Certificate))),
-                nextCa.Fingerprint);
-            return new AgentHttpClient(current, clientCertificateConfigured: identity is not null, nextServer: next);
+                nextCa.Fingerprint, bytes => Volatile.Write(ref nextLeaf, bytes));
+            return new AgentHttpClient(current, clientCertificateConfigured: identity is not null, nextServer: next,
+                verifiedServer: identity != null && ServerCaPin.IsFingerprint(_options.CaFingerprint)
+                    ? useNext => useNext ? Volatile.Read(ref nextLeaf) : Volatile.Read(ref primaryLeaf) : null);
         }
         catch
         {

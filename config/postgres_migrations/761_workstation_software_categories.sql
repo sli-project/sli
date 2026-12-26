@@ -4,6 +4,7 @@ select pg_advisory_xact_lock(hashtext('sli_workstation_software_categories761'))
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not exists(select 1 from public.schema_migrations where version=759 and name='password_first_pass')
+       or not exists(select 1 from public.schema_migrations where version=760 and name='agent_dc_gap_list')
        or exists(select 1 from public.schema_migrations where version>=761) then
         raise exception 'workstation_software_categories761_preflight' using errcode='55000';
     end if;

@@ -1,92 +1,119 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { api, type AgentDcGapSummary } from "../../api/client";
-import { Button, Select } from "../../design-system";
+import { useEffect, useId, useState } from "react";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { api, type AgentDcGapItem } from "../../api/client";
+import { Button, DataTable, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
-import { formatDateTime, localDateTimeToUtc, utcToLocalDateTimeInput } from "../../shared/date-time";
+import { formatDateTime } from "../../shared/date-time";
+import { EMPTY_VALUE } from "../../shared/format";
 
 type Props = { agentId: string; sessionKey: string; timeZone: string };
-type Minutes = 5 | 20;
+type Days = 7 | 30;
+type PageParam = { to: string | null; cursor: string | null };
 
-export function AgentDcGapHistory(props: Props) {
-  const [open, setOpen] = useState(false);
-  return <details onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{t("agents.dcGaps.title")}</summary>
-    {open ? <GapHistory {...props}/> : null}
-  </details>;
+function gapReasons(item: AgentDcGapItem): string {
+  const parts: string[] = [];
+  if (item.bookmark_recovered) parts.push(t("agents.dcGaps.reason.recovered"));
+  if (item.oversized_records > 0) parts.push(t("agents.dcGaps.reason.oversized"));
+  if (item.read_error) parts.push(t("agents.dcGaps.reason.readError"));
+  if (item.channel_reset) parts.push(t("agents.dcGaps.reason.reset"));
+  if (item.transport_gap) parts.push(t("agents.dcGaps.reason.transport"));
+  return parts.length ? parts.join(", ") : EMPTY_VALUE;
 }
 
-function GapHistory({ agentId, sessionKey, timeZone }: Props) {
-  const [range, setRange] = useState<{ minutes: Minutes; before: string | null }>({ minutes: 20, before: null });
-  const [minutes, setMinutes] = useState<Minutes>(20);
-  const [before, setBefore] = useState("");
-  const [invalid, setInvalid] = useState(false);
-  const query = useQuery({
-    queryKey: ["agent-dc-gaps", sessionKey, agentId, range],
-    queryFn: ({ signal }) => api.agentDcGaps(agentId, range.minutes, range.before, signal),
-    retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false,
+function gapTime(item: AgentDcGapItem, timeZone: string) {
+  const observedShort = formatDateTime(item.observed_at_utc, timeZone, { withYear: false });
+  if (observedShort !== EMPTY_VALUE) {
+    return <span title={formatDateTime(item.observed_at_utc, timeZone, { seconds: true })}>{observedShort}</span>;
+  }
+  const receivedShort = formatDateTime(item.received_at_utc, timeZone, { withYear: false });
+  if (receivedShort !== EMPTY_VALUE) {
+    return <span title={formatDateTime(item.received_at_utc, timeZone, { seconds: true })}>{receivedShort}</span>;
+  }
+  return EMPTY_VALUE;
+}
+
+export function AgentDcGapHistory({ agentId, sessionKey, timeZone }: Props) {
+  const [days, setDays] = useState<Days>(7);
+  const headingId = useId();
+  const queryClient = useQueryClient();
+  const queryKey = ["agent-dc-gaps", sessionKey, agentId, days] as const;
+
+  const query = useInfiniteQuery({
+    queryKey,
+    initialPageParam: { to: null, cursor: null } as PageParam,
+    queryFn: ({ pageParam, signal }) => api.agentDcGapHistory(agentId, days, pageParam, signal),
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more && lastPage.next_cursor
+        ? { to: lastPage.to_utc, cursor: lastPage.next_cursor }
+        : undefined,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
-  const load = (end: string | null, duration: Minutes) => {
-    setInvalid(false);
-    setMinutes(duration);
-    try { setBefore(utcToLocalDateTimeInput(end, timeZone)); }
-    catch { setBefore(""); }
-    if (range.before === end && range.minutes === duration) void query.refetch();
-    else setRange({ minutes: duration, before: end });
-  };
-  const data = query.data;
-  const date = (value: string) => formatDateTime(value, timeZone, { seconds: true });
-  return <>
-    <p>{t("agents.dcGaps.explain")}</p>
-    <form onSubmit={(event) => {
-      event.preventDefault();
-      try {
-        const end = before ? localDateTimeToUtc(before, timeZone) : null;
-        if (before && !end) setInvalid(true);
-        else load(end, minutes);
-      } catch { setInvalid(true); }
-    }}>
-      <label className="sli-ds-field">{t("agents.dcGaps.before", { zone: timeZone })}
-        <input type="datetime-local" value={before} onChange={(event) => setBefore(event.target.value)}/>
-      </label>
-      <Select id="agent-dc-gap-minutes" label={t("agents.dcGaps.duration")} value={String(minutes)}
-        options={[{ value: "20", label: t("agents.dcGaps.twenty") }, { value: "5", label: t("agents.dcGaps.five") }]}
-        onChange={(value) => setMinutes(value === "5" ? 5 : 20)}/>
-      <Button type="submit" disabled={query.isFetching}>{t("filters.apply")}</Button>
-      <Button type="button" disabled={query.isFetching} onClick={() => load(null, 20)}>{t("agents.dcGaps.now")}</Button>
-    </form>
-    {invalid || query.isError ? <p role="alert">{t("agents.dcGaps.failed")}</p>
-      : !data || query.isFetching ? <p role="status">{t("state.loading")}</p>
-      : <>
-        {data.last_gap_observed_utc && data.suggested_end_utc ? <p>
-          <Button onClick={() => load(data.suggested_end_utc, 20)}>
-            {t("agents.dcGaps.jump", { date: date(data.last_gap_observed_utc) })}</Button>{" "}
-          {t("agents.dcGaps.clock")}
-        </p> : null}
-        <p>{date(data.from_utc)} – {date(data.to_utc)} · {t("agents.dcGaps.checked", { count: data.checked_packets })}</p>
-        {!data.supported ? <p role="status">{t("agents.dcGaps.unsupported")}</p> : null}
-        {data.capped ? <p role="status">{t("agents.dcGaps.partial")}</p> : null}
-        {data.items.length ? <GapReasons data={data} date={date}/> : !data.capped
-          ? <p>{t(data.checked_packets ? "agents.dcGaps.clear" : "agents.dcGaps.empty")}</p> : null}
-        {data.can_read_earlier ? <Button onClick={() => load(data.from_utc, range.minutes)}>
-          {t("agents.dcGaps.previous")}</Button> : null}
-      </>}
-  </>;
-}
 
-function GapReasons({ data, date }: { data: AgentDcGapSummary; date: (value: string) => string }) {
-  return <><ul>{data.items.map((item) => <li key={item.channel ?? "unknown"}>
-    <strong>{item.channel ?? t("agents.dcGaps.unknownChannel")}</strong>{" · "}
-    {t("agents.dcGaps.packet", { count: item.packets, date: date(item.last_received_utc) })}
-    <ul>
-      {item.unknown > 0 && <li>{t("agents.dcGaps.unknown", { count: item.unknown })}</li>}
-      {item.read_errors > 0 && <li>{t("agents.dcGaps.read", { count: item.read_errors })}</li>}
-      {item.channel_resets > 0 && <li>{t("agents.dcGaps.reset", { count: item.channel_resets })}</li>}
-      {item.bookmark_recoveries > 0 && <li>{t("agents.dcGaps.recovered", { count: item.bookmark_recoveries })}</li>}
-      {item.transport_gaps > 0 && <li>{t("agents.dcGaps.transport", { count: item.transport_gaps })}</li>}
-      {item.oversized_packets > 0 && <li>{t("agents.dcGaps.oversized", {
-        count: item.oversized_packets, markers: item.oversized_records,
-      })}</li>}
-    </ul>
-  </li>)}</ul><p>{t("agents.dcGaps.combined")}</p></>;
+  useEffect(() => () => {
+    void queryClient.cancelQueries({ queryKey: ["agent-dc-gaps", sessionKey, agentId, days], exact: true });
+  }, [queryClient, sessionKey, agentId, days]);
+
+  const pages = query.data?.pages ?? [];
+  const rows: AgentDcGapItem[] = [];
+  const seen = new Set<string>();
+  for (const page of pages) {
+    for (const item of page.items) {
+      if (seen.has(item.packet_id)) continue;
+      seen.add(item.packet_id);
+      rows.push(item);
+    }
+  }
+  const hasMore = Boolean(query.hasNextPage);
+  const initialError = query.isError && pages.length === 0;
+  const nextPageError = query.isFetchNextPageError;
+
+  const columns: TableColumn<AgentDcGapItem>[] = [
+    { key: "time", label: t("agents.dcGaps.col.time"), kind: "datetime", render: (row) => gapTime(row, timeZone) },
+    { key: "channel", label: t("agents.dcGaps.col.channel"), wrap: true, render: (row) => row.channel?.trim() || EMPTY_VALUE },
+    { key: "events", label: t("agents.dcGaps.col.events"), render: () => EMPTY_VALUE },
+    { key: "reason", label: t("agents.dcGaps.col.reason"), wrap: true, render: (row) => gapReasons(row) },
+  ];
+
+  return <section className="sli-agent-dc-gaps" aria-labelledby={headingId}>
+    <div className="sli-agent-dc-gaps__header">
+      <h3 id={headingId} className="sli-agent-dc-gaps__title">{t("agents.dcGaps.title")}</h3>
+      <div className="sli-agent-dc-gaps__periods" role="group" aria-label={t("agents.dcGaps.title")}>
+        <Button variant={days === 7 ? "primary" : "ghost"} aria-pressed={days === 7} onClick={() => setDays(7)}>
+          {t("agents.dcGaps.period.7d")}
+        </Button>
+        <Button variant={days === 30 ? "primary" : "ghost"} aria-pressed={days === 30} onClick={() => setDays(30)}>
+          {t("agents.dcGaps.period.30d")}
+        </Button>
+      </div>
+    </div>
+    {query.isPending ? <p role="status">{t("state.loading")}</p>
+      : initialError ? <div className="sli-agent-dc-gaps__error">
+        <p role="alert">{t("agents.dcGaps.loadError")}</p>
+        <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
+      </div>
+      : <>
+        <DataTable
+          rows={rows}
+          columns={columns}
+          rowKey={(row) => row.packet_id}
+          labelledBy={headingId}
+          showFooter={false}
+          stickyHeader={false}
+          showEmptyColumns
+          emptyContent={t("agents.dcGaps.empty")}
+        />
+        {nextPageError ? <div className="sli-agent-dc-gaps__error">
+          <p role="alert">{t("agents.dcGaps.loadError")}</p>
+          <Button onClick={() => void query.fetchNextPage()}>{t("state.retry")}</Button>
+        </div>
+          : hasMore ? <div className="sli-agent-dc-gaps__actions">
+            <Button disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
+              {t(query.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}
+            </Button>
+          </div> : null}
+      </>}
+  </section>;
 }

@@ -62,11 +62,66 @@ internal static class AgentDcGapHistory
         left join gaps g on true order by g.received_at desc
         """;
 
+    private const int PageSize = 100;
+
+    // Count one extra key for continuation. Only fetch envelopes for the returned page.
+    internal static string ListQuery(bool hasCursor) => $$"""
+        with gaps as materialized (
+            select packet_id,received_at,dc_gap607
+            from public.sli_agent_receipts
+            where agent_id=@agent and received_at>=@start and received_at<@end
+              and dc_gap607 is not null and module_id='sli.windows.ad-dc'
+              and receipt->>'status'='committed'
+              {{(hasCursor ? "and (received_at,packet_id)<(@cursor_at,@cursor_packet)" : "")}}
+            order by received_at desc,packet_id desc limit {{PageSize + 1}}
+        ), page as materialized (
+            select *,count(*) over ()>{{PageSize}} as has_more from gaps
+            order by received_at desc,packet_id desc limit {{PageSize}}
+        )
+        select p.packet_id,p.received_at,p.has_more,p.dc_gap607,
+               r.envelope->>'observed_at_utc',r.envelope->>'record_count',r.envelope->>'filtered_count',
+               r.envelope->'lost_count'='null'::jsonb,r.envelope->'lost_count'='0'::jsonb
+        from page p cross join lateral (
+            select envelope from public.sli_agent_receipts where packet_id=p.packet_id offset 0
+        ) r
+        order by p.received_at desc,p.packet_id desc
+        """;
+
+    private static bool TryParseCursor(string raw, out DateTimeOffset receivedAt, out Guid packetId)
+    {
+        receivedAt = default;
+        packetId = default;
+        int sep = raw.IndexOf('|');
+        if (sep <= 0 || sep != raw.LastIndexOf('|')) return false;
+        return Iso8601.TryParseUtc(raw[..sep], out receivedAt)
+            && Guid.TryParseExact(raw[(sep + 1)..], "D", out packetId);
+    }
+
+    private static short? ValidatedCode(short? code, string? recordsText, string? filteredText, bool unknownLoss, bool zeroLoss)
+    {
+        if (code is not short value) return null;
+        long? lost = unknownLoss ? null : zeroLoss ? 0L : -1L;
+        if (!long.TryParse(recordsText, NumberStyles.None, CultureInfo.InvariantCulture, out long records)
+            || !long.TryParse(filteredText, NumberStyles.None, CultureInfo.InvariantCulture, out long filtered)
+            || !AgentDcGap.Valid(value, records, filtered, lost))
+            return null;
+        return value;
+    }
+
     internal static async Task<JsonElement> ReadAsync(NpgsqlConnection db, NpgsqlTransaction tx,
         IQueryCollection parameters, IAgentControlAudit audit, string actor, DateTimeOffset now, CancellationToken ct)
     {
-        if (parameters.Any(p => p.Key is not ("agent_id" or "before" or "minutes") || p.Value.Count != 1))
+        if (parameters.Any(p => p.Key is not ("agent_id" or "before" or "minutes" or "days" or "to" or "cursor") || p.Value.Count != 1))
             throw new AgentControlException("invalid_agent_gap_query");
+        if (parameters.ContainsKey("days"))
+        {
+            if (parameters.ContainsKey("minutes") || parameters.ContainsKey("before"))
+                throw new AgentControlException("invalid_agent_gap_query");
+            return await ReadDaysAsync(db, tx, parameters, audit, actor, now, ct);
+        }
+        if (parameters.ContainsKey("to") || parameters.ContainsKey("cursor"))
+            throw new AgentControlException("invalid_agent_gap_query");
+
         Guid agent = AgentControlJson.Id(parameters["agent_id"].ToString());
         int minutes = parameters["minutes"].ToString() switch {
             "" or "20" => 20, "5" => 5, _ => throw new AgentControlException("invalid_agent_gap_query")
@@ -113,14 +168,8 @@ internal static class AgentDcGapHistory
                 capped = reader.GetBoolean(0);
                 checkedPackets = reader.GetInt32(8);
                 if (reader.IsDBNull(1)) continue;
-                short? code = reader.IsDBNull(2) ? null : reader.GetInt16(2);
-                if (code is short value)
-                {
-                    long? lost = reader[5] is true ? null : reader[6] is true ? 0L : -1L;
-                    if (!long.TryParse(reader[3] as string, NumberStyles.None, CultureInfo.InvariantCulture, out long records)
-                        || !long.TryParse(reader[4] as string, NumberStyles.None, CultureInfo.InvariantCulture, out long filtered)
-                        || !AgentDcGap.Valid(value, records, filtered, lost)) code = null;
-                }
+                short? code = ValidatedCode(reader.IsDBNull(2) ? null : reader.GetInt16(2),
+                    reader[3] as string, reader[4] as string, reader[5] is true, reader[6] is true);
                 string? channel = code.HasValue ? AgentDcGap.Channel(code.Value) : AgentDcGap.LegacyChannel(reader[7] as string);
                 if (!totals.TryGetValue(channel ?? "", out var item))
                     totals[channel ?? ""] = item = new Totals(channel, reader.GetDateTime(1));
@@ -137,6 +186,88 @@ internal static class AgentDcGapHistory
                 read_errors = row.Failed, channel_resets = row.Reset, bookmark_recoveries = row.Recovered,
                 transport_gaps = row.Transport, oversized_packets = row.Oversized, oversized_records = row.Markers
             })
+        });
+    }
+
+    private static async Task<JsonElement> ReadDaysAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        IQueryCollection parameters, IAgentControlAudit audit, string actor, DateTimeOffset now, CancellationToken ct)
+    {
+        Guid agent = AgentControlJson.Id(parameters["agent_id"].ToString());
+        int days = parameters["days"].ToString() switch {
+            "7" => 7, "30" => 30, _ => throw new AgentControlException("invalid_agent_gap_query")
+        };
+        var end = Iso8601.Truncate(now);
+        if (parameters.ContainsKey("to") &&
+            (!Iso8601.TryParseUtc(parameters["to"].ToString(), out end) || end > now || end <= now.AddDays(-days)))
+            throw new AgentControlException("invalid_agent_gap_query");
+        var start = end.AddDays(-days);
+        bool hasCursor = parameters.ContainsKey("cursor");
+        DateTimeOffset cursorAt = default;
+        Guid cursorPacket = default;
+        if (hasCursor && (!TryParseCursor(parameters["cursor"].ToString(), out cursorAt, out cursorPacket)
+            || cursorAt < start || cursorAt >= end))
+            throw new AgentControlException("invalid_agent_gap_query");
+
+        bool supported;
+        await using (var gate = new NpgsqlCommand($$"""
+            select {{AgentDcGap.Available}}
+            from public.sli_agents a
+            where id=@agent and exists(select from jsonb_array_elements(a.assigned_modules) m
+                where m->>'module_id'='sli.windows.ad-dc' or m='"sli.windows.ad-dc"'::jsonb)
+            """, db, tx) { CommandTimeout = 3 })
+        {
+            gate.Parameters.AddWithValue("agent", agent);
+            await using var reader = await gate.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) throw new AgentControlException("agent_not_found", 404);
+            supported = reader.GetBoolean(0);
+        }
+
+        string? nextCursor = null;
+        var items = new List<object>();
+        if (supported)
+        {
+            await using var command = new NpgsqlCommand(ListQuery(hasCursor), db, tx) { CommandTimeout = 3 };
+            command.Parameters.AddWithValue("agent", agent);
+            command.Parameters.AddWithValue("start", start.UtcDateTime);
+            command.Parameters.AddWithValue("end", end.UtcDateTime);
+            if (hasCursor)
+            {
+                command.Parameters.AddWithValue("cursor_at", cursorAt.UtcDateTime);
+                command.Parameters.AddWithValue("cursor_packet", cursorPacket);
+            }
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                Guid packetId = reader.GetGuid(0);
+                string receivedAt = Iso8601.Format(reader.GetDateTime(1));
+                if (items.Count == PageSize - 1 && reader.GetBoolean(2))
+                    nextCursor = $"{receivedAt}|{packetId:D}";
+                short? code = ValidatedCode(reader.GetInt16(3),
+                    reader[5] as string, reader[6] as string, reader[7] is true, reader[8] is true);
+                string? observedAt = Iso8601.TryParseUtc(reader[4] as string, out var parsedObserved)
+                    ? Iso8601.Format(parsedObserved) : null;
+                items.Add(new {
+                    packet_id = packetId,
+                    observed_at_utc = observedAt,
+                    received_at_utc = receivedAt,
+                    channel = code.HasValue ? AgentDcGap.Channel(code.Value) : null,
+                    read_error = code is short v1 && (v1 & AgentDcGap.ReadError) != 0,
+                    channel_reset = code is short v2 && (v2 & AgentDcGap.Reset) != 0,
+                    bookmark_recovered = code is short v3 && (v3 & AgentDcGap.Recovered) != 0,
+                    transport_gap = code is short v4 && (v4 & AgentDcGap.Transport) != 0,
+                    oversized_records = code is short v5 ? AgentDcGap.Markers(v5) : 0,
+                });
+            }
+        }
+        await audit.AppendAsync(db, tx, "agent_list", actor, "agents", new { }, ct);
+        return JsonSerializer.SerializeToElement(new {
+            days,
+            from_utc = Iso8601.Format(start),
+            to_utc = Iso8601.Format(end),
+            supported,
+            has_more = nextCursor is not null,
+            next_cursor = nextCursor,
+            items,
         });
     }
 }

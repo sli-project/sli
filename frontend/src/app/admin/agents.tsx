@@ -25,12 +25,12 @@ import { AgentDeploymentPanel } from "./agent-deployment";
 import { AgentDeliveryDiagnostics } from "./agent-delivery-diagnostics";
 import { AgentEventlogDiagnostics } from "./agent-eventlog-diagnostics";
 import { AgentDcGapHistory } from "./agent-dc-gap-history";
-import { securityEventAgeCardEligible, securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
+import { securityEventAgeCardEligible, securityEventCardTime, validSecurityEventAge } from "./agent-event-age-view";
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
 import { AgentRegistrationKeys, AgentRegistrationLimits } from "./agent-registration-settings";
 import { collectionDiagnosis, disabledDcSettings, missingAuditSetting } from "./collection-diagnosis";
-import { agentAvailability, agentCounts, agentObservationFor, agentObservations, inventoryProvesNewerHeartbeat, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
+import { agentAvailability, agentCounts, agentObservationFor, agentObservations, inventoryProvesNewerHeartbeat, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentAvailability, type AgentObservation } from "./agent-state";
 import { statusSources } from "./status-view";
 import "./status.css";
 
@@ -160,6 +160,20 @@ function agentCollectionState(
 
 function collectionAction(status: ReturnType<typeof agentCollectionState>) {
   return status.href ? <a href={status.href} onClick={(event) => event.stopPropagation()}>{status.action}</a> : status.action;
+}
+function dcConnectionValue(
+  agent: AgentItem,
+  availability: AgentAvailability | undefined,
+  timeZone: string,
+) {
+  if (agent.status !== "active") return t("agents.disabled");
+  if (!availability || availability.state === "unknown") return EMPTY_VALUE;
+  const lastSeen = formatDateTime(agent.last_seen, timeZone, { withYear: false });
+  if (availability.state === "online" || availability.state === "silent") {
+    return lastSeen !== EMPTY_VALUE ? `${t("agents.online")} · ${lastSeen}` : t("agents.online");
+  }
+  if (!agent.last_seen) return t("agents.notConnected");
+  return lastSeen !== EMPTY_VALUE ? `${t("agents.offline")} · ${lastSeen}` : t("agents.offline");
 }
 function auditDisabled(agent: AgentItem): number | null {
   const report = agent.windows_audit;
@@ -396,6 +410,8 @@ function AgentsContent() {
   const selectedApplying = Boolean(selected && isApplyingCollectionPolicy(selected, selectedObserved, setupCheckedAt));
   const selectedState = selected && collectionState(selected);
   const auditRole = selected && computerRole(selected);
+  const hasDcModule = Boolean(selected?.assigned_modules.some((module) => moduleId(module) === "sli.windows.ad-dc"));
+  const isDcCard = Boolean(selected && (auditRole === "domain_controller" || (!auditRole && hasDcModule)));
   const dcAudit = selected && auditRole === "domain_controller" && agentHasDcAudit(selected);
   const workstationAudit = selected && auditRole === "workstation" && moduleEnabled(selected, "sli.workstations");
   const fileAudit = selected && auditRole === "file_server" && moduleEnabled(selected, "sli.file-audit");
@@ -410,7 +426,7 @@ function AgentsContent() {
     ...(selected?.policy_audit?.length || selected?.policy_audit_next_cursor ? [{ key: "history", label: t("agents.audit") }] : []),
   ];
   const activeCardTab = tabs.some(({ key }) => key === cardTab) ? cardTab : "status";
-  const showEventAge = activeCardTab === "status" && !!selected && securityEventAgeCardEligible(selected)
+  const showEventAge = activeCardTab === "status" && isDcCard && !!selected && securityEventAgeCardEligible(selected)
     && !(listed ? inventory.isError : card.isError)
     && Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"));
   const eventAge = useQuery({
@@ -538,15 +554,21 @@ function AgentsContent() {
       <Tabs items={tabs} active={activeCardTab} onChange={(tab) => setCardView({ id: selectedId, tab })}><TabList label={agentHostName(selected)}/><TabPanel>
       {activeCardTab === "status" ? <section>
         <FactList facts={[
-          { label: t("agents.connection"), value: selected.status !== "active" ? t("agents.disabled")
-            : selectedAvailability?.state === "unknown" ? EMPTY_VALUE
-            : selectedAvailability?.state === "online" || selectedAvailability?.state === "silent" ? t("agents.online")
-            : selected.last_seen ? t("agents.offline") : t("agents.notConnected") },
-          { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
-          ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
-          { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
-          { label: t("systemStatus.lastData"), value: date(selected.last_packet_at) },
-          ...(showEventAge && !eventAge.isPending ? securityEventAgeFacts(ageSample, timeZone) : []),
+          ...(isDcCard ? [
+            { label: t("agents.connection"), value: dcConnectionValue(selected, selectedAvailability, timeZone) },
+            { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
+            { label: t("agents.lastSecurityEvent"), value: showEventAge && !eventAge.isPending ? securityEventCardTime(ageSample, timeZone) : EMPTY_VALUE },
+            ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
+          ] : [
+            { label: t("agents.connection"), value: selected.status !== "active" ? t("agents.disabled")
+              : selectedAvailability?.state === "unknown" ? EMPTY_VALUE
+              : selectedAvailability?.state === "online" || selectedAvailability?.state === "silent" ? t("agents.online")
+              : selected.last_seen ? t("agents.offline") : t("agents.notConnected") },
+            { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
+            ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
+            { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
+            { label: t("systemStatus.lastData"), value: date(selected.last_packet_at) },
+          ]),
           ...selected.assigned_modules.flatMap((module) => typeof module !== "string" && module.enabled && module.error_code === "agent_module_unsupported"
             ? [{ label: agentModuleName(module.module_id), value: t("agents.moduleUnsupported") }] : []),
           { label: t("agents.computerRole"), value: selected.windows_product_type || selected.dc_role_confirmation ? roleLabel(selected) :
@@ -566,7 +588,7 @@ function AgentsContent() {
         <AgentRemovalStatus removal={selected.removal}/>
         {!(listed ? inventory.isError : card.isError)
           && (access?.platform_owner || access?.capabilities.includes("access.manage"))
-          && selected.assigned_modules.some((module) => moduleId(module) === "sli.windows.ad-dc")
+          && isDcCard && hasDcModule
           ? <AgentDcGapHistory key={JSON.stringify([sessionKey, selected.id, selected.policy_revision, timeZone])}
             agentId={selected.id} sessionKey={sessionKey} timeZone={timeZone}/> : null}
         {selected.certificates.length ? <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/> : null}

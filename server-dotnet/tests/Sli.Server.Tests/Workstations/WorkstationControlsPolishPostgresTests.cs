@@ -43,6 +43,31 @@ public sealed class WorkstationControlsPolishPostgresTests
         json is null ? [] : JsonNode.Parse(json)!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
 
     [Fact]
+    public async Task Category_upgrade_refuses_missing_agent_dc_gap_list_without_changing_categories()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 759);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        const string categories = """
+            select jsonb_agg(to_jsonb(c) order by c.category_id)::text
+            from public.workstation_unwanted_software_categories625 c
+            """;
+        var before = Assert.IsType<string>(await Ws.Scalar(owner, categories, ct));
+
+        string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Pg.ApplyFileAsync(migration, null, ct));
+        Assert.Contains("workstation_software_categories761_preflight", refused.Message);
+        Assert.Equal(before, await Ws.Scalar(owner, categories, ct));
+        Assert.Equal(true, await Ws.Scalar(owner, """
+            select exists(select from public.schema_migrations where version=759 and name='password_first_pass')
+                and not exists(select from public.schema_migrations where version>759)
+                and to_regclass('public.workstation_software_originals761') is null
+                and to_regclass('public.workstation_software_names_restore761') is null
+            """, ct));
+    }
+
+    [Fact]
     public async Task Category_upgrade_preserves_local_edits_and_missing_rows_across_rollback_and_reapply()
     {
         var ct = TestContext.Current.CancellationToken;

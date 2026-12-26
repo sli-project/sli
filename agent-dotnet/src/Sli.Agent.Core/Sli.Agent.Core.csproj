@@ -4,6 +4,7 @@
     <AssemblyName>Sli.Agent.Core</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" />
     <ProjectReference Include="..\Sli.Agent.Protocol\Sli.Agent.Protocol.csproj" />
   </ItemGroup>
   <ItemGroup>

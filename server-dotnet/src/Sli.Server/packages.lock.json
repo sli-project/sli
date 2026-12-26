@@ -75,7 +75,8 @@
       "sli.agent.core": {
         "type": "Project",
         "dependencies": {
-          "Sli.Agent.Protocol": "[0.2.2, )"
+          "BouncyCastle.Cryptography": "[2.7.0, 2.7.0]",
+          "Sli.Agent.Protocol": "[0.3.5, )"
         }
       },
       "sli.agent.protocol": {
@@ -84,7 +85,7 @@
       "sli.gpo.snapshotmodel": {
         "type": "Project",
         "dependencies": {
-          "Sli.Agent.Protocol": "[0.2.2, )"
+          "Sli.Agent.Protocol": "[0.3.5, )"
         }
       }
     }
