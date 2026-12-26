@@ -221,6 +221,10 @@ the reinstallation from the same directory.
 sudo apt remove sli && sudo apt-get install --no-remove ./*.deb && sudo sli-setup --reuse-existing
 ```
 
+After `sudo sli-remove` without `--purge-data`, install the same SLI version
+again and run `sudo sli-setup`. It finds the retained data and restores the
+removed service files by itself.
+
 Remove stops SLI and its databases and keeps their data. Packages only stage the
 new candidate. Setup runs the new verified coordinator: it checks the saved
 installation, fences writers, captures a complete checkpoint and verifies its

@@ -223,6 +223,10 @@ sha256sum --check --strict SHA256SUMS && sudo apt-get update && sudo apt-get -s 
 sudo apt remove sli && sudo apt-get install --no-remove ./*.deb && sudo sli-setup --reuse-existing
 ```
 
+После `sudo sli-remove` без `--purge-data` установите ту же версию SLI заново и
+запустите `sudo sli-setup`. Программа сама найдёт сохранённые данные и
+восстановит удалённые файлы служб.
+
 Удаление останавливает SLI и его БД, сохраняя данные. Пакеты подготавливают
 новый выпуск. Setup проверяет сохранённую установку, блокирует запись, создаёт
 полную контрольную точку и проверяет её содержимое и согласованность. Затем

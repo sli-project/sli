@@ -943,6 +943,45 @@ class Host:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600:
             raise HostError("native_preparation_receipt_invalid")
 
+    def start_prepared_mount(self):
+        path = self.path(STATE + "/host-prepared.json")
+        if not path.exists():
+            return
+        self.validate_receipt_file(path)
+        try:
+            value = json.loads(path.read_text())
+            if value["version"] != 1 or value["mount"] != MOUNT:
+                raise ValueError
+            if value.get("storage_mode", "uuid") != "directory":
+                return
+            directory = value["directory"]
+            filesystem_uuid = value.get("filesystem_uuid")
+        except (KeyError, TypeError, ValueError):
+            raise HostError("native_preparation_receipt_invalid") from None
+        source = self.validate_database_directory(directory, fresh=False, filesystem_uuid=filesystem_uuid)
+        target = self.path(MOUNT)
+        if self.backup_mounted(source, target):
+            return
+        unit = self.root / (SYSTEMD_DIRECTORY + "/" + MOUNT_UNIT).lstrip("/")
+        if unit.is_symlink() or not unit.exists():
+            return
+        try:
+            if not stat.S_ISREG(unit.lstat().st_mode):
+                return
+            self.backup_trusted(unit)
+            body = unit.read_text(encoding="utf-8")
+        except (HostError, OSError, UnicodeDecodeError):
+            return
+        if body != directory_mount_unit(directory):
+            return
+        if target.exists():
+            if target.is_symlink() or not target.is_dir() or any(target.iterdir()) or os.path.ismount(target):
+                return
+        else:
+            self.directory(MOUNT, 0o755)
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "start", MOUNT_UNIT])
+
     def receipt(self):
         path = self.path(STATE + "/host-prepared.json")
         self.validate_receipt_file(path)
@@ -963,6 +1002,151 @@ class Host:
             raise HostError("native_preparation_receipt_invalid") from None
         self.vendor_guards()
         return value
+
+    def restore_removed_units(self):
+        path = self.path(STATE + "/host-prepared.json")
+        self.validate_receipt_file(path)
+        try:
+            value = json.loads(path.read_text())
+            if value["version"] != 1 or value["mount"] != MOUNT:
+                raise ValueError
+            mode = value.get("storage_mode", "uuid")
+            if mode == "directory":
+                directory = value["directory"]
+                if not isinstance(directory, str):
+                    raise ValueError
+            elif mode == "uuid":
+                expected_uuid = value["uuid"]
+                if not isinstance(expected_uuid, str):
+                    raise ValueError
+            else:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise HostError("native_preparation_receipt_invalid") from None
+
+        pg_unit = self.path(SYSTEMD_DIRECTORY + "/sli-postgresql.service")
+        mount_unit = self.path(SYSTEMD_DIRECTORY + "/" + MOUNT_UNIT)
+        if pg_unit.exists() and (mode == "uuid" or mount_unit.exists()):
+            return False
+
+        def trust_removed(item):
+            try:
+                self.backup_trusted(item)
+            except (HostError, OSError):
+                raise HostError("native_removed_units_untrusted") from None
+
+        archive_root = self.root / (STATE + "/removed-units").lstrip("/")
+        if not archive_root.exists() and not archive_root.is_symlink():
+            return False
+        trust_removed(archive_root)
+        if not archive_root.is_dir():
+            raise HostError("native_removed_units_untrusted")
+
+        candidates = []
+        for entry in archive_root.iterdir():
+            if entry.is_symlink():
+                raise HostError("native_removed_units_untrusted")
+            if not entry.is_dir():
+                continue
+            local_dir = entry / "local"
+            if local_dir.is_symlink():
+                raise HostError("native_removed_units_untrusted")
+            marker = local_dir / "sli-postgresql.service"
+            if marker.exists() or marker.is_symlink():
+                candidates.append((entry.lstat().st_mtime_ns, entry.name, entry))
+        if not candidates:
+            return False
+        archive = max(candidates)[2]
+        trust_removed(archive)
+        for child in archive.iterdir():
+            if child.is_symlink():
+                raise HostError("native_removed_units_untrusted")
+
+        local_files = {}
+        vendor_files = {}
+        for label, bucket in (("local", local_files), ("vendor", vendor_files)):
+            subroot = archive / label
+            if not subroot.exists() and not subroot.is_symlink():
+                continue
+            trust_removed(subroot)
+            if not subroot.is_dir():
+                raise HostError("native_removed_units_untrusted")
+            stack = [subroot]
+            while stack:
+                current = stack.pop()
+                for item in sorted(current.iterdir()):
+                    trust_removed(item)
+                    info = item.lstat()
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(item)
+                    elif stat.S_ISREG(info.st_mode):
+                        try:
+                            body = item.read_text(encoding="utf-8")
+                        except (OSError, UnicodeDecodeError):
+                            raise HostError("native_removed_units_untrusted") from None
+                        bucket[item.relative_to(subroot).as_posix()] = body
+                    else:
+                        raise HostError("native_removed_units_untrusted")
+        if "sli-postgresql.service" not in local_files:
+            raise HostError("native_removed_units_untrusted")
+
+        if mode == "directory":
+            source = self.validate_database_directory(
+                directory, fresh=False, filesystem_uuid=value.get("filesystem_uuid"))
+            if local_files.get(MOUNT_UNIT) != directory_mount_unit(directory):
+                raise HostError("native_removed_units_untrusted")
+            pg_parts = (source / "pgdata", source / "pgdata/18",
+                        source / "pgdata/18/main", source / "pgdata/18/main/PG_VERSION")
+            pg_version = pg_parts[-1]
+            try:
+                if (any(part.is_symlink() for part in pg_parts) or not pg_version.is_file()
+                        or pg_version.read_text(encoding="utf-8", errors="replace").strip() != "18"):
+                    raise HostError("native_database_mount_mismatch")
+            except OSError:
+                raise HostError("native_database_mount_mismatch") from None
+            target = self.path(MOUNT)
+            if (not self.backup_mounted(source, target) and target.exists()
+                    and (not target.is_dir() or any(target.iterdir()) or os.path.ismount(target))):
+                raise HostError("native_existing_database")
+        else:
+            self.mount(expected_uuid)
+            if MOUNT_UNIT in local_files:
+                raise HostError("native_removed_units_untrusted")
+
+        ordered_local = [
+            (rel, local_files[rel]) for rel in sorted(local_files)
+            if rel not in {"sli-postgresql.service", MOUNT_UNIT}
+        ]
+        ordered_local.append(("sli-postgresql.service", local_files["sli-postgresql.service"]))
+        if MOUNT_UNIT in local_files:
+            ordered_local.append((MOUNT_UNIT, local_files[MOUNT_UNIT]))
+
+        for rel, body in ordered_local:
+            dest = SYSTEMD_DIRECTORY + "/" + rel
+            existing = self.path(dest)
+            if existing.exists() and (not existing.is_file() or existing.read_bytes() != body.encode("utf-8")):
+                raise configuration_conflict(dest)
+
+        for rel, body in sorted(vendor_files.items()):
+            dest = "/usr/lib/systemd/system/" + rel
+            if self.path(dest).exists():
+                continue
+            self.write(dest, body, 0o644)
+        for rel, body in ordered_local:
+            self.write(SYSTEMD_DIRECTORY + "/" + rel, body, 0o644)
+
+        run(["systemctl", "daemon-reload"])
+        if mode == "directory":
+            if not target.exists():
+                self.directory(MOUNT, 0o755)
+            run(["systemctl", "start", MOUNT_UNIT])
+            if not self.backup_mounted(source, target):
+                raise HostError("native_database_mount_mismatch")
+        if "var-backups-sli.mount" in local_files:
+            run(["systemctl", "start", "var-backups-sli.mount"])
+            self.require_backup_mount()
+        self.receipt()
+        return True
 
     def vendor_guards(self):
         config = self.path("/etc/postgresql-common/createcluster.conf").read_text()
@@ -1012,6 +1196,7 @@ class Host:
             source = self.validate_database_directory(directory, fresh=not receipt.exists())
         validate_identity()
         if receipt.exists():
+            self.start_prepared_mount()
             saved = self.receipt()
             if (saved["uuid"] != expected or expected is None and saved.get("directory") != directory):
                 raise HostError("native_database_mount_mismatch")

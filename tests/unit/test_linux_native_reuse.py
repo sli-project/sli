@@ -1,6 +1,8 @@
 """Retained-data setup: synthetic inventories only, no host services or secrets."""
 import hashlib
 import json
+import shutil
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,10 +50,11 @@ def retained(tmp_path, monkeypatch):
     monkeypatch.setattr(setup, 'wait_api', lambda: None)
     monkeypatch.setattr(host, 'Host', lambda: SimpleNamespace(
         receipt=lambda: calls.append('receipt'),
+        restore_removed_units=lambda: calls.append('restore') or False,
         prepare=lambda *a, **kw: pytest.fail('must not prepare storage'),
         configure=lambda: pytest.fail('must not bootstrap'),
         write=lambda *a: pytest.fail('must not publish fresh configuration or CA')))
-    monkeypatch.setattr(host, 'administrative_lock', nullcontext)
+    monkeypatch.setattr(host, 'administrative_lock', lambda *, wait=False: nullcontext())
     monkeypatch.setattr(upgrade, 'operation_lock', lambda root: nullcontext())
     transactions = tmp_path / 'transactions'
     transactions.mkdir()
@@ -74,6 +77,100 @@ def test_setup_reuse_selects_staged_candidate_and_only_new_coordinator(retained,
                     'reuse-existing', 'new']
     assert retained.calls[0] == ('cwd', retained.new)
     assert json.loads((retained.state / 'installed.json').read_text())['release'] == str(retained.old)
+
+
+def test_setup_without_flag_reuses_an_installation_kept_by_removal(retained, monkeypatch):
+    (retained.state / 'pending-release.json').write_text(json.dumps({'schema_version': 1, 'release': 'old'}))
+    (retained.state / 'reuse-package.json').write_text(json.dumps({'schema_version': 1, 'release': 'old'}))
+    retained.args.reuse_existing = False
+    monkeypatch.setattr(setup.os, 'chdir', lambda root: retained.calls.append(('cwd', root)))
+    monkeypatch.setattr(setup.os, 'execve', lambda *args: retained.calls.append(args))
+    setup.configure(retained.args)
+    assert retained.calls[0] == 'restore'
+    assert retained.calls[1] == ('cwd', retained.old)
+    executable, argv, env = retained.calls[2]
+    assert executable == '/verified/python' and env == {}
+    assert argv == ['/verified/python', '-I', '-B', str(retained.old / 'deploy/linux/native_upgrade.py'),
+                    'reuse-existing', 'old']
+
+
+def test_setup_without_marker_keeps_the_ordinary_path(retained, monkeypatch):
+    retained.args.reuse_existing = False
+    commands = []
+    monkeypatch.setattr(setup.os, 'execve', lambda *args: pytest.fail('must not execve without marker'))
+    monkeypatch.setattr(setup, 'command', lambda argv, **kw: commands.append(argv) or (
+        'current' if kw.get('code') == 'native_setup_tls_refresh_failed' else ''))
+    monkeypatch.setattr(setup, 'run_initial_admin', lambda *a: None)
+    monkeypatch.setattr(setup.ssl, 'PEM_cert_to_DER_cert', lambda text: b'synthetic DER certificate')
+    original_trusted = install.trusted
+    monkeypatch.setattr(install, 'trusted', lambda path: b'synthetic public CA' if path.name == 'tls_ca'
+                        else original_trusted(path))
+    monkeypatch.setattr(host, 'Host', lambda: SimpleNamespace(
+        receipt=lambda: retained.calls.append('receipt'),
+        restore_removed_units=lambda: pytest.fail('must not restore units without marker'),
+        write=lambda path, *a: retained.calls.append(('write', path)) if path.endswith('/tls-ca.crt')
+        else pytest.fail('must not publish fresh configuration')))
+    setup.configure(retained.args)
+    assert 'receipt' in retained.calls
+    assert 'restore' not in retained.calls
+    assert ['systemctl', 'start', 'sli.target'] in commands
+
+
+def test_reuse_of_another_version_names_the_missing_release(retained, monkeypatch, capsys):
+    (retained.state / 'reuse-package.json').write_text(json.dumps({'schema_version': 1, 'release': 'new'}))
+    retained.args.reuse_existing = False
+    shutil.rmtree(retained.old)
+    monkeypatch.setattr(setup.os, 'execve', lambda *args: pytest.fail('must not execve'))
+    with pytest.raises(RuntimeError, match='native_reuse_previous_version_required'):
+        setup.configure(retained.args)
+    assert 'old' in capsys.readouterr().err
+    assert retained.calls == []
+
+
+def test_successful_reuse_clears_the_marker(retained, monkeypatch):
+    marker = retained.state / 'reuse-package.json'
+    marker.write_text(json.dumps({'schema_version': 1, 'release': 'new'}))
+    monkeypatch.setattr(upgrade, 'preflight', lambda: (retained.new, Path('/saved/recovery')))
+    monkeypatch.setattr(install, 'configure_guarded',
+                        lambda release, *, operation_locked: retained.calls.append(('accept', release, operation_locked)))
+    upgrade.reuse_existing('new')
+    assert not marker.exists()
+    assert retained.calls == [('accept', 'new', True)]
+
+
+def test_failed_reuse_keeps_the_marker(retained, monkeypatch):
+    marker = retained.state / 'reuse-package.json'
+    marker.write_text(json.dumps({'schema_version': 1, 'release': 'new'}))
+    monkeypatch.setattr(upgrade, 'preflight', lambda: (retained.new, Path('/saved/recovery')))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('native_install_api_unready')
+
+    monkeypatch.setattr(install, 'configure_guarded', fail)
+    with pytest.raises(RuntimeError, match='native_install_api_unready'):
+        upgrade.reuse_existing('new')
+    assert marker.exists()
+
+
+@pytest.mark.parametrize('policy, expected', [(None, True), ({'enabled': True}, True), ({'enabled': False}, False)])
+def test_restore_backup_schedule_follows_policy(monkeypatch, policy, expected):
+    calls = []
+    fake_settings = SimpleNamespace(read_policy=lambda: policy, SettingsError=RuntimeError)
+    monkeypatch.setitem(sys.modules, 'deploy.linux.native_backup_settings', fake_settings)
+    monkeypatch.setattr('deploy.linux.native_backup_settings', fake_settings, raising=False)
+    monkeypatch.setattr(install, 'backup_schedule', lambda: 'disabled')
+    monkeypatch.setattr(setup, 'command', lambda argv, **kw: calls.append(argv) or '')
+    assert setup.restore_backup_schedule() is expected
+    assert calls == ([['systemctl', 'enable', 'sli-backup.timer']] if expected else [])
+
+
+def test_restore_backup_schedule_skips_missing_timer(monkeypatch):
+    calls = []
+    monkeypatch.setattr(install, 'backup_schedule', lambda: 'not-found')
+    monkeypatch.setattr(setup, 'read_backup_policy', lambda *a: pytest.fail('must not read policy without timer'))
+    monkeypatch.setattr(setup, 'command', lambda argv, **kw: calls.append(argv) or '')
+    assert setup.restore_backup_schedule() is False
+    assert calls == []
 
 
 def test_reuse_without_saved_installation_never_enters_fresh_setup(retained):
@@ -99,7 +196,8 @@ def test_stage_retained_installation_keeps_accepted_registry(retained, monkeypat
     assert (retained.state / 'installed.json').read_bytes() == before
     assert json.loads((retained.state / 'pending-release.json').read_text())['release'] == 'new'
     output = capsys.readouterr().out
-    assert 'sli-setup --reuse-existing' in output
+    assert 'sudo sli-setup' in output
+    assert '--reuse-existing' not in output
     assert 'запустите' in output.lower()
 
 
