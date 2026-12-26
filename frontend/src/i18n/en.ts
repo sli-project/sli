@@ -9653,6 +9653,8 @@ export const en: Record<MessageKey, string> = {
   "agents.collectionLogs.unsupported": "Unavailable for this agent",
   "agents.collectionLogs.noPurpose": "No description",
   "agents.collectionLogs.defaultIds": "The agent uses the module’s event list",
+  "agents.collectionLogs.choose": "Choose by event name or ID",
+  "agents.collectionLogs.unverifiedImpact": "This change can stop some events from being collected across logs using the shared list. The impact on detections is unknown.",
   "agents.collectionLogs.shared": "Shared IDs for logs using the filter",
   "agents.collectionLogs.emptySelection": "No IDs selected for these logs",
   "agents.collectionLogs.count": "Selected IDs · {count}",

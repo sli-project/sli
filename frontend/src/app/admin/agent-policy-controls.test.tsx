@@ -117,6 +117,99 @@ it("enables only the additional DC channels the administrator explicitly selects
   }));
 });
 
+it("edits the shared ID list by event name without saving on search or losing unlabelled selections", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const module = { ...dc, config: { ...dc.config, allow_event_ids: [4624, 65535] } };
+  render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [module] }} busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  fireEvent.click(screen.getByRole("button", { name: t("agents.collectionLogs.choose") }));
+  const search = screen.getByRole("searchbox");
+  const select = (id: string) => fireEvent.click(screen.getByRole("checkbox", { name: id }));
+  fireEvent.change(search, { target: { value: t("agents.collectionLogs.security.npsGranted") } });
+  expect(fireEvent.keyDown(search, { key: "Enter" })).toBe(false);
+  select("6272");
+  expect(screen.getByLabelText(t("agents.allowIds"))).toHaveProperty("value", "4624, 65535, 6272");
+  fireEvent.change(search, { target: { value: "4624" } });
+  select("4624");
+  expect(screen.getByRole("status").textContent).toContain(t("agents.collectionLogs.unverifiedImpact"));
+  fireEvent.change(search, { target: { value: "65535" } });
+  expect(screen.getByText(t("agents.collectionLogs.noTitle"))).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7,
+    collection_editor: { modules: [{ ...dc, config: { ...dc.config, allow_event_ids: [65535, 6272] } }] },
+  }));
+});
+
+it("keeps the original order when undoing a removal and flags leaving the module defaults", () => {
+  const save = vi.fn();
+  const configured = { ...dc, config: { ...dc.config, allow_event_ids: [4625, 4624] } };
+  const view = render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [configured] }}
+    busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  fireEvent.click(screen.getByRole("button", { name: t("agents.collectionLogs.choose") }));
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "4625" } });
+  const flip = () => fireEvent.click(screen.getByRole("checkbox", { name: "4625" }));
+  flip();
+  flip();
+  expect(screen.getByLabelText(t("agents.allowIds"))).toHaveProperty("value", "4625, 4624");
+  expect(saveButton()).toHaveProperty("disabled", true);
+  view.unmount();
+
+  const inherited = { ...dc, config: { ...dc.config, allow_event_ids: null } };
+  render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [inherited] }}
+    busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  expect(screen.queryByRole("button", { name: t("agents.collectionLogs.choose") })).toBeNull();
+  input("agents.allowIds", "[]");
+  expect(screen.getByText(t("agents.collectionLogs.unverifiedImpact"))).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("uses [] for the last removal and preserves the loaded list on cancel", () => {
+  const save = vi.fn();
+  render(<AgentCollectionControls agent={agent} busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  const picker = () => screen.queryByRole("button", { name: t("agents.collectionLogs.choose") });
+  fireEvent.click(picker()!);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "4624" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "4624" }));
+  const allow = screen.getByLabelText(t("agents.allowIds"));
+  expect(allow).toHaveProperty("value", "[]");
+  fireEvent.click(screen.getByRole("checkbox", { name: "4624" }));
+  expect(saveButton()).toHaveProperty("disabled", true);
+  input("agents.allowIds", "4624, bad");
+  expect(picker()).toBeNull();
+  expect(allow).toHaveProperty("value", "4624, bad");
+  input("agents.allowIds", "");
+  expect(picker()).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: t("agents.cancel") }));
+  edit();
+  expect(screen.getByLabelText(t("agents.allowIds"))).toHaveProperty("value", "4624");
+  expect(screen.queryByRole("searchbox")).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("allows removing an unsupported selection but never adds unsupported or independent inputs", () => {
+  const save = vi.fn();
+  const channels = { ...dc.config.channels, [smbAuditChannel]: true };
+  const module = { ...dc, config: { ...dc.config, channels, allow_event_ids: [4624, 4625] } };
+  render(<AgentCollectionControls agent={{ ...agent, dc_unavailable_event_ids: [4625, 6272], assigned_modules: [module] }}
+    busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  fireEvent.click(screen.getByRole("button", { name: t("agents.collectionLogs.choose") }));
+  const search = screen.getByRole("searchbox");
+  fireEvent.change(search, { target: { value: "4625" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "4625" }));
+  for (const id of ["4625", "6272", "3000"]) {
+    fireEvent.change(search, { target: { value: id } });
+    expect(screen.queryByRole("checkbox", { name: id })).toBeNull();
+  }
+  expect(screen.getByLabelText(t("agents.allowIds"))).toHaveProperty("value", "4624");
+  expect(save).not.toHaveBeenCalled();
+});
+
 it("names only the independent journals still enabled in the draft and restores them on cancel", () => {
   const save = vi.fn();
   const channels = { ...dc.config.channels, [authenticationPolicyChannel]: true, [smbAuditChannel]: true };
