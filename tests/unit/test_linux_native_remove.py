@@ -1,11 +1,12 @@
 import json
 import stat
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from deploy.linux import native_backup, native_host, native_preinstall, native_runtime
+from deploy.linux import native_backup, native_dotnet_generator, native_host, native_preinstall, native_runtime
 from deploy.linux import native_remove as removal
 
 
@@ -78,7 +79,7 @@ def site(tmp_path, monkeypatch):
 
 
 def mock_host(monkeypatch, installed, *, legacy=True, live_writer=False, mounts=(), fail_package=None,
-              foreign_dotnet=False, backup_mount=None, extra_unit=None, db_mount=None):
+              foreign_dotnet=False, backup_mount=None, extra_unit=None, db_mount=None, kit_units=None):
     calls = []
     mounts = list(mounts)
     if backup_mount is not None:
@@ -106,6 +107,8 @@ def mock_host(monkeypatch, installed, *, legacy=True, live_writer=False, mounts=
         fragments[name].write_text('[Unit]\nDescription=Lab service\n', encoding='utf-8')
     if extra_unit is not None:
         fragments[extra_unit.name] = extra_unit
+    if kit_units:
+        fragments.update(kit_units)
     if db_mount is not None:
         fragments[removal.DB_MOUNT] = removal.SYSTEM_UNITS / removal.DB_MOUNT
 
@@ -127,7 +130,8 @@ def mock_host(monkeypatch, installed, *, legacy=True, live_writer=False, mounts=
             return 'MainPID=0\nActiveState=inactive\nControlGroup=\n'
         if argv[:2] == ('dpkg-query', '--listfiles'):
             assert 'postgresql-18' not in argv
-            return f'{removal.DOTNET_GENERATOR}\n/opt/sli/dotnet/fixture/Sli.Server\n{installed_unit}\n'
+            return (f'{removal.DOTNET_GENERATOR}\n/opt/sli/dotnet/fixture/Sli.Server\n{installed_unit}\n'
+                    + ''.join(f'{removal.VENDOR_UNITS / name}\n' for name in native_runtime.PACKAGE_UNITS))
         if argv[0] == 'dpkg-query':
             return ''.join(f'{name} installed {protected}\n' for name, protected in packages.items())
         if argv[0] == 'dpkg':
@@ -146,6 +150,97 @@ def mock_host(monkeypatch, installed, *, legacy=True, live_writer=False, mounts=
 
     monkeypatch.setattr(removal, 'run', run)
     return calls, packages
+
+
+COORDINATOR = 'sli-dotnet-ad-snapshot-manifest-coordinator.service'
+
+
+@pytest.fixture
+def kit(site):
+    config = {'profiles': ['light', 'heavy', 'long'], 'radius_pilot': False,
+              'health_url': 'https://example.test/api/health', 'bind': '192.0.2.1'}
+    fragments = {}
+    for directory, units in (
+        (removal.SYSTEM_UNITS, native_host.units()),
+        (removal.VENDOR_UNITS, native_runtime.units(config) | native_backup.units() | native_runtime.PACKAGE_UNITS),
+    ):
+        for name, body in units.items():
+            path = directory / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(body, encoding='utf-8')
+            if path.parent == directory:
+                fragments[name] = path
+    (removal.GENERATED_UNITS / 'sli-dotnet-api.service').unlink()
+    runtime = SimpleNamespace(CONFIG=site[0], configuration=lambda: config, dotnet_units=native_runtime.dotnet_units)
+    native_dotnet_generator.generate(runtime, 'fixture', removal.GENERATED_UNITS)
+    fragments.update({path.name: path for path in removal.GENERATED_UNITS.iterdir() if path.is_file()})
+    return fragments
+
+
+def test_removal_stops_every_current_kit_service(site, kit, monkeypatch):
+    calls, _ = mock_host(monkeypatch, site[0], kit_units=kit)
+    removal.remove(purge_data=False)
+    stopped = {name for call in calls if call[:2] == ('systemctl', 'stop') for name in call[2:]}
+    assert set(kit) - {'sli.target', 'sli.slice'} <= stopped
+    disabled = {name for call in calls if call[:2] == ('systemctl', 'disable') for name in call[2:]}
+    assert set(kit) <= disabled
+
+
+@pytest.mark.parametrize('change', ['regenerated', 'foreign_after_reload', 'replaced_after_inventory'])
+def test_removal_rechecks_generator_after_reload(site, kit, monkeypatch, change):
+    path = kit[COORDINATOR]
+    body = path.read_text(encoding='utf-8')
+    foreign = '[Service]\nExecStart=/usr/local/bin/other\n'
+    if change != 'replaced_after_inventory':
+        path.unlink()
+    calls, _ = mock_host(monkeypatch, site[0], kit_units=kit)
+    run = removal.run
+    states = iter(['SystemState=reloading\nNJobs=0\n', 'SystemState=running\nNJobs=1\n',
+                   'SystemState=running\nNJobs=0\n'])
+    settled = False
+
+    def reload(*argv, capture=False):
+        nonlocal settled
+        if argv[:2] == ('systemctl', 'list-unit-files') and not settled:
+            path.write_text(foreign if change == 'replaced_after_inventory' else body, encoding='utf-8')
+        if argv[:2] == ('systemctl', 'show') and 'SystemState' in argv:
+            state = next(states)
+            settled = state == 'SystemState=running\nNJobs=0\n'
+            if settled and change == 'foreign_after_reload':
+                path.write_text(foreign, encoding='utf-8')
+            return state
+        if argv[:2] == ('dpkg-query', '--listfiles') and argv in calls:
+            assert settled
+        return run(*argv, capture=capture)
+
+    monkeypatch.setattr(removal, 'run', reload)
+    if change != 'regenerated':
+        with pytest.raises(RuntimeError) as error:
+            removal.remove(purge_data=True)
+        assert str(error.value) == f'Package removal would stop an unmanaged unit: {COORDINATOR} ({path})'
+        assert not any(call[0] == 'dpkg' or call[:2] == ('systemctl', 'stop') for call in calls)
+    else:
+        removal.remove(purge_data=True)
+        assert any(call[:2] == ('systemctl', 'stop') and COORDINATOR in call for call in calls)
+    assert settled
+
+
+def test_removal_refuses_foreign_override_of_generated_service(site, kit, monkeypatch, capsys):
+    override = removal.SYSTEM_UNITS / COORDINATOR
+    override.write_text('[Service]\nExecStart=/usr/local/bin/other\n', encoding='utf-8')
+    kit[COORDINATOR] = override
+    calls, _ = mock_host(monkeypatch, site[0], kit_units=kit)
+    monkeypatch.setattr(removal.os, 'geteuid', lambda: 0, raising=False)
+    monkeypatch.setattr(removal, 'setup_lock', nullcontext)
+    with pytest.raises(SystemExit) as error:
+        removal.main(['--purge-data'])
+    assert error.value.code == 1
+    assert capsys.readouterr().err == (
+        f'SLI removal failed: Package removal would stop an unmanaged unit: {COORDINATOR} ({override})\n'
+    )
+    assert override.is_file() and site[0].exists()
+    assert not any(call[0] == 'dpkg' or call[:2] in {('systemctl', 'stop'), ('systemctl', 'disable')}
+                   for call in calls)
 
 
 @pytest.mark.parametrize('purge', [False, True])
