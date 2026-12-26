@@ -64,6 +64,8 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         if (!response.IsSuccessStatusCode)
         {
             Assert.False(result.ContainsKey("version"));
+            Assert.False(result.ContainsKey("state_tag"));
+            Assert.False(result.ContainsKey("expected_state_tag"));
             Assert.False(result.ContainsKey("items"));
         }
         return result;
@@ -76,8 +78,28 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
     private static async Task<JsonArray> Report(HttpClient client)
     {
         var categories = (await Send(client, HttpMethod.Get, Root + "/controls", OK))["unwanted_categories"]!.AsArray();
-        Assert.All(categories.OfType<JsonObject>(), row => Assert.False(row.ContainsKey("version")));
+        Assert.All(categories.OfType<JsonObject>(), row =>
+        {
+            Assert.False(row.ContainsKey("version"));
+            Assert.False(row.ContainsKey("state_tag"));
+        });
         return categories;
+    }
+
+    private static string Tag(JsonObject snapshot)
+    {
+        string tag = snapshot["state_tag"]!.GetValue<string>();
+        Assert.Matches("^[0-9A-F]{64}$", tag);
+        return tag;
+    }
+
+    // A draft always uses the caller's snapshot. Never fetch newer metadata here.
+    private static JsonObject Draft(JsonObject snapshot, object edits)
+    {
+        var payload = JsonSerializer.SerializeToNode(edits)!.AsObject();
+        payload.Add("expected_version", snapshot.Number("version"));
+        payload.Add("expected_state_tag", Tag(snapshot));
+        return payload;
     }
 
     private static object Create(string name, params string[] patterns) => new { name, severity = "high", enabled = true, patterns };
@@ -159,23 +181,23 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         Assert.Equal(hidden.Id.ToString("D"), ex.Text("station_key"));
         Assert.Equal("Approved", ex.Text("reason"));
         await Send(all.Client, HttpMethod.Put, Ai, Conflict,
-            new { expected_version = 1, name = "stale", exceptions_remove = new[] { ex.Text("exception_id") } }, "category_changed");
+            Draft(prior, new { name = "stale", exceptions_remove = new[] { ex.Text("exception_id") } }), "category_changed");
         Assert.True(JsonNode.DeepEquals(current, await Card(all.Client)));
         await Send(onlyB.Client, HttpMethod.Delete, route, OK);
         Assert.True(JsonNode.DeepEquals(baseline, await Report(onlyA.Client)));
 
-        var card = await Send(all.Client, HttpMethod.Put, Ai, OK, new
+        var afterDelete = await Card(all.Client);
+        Assert.Equal(3L, afterDelete.Number("version"));
+        var card = await Send(all.Client, HttpMethod.Put, Ai, OK, Draft(afterDelete, new
         {
-            expected_version = 3, enabled = true, patterns = prior["patterns"], exceptions_add = new[] { ExceptionFor(hidden.Id) }
-        });
+            enabled = true, patterns = prior["patterns"], exceptions_add = new[] { ExceptionFor(hidden.Id) }
+        }));
         Assert.Equal(4L, card.Number("version"));
         var item = Assert.Single(card["exceptions"]!.AsArray());
         Assert.Equal(hidden.Id.ToString("D"), item.Text("station_key"));
         Assert.True(JsonNode.DeepEquals(baseline, await Report(onlyA.Client)));
-        var removed = await Send(all.Client, HttpMethod.Put, Ai, OK, new
-        {
-            expected_version = 4, exceptions_remove = new[] { item.Text("exception_id") }
-        });
+        var removed = await Send(all.Client, HttpMethod.Put, Ai, OK,
+            Draft(card, new { exceptions_remove = new[] { item.Text("exception_id") } }));
         Assert.Equal(5L, removed.Number("version"));
         Assert.True(JsonNode.DeepEquals(baseline, await Report(onlyA.Client)));
         Assert.Empty(removed["exceptions"]!.AsArray());
@@ -214,11 +236,11 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         foreach (var name in new[] { ru.ToUpperInvariant(), en.ToUpperInvariant() })
             await Send(client, HttpMethod.Post, Categories, Conflict, Create(name, "other"), "category_name_taken");
 
-        var edited = await Send(client, HttpMethod.Put, Ai, OK, new
+        var edited = await Send(client, HttpMethod.Put, Ai, OK, Draft(initial, new
         {
-            expected_version = 1, name = "  Personal  ", severity = "low", enabled = false,
+            name = "  Personal  ", severity = "low", enabled = false,
             patterns = Array.Empty<string>(), exceptions_add = new[] { ExceptionFor(station.Id) }
-        });
+        }));
         Assert.Equal(("Personal", "Personal", "low", 2L),
             (edited.Text("name_ru"), edited.Text("name_en"), edited.Text("severity"), edited.Number("version")));
         Assert.True(edited["modified"]!.GetValue<bool>());
@@ -227,7 +249,7 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         foreach (object invalid in new object[] { new { ru }, new { ru, en = "substitute" },
             new { ru = cross.Text("name_ru"), en = cross.Text("name_en") }, new { ru = " " + ru, en } })
         {
-            var error = await Send(client, HttpMethod.Put, Ai, BadRequest, new { expected_version = 2, name = invalid });
+            var error = await Send(client, HttpMethod.Put, Ai, BadRequest, Draft(edited, new { name = invalid }));
             Assert.Equal("name", error.Text("field"));
         }
 
@@ -236,14 +258,14 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         Assert.Null(custom["original"]);
         Assert.Equal(1L, custom.Number("version"));
         string path = Categories + "/" + custom.Text("category_id") + "/card";
-        await Send(client, HttpMethod.Put, path, BadRequest, new { expected_version = 1, name = pair });
-        await Send(client, HttpMethod.Put, path, BadRequest, new { expected_version = 1, severity = "automatic" });
-        object reset = new { expected_version = 2, name = pair, severity = original.Text("severity"), patterns = original["patterns"] };
+        await Send(client, HttpMethod.Put, path, BadRequest, Draft(custom, new { name = pair }));
+        await Send(client, HttpMethod.Put, path, BadRequest, Draft(custom, new { severity = "automatic" }));
+        var reset = Draft(edited, new { name = pair, severity = original.Text("severity"), patterns = original["patterns"] });
         await Send(client, HttpMethod.Put, Ai, Conflict, reset, "category_name_taken");
         Assert.True(JsonNode.DeepEquals(edited, await Card(client)));
-        await Send(client, HttpMethod.Put, path, OK, new { expected_version = 1, name = ru.ToUpperInvariant() });
+        var renamed = await Send(client, HttpMethod.Put, path, OK, Draft(custom, new { name = ru.ToUpperInvariant() }));
         await Send(client, HttpMethod.Put, Ai, Conflict, reset, "category_name_taken");
-        await Send(client, HttpMethod.Put, path, OK, new { expected_version = 2, name = "Other" });
+        await Send(client, HttpMethod.Put, path, OK, Draft(renamed, new { name = "Other" }));
         var restored = await Send(client, HttpMethod.Put, Ai, OK, reset);
         Assert.Equal((ru, en, "high", 3L),
             (restored.Text("name_ru"), restored.Text("name_en"), restored.Text("severity"), restored.Number("version")));
@@ -252,10 +274,11 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         Assert.True(restored["severity_chosen"]!.GetValue<bool>());
         Assert.True(JsonNode.DeepEquals(edited["exceptions"], restored["exceptions"]));
         Assert.True(JsonNode.DeepEquals(original["patterns"], restored["patterns"]));
-        await Send(client, HttpMethod.Put, Ai, BadRequest, new { expected_version = 3, severity = "automatic" });
+        await Send(client, HttpMethod.Put, Ai, BadRequest, Draft(restored, new { severity = "automatic" }));
         var legacy = await Send(client, HttpMethod.Put, Categories + "/ai", OK, new { patterns = new[] { "X", " x ", "Y" } });
         Assert.Equal(2, legacy["patterns"]!.AsArray().Count);
         Assert.False(legacy.ContainsKey("version"));
+        Assert.False(legacy.ContainsKey("state_tag"));
         Assert.Equal((ru, en, "forbidden"), (legacy.Text("display_name_ru"), legacy.Text("display_name_en"), legacy.Text("action_mode")));
         Assert.Equal(4L, (await Card(client)).Number("version"));
         Assert.Equal(true, await Ws.Scalar(db, """
@@ -267,7 +290,8 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
                 and exists(select from access_audit_v4 where action='workstation_unwanted_category_created' and target_key=@p2)
             """, Ct, ru, station.Id.ToString("D"), custom.Text("category_id")));
         Assert.Equal(true, await Ws.Scalar(db, """
-            select bool_and(not (details_json ? 'version')) from access_audit_v4 where action like 'workstation_unwanted_%'
+            select bool_and(not (details_json ? 'version') and position('state_tag' in details_json::text)=0)
+            from access_audit_v4 where action like 'workstation_unwanted_%'
             """, Ct));
         await Ws.Exec(db, """
             delete from workstation_unwanted_software_categories625 where category_id='cloud';
@@ -326,10 +350,13 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
             (new { name = "x", enabled = true, severity = "automatic", patterns = new[] { "A" } }, "severity")
         })
             Assert.Equal(field, (await Send(client, HttpMethod.Post, Categories, BadRequest, payload)).Text("field"));
-        foreach (object invalid in new object[] { new { name = "missing version" }, new { expected_version = 0, enabled = false },
-            new { expected_version = "1", patterns }, new { expected_version = 1, action_mode = "other" },
-            new { expected_version = 1, patterns = new[] { "dup", "DUP" } },
-            new { expected_version = 1, exceptions_remove = Enumerable.Repeat(Guid.NewGuid(), 65) } })
+        var initial = await Card(client);
+        string tag = Tag(initial);
+        foreach (object invalid in new object[] { new { expected_state_tag = tag, name = "missing version" },
+            new { expected_version = 0, expected_state_tag = tag, enabled = false },
+            new { expected_version = "1", expected_state_tag = tag, patterns }, Draft(initial, new { action_mode = "other" }),
+            Draft(initial, new { patterns = new[] { "dup", "DUP" } }),
+            Draft(initial, new { exceptions_remove = Enumerable.Repeat(Guid.NewGuid(), 65) }) })
             Assert.NotNull((await Send(client, HttpMethod.Put, Ai, BadRequest, invalid)).Text("field"));
 
         var max = await Send(client, HttpMethod.Post, Categories, Created, Create(" " + limit + " ", patterns));
@@ -353,8 +380,8 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
             Assert.Single(result, x => x.Status == Created);
             Assert.Equal(expectedError, Assert.Single(result, x => x.Status == Conflict).Body.Text("error"));
         }
-        var saves = await Task.WhenAll(Submit(HttpMethod.Put, Ai, new { expected_version = 1, name = "One" }),
-            Submit(HttpMethod.Put, Ai, new { expected_version = 1, name = "Two" }));
+        var saves = await Task.WhenAll(Submit(HttpMethod.Put, Ai, Draft(initial, new { name = "One" })),
+            Submit(HttpMethod.Put, Ai, Draft(initial, new { name = "Two" })));
         var winner = Assert.Single(saves, x => x.Status == OK).Body;
         Assert.Equal("category_changed", Assert.Single(saves, x => x.Status == Conflict).Body.Text("error"));
         Assert.Equal(2L, winner.Number("version"));
@@ -385,28 +412,28 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         var other = await Send(client, HttpMethod.Post, Exceptions, Created,
             new { station_key = station.Id, category_id = "rmm", pattern = "AnyDesk" });
         var initial = await Send(client, HttpMethod.Get, Categories, OK);
+        var snapshot = Assert.Single(initial["items"]!.AsArray().OfType<JsonObject>(), item => item.Text("category_id") == "ai");
         async Task AssertInitial()
         {
             Assert.True(JsonNode.DeepEquals(initial, await Send(client, HttpMethod.Get, Categories, OK)));
             Assert.Equal(1L, await Ws.Scalar(db, "select count(*) from access_audit_v4 where action like 'workstation_unwanted_%'", Ct));
         }
-        await Send(client, HttpMethod.Put, Ai, NotFound, new
+        await Send(client, HttpMethod.Put, Ai, NotFound, Draft(snapshot, new
         {
-            expected_version = 1, name = "partial",
-            exceptions_add = new[] { ExceptionFor(station.Id), ExceptionFor(Guid.NewGuid()) }
-        }, "workstation_not_found");
+            name = "partial", exceptions_add = new[] { ExceptionFor(station.Id), ExceptionFor(Guid.NewGuid()) }
+        }), "workstation_not_found");
         await AssertInitial();
-        await Send(client, HttpMethod.Put, Ai, NotFound, new
+        await Send(client, HttpMethod.Put, Ai, NotFound, Draft(snapshot, new
         {
-            expected_version = 1, enabled = false, exceptions_remove = new[] { other.Text("exception_id") }
-        }, "unwanted_exception_not_found");
+            enabled = false, exceptions_remove = new[] { other.Text("exception_id") }
+        }), "unwanted_exception_not_found");
         await AssertInitial();
         await Ws.Exec(db, """
             insert into workstation_unwanted_software_exceptions625(station_key,category_id,pattern,created_by)
             values(@p0,'ai','unknown','test')
             """, Ct, Guid.NewGuid().ToString("D"));
         await Send(client, HttpMethod.Get, Categories, Conflict, error: "category_exceptions_unavailable");
-        await Send(client, HttpMethod.Put, Ai, Conflict, new { expected_version = 1, enabled = false }, "category_exceptions_unavailable");
+        await Send(client, HttpMethod.Put, Ai, Conflict, Draft(snapshot, new { enabled = false }), "category_exceptions_unavailable");
         await Ws.Exec(db, "delete from workstation_unwanted_software_exceptions625 where created_by='test'", Ct);
         await AssertInitial();
         await fixture.AssertNoSqlErrorsAsync(Ct);
@@ -415,10 +442,10 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
             alter table access_audit_v4 add constraint fail_category_journal
             check (action <> 'workstation_unwanted_category_updated') not valid
             """, Ct);
-        await Send(client, HttpMethod.Put, Ai, ServiceUnavailable, new
+        await Send(client, HttpMethod.Put, Ai, ServiceUnavailable, Draft(snapshot, new
         {
-            expected_version = 1, name = "rolled back", exceptions_add = new[] { ExceptionFor(station.Id) }
-        }, "workstation_controls_unavailable");
+            name = "rolled back", exceptions_add = new[] { ExceptionFor(station.Id) }
+        }), "workstation_controls_unavailable");
         await AssertInitial();
     }
 
@@ -436,7 +463,8 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
             """, Ct, station.Server, domain, station.Source);
         await using var host = await Host(fixture);
         var client = host.Client;
-        var original = (await Card(client, "unsigned_user"))["original"]!;
+        var profile = await Card(client, "unsigned_user");
+        var original = profile["original"]!;
         Assert.Null(original["severity"]);
         async Task Check(string stored, bool chosen, string effective)
         {
@@ -453,18 +481,20 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
                 h => h.Text("category_id") == "unsigned_user" && h.Text("name") == "app.exe");
             Assert.Equal(effective, hit.Text("severity"));
         }
-        await Send(client, HttpMethod.Put, Profile, OK, new { expected_version = 1, severity = "low" });
+        var low = await Send(client, HttpMethod.Put, Profile, OK, Draft(profile, new { severity = "low" }));
         await Check("low", true, "low");
-        await Send(client, HttpMethod.Put, Profile, OK, new { expected_version = 2, enabled = true });
+        var enabled = await Send(client, HttpMethod.Put, Profile, OK, Draft(low, new { enabled = true }));
         await Check("low", true, "low");
-        await Send(client, HttpMethod.Put, Profile, OK, new { expected_version = 3, severity = "automatic" });
+        await Send(client, HttpMethod.Put, Profile, OK, Draft(enabled, new { severity = "automatic" }));
         await Check("high", false, "medium");
         string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
         string rollback = Path.ChangeExtension(migration, ".rollback.sql");
         await fixture.Pg.ApplyFileAsync(rollback, null, Ct);
         await fixture.Pg.ApplyFileAsync(migration, null, Ct);
         await Check("high", false, "medium");
-        await Send(client, HttpMethod.Put, Profile, OK, new { expected_version = 1, severity = "high" });
+        var reapplied = await Card(client, "unsigned_user");
+        Assert.Equal(1L, reapplied.Number("version"));
+        await Send(client, HttpMethod.Put, Profile, OK, Draft(reapplied, new { severity = "high" }));
         await Check("high", true, "high");
         await fixture.AssertNoSqlErrorsAsync(Ct);
         await using (var attempt = await fixture.Pg.OpenAsync(Ct))
@@ -503,6 +533,159 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
                 app.UseEndpoints(routes => WorkstationControlsEndpoints.Map(routes));
             })).StartAsync(Ct);
 
+    private static async Task<string> Snapshot(NpgsqlConnection db) => (string)(await Ws.Scalar(db, """
+        select jsonb_build_object(
+            'categories', (select jsonb_agg(to_jsonb(c) order by category_id)
+                           from workstation_unwanted_software_categories625 c),
+            'exceptions', (select jsonb_agg(to_jsonb(e) order by exception_id)
+                           from workstation_unwanted_software_exceptions625 e),
+            'journal', (select jsonb_agg(to_jsonb(j) order by to_jsonb(j)) from access_audit_v4 j
+                        where action like 'workstation_unwanted_%'))::text
+        """, Ct))!;
+
+    [Fact]
+    public async Task Editor_requires_the_original_tag_and_does_not_disclose_it_on_denial_or_error()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        await using var all = await Host(fixture);
+        await using var scoped = await Host(fixture, Admin(await Domain(db)));
+        var initial = await Card(all.Client);
+        var original = await Snapshot(db);
+        var request = Draft(initial, new { enabled = false });
+        await Send(scoped.Client, HttpMethod.Put, Ai, Forbidden, request, "insufficient_permissions");
+        await Report(scoped.Client);
+        request.Remove("expected_state_tag");
+        async Task Invalid()
+        {
+            var result = await Send(all.Client, HttpMethod.Put, Ai, BadRequest, request, "unwanted_category_update_invalid");
+            Assert.Equal("expected_state_tag", result.Text("field"));
+            Assert.DoesNotContain(Tag(initial), result.ToJsonString());
+        }
+        await Invalid();
+        foreach (var value in new JsonNode?[] { null, JsonValue.Create(1), JsonValue.Create(""),
+            JsonValue.Create("short"), JsonValue.Create(new string('1', 65)), JsonValue.Create(new string('g', 64)) })
+        {
+            request["expected_state_tag"] = value;
+            await Invalid();
+        }
+        request["expected_state_tag"] = new string('0', 64);
+        var conflict = await Send(all.Client, HttpMethod.Put, Ai, Conflict, request, "category_changed");
+        Assert.Single(conflict);
+        Assert.Equal(original, await Snapshot(db));
+        Assert.Equal(Tag(initial), Tag(await Card(all.Client)));
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Theory]
+    [InlineData("definition")]
+    [InlineData("original_ru")]
+    [InlineData("original_en")]
+    [InlineData("exception_reason")]
+    [InlineData("exception_id")]
+    [InlineData("version_only")]
+    public async Task Stale_editor_cannot_overwrite_the_same_version_after_a_change_or_an_equal_state_at_a_new_version(string change)
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        var station = await Station(db, await Domain(db), "first.example.test", "a");
+        await using var all = await Host(fixture);
+        var client = all.Client;
+        var added = await Send(client, HttpMethod.Post, Exceptions, Created,
+            new { station_key = station.Id, category_id = "ai", pattern = "Cursor", reason = "First reason" });
+        var id = Guid.Parse(added.Text("exception_id")!);
+        static JsonObject RenameAndRemove(JsonObject card) => Draft(card, new
+        {
+            name = "Explicit save",
+            exceptions_remove = new[] { Assert.Single(card["exceptions"]!.AsArray()).Text("exception_id") }
+        });
+        var before = await Card(client);
+        var stale = RenameAndRemove(before);
+        // Substitute one persisted value only. This models equal version numbers, not a system restore.
+        int changed = change switch
+        {
+            "definition" => await Ws.Exec(db, """
+                update workstation_unwanted_software_categories625 set display_name_ru='Изменено' where category_id='ai'
+                """, Ct),
+            "original_ru" => await Ws.Exec(db, """
+                update workstation_software_originals761 set display_name_ru='Исходное имя' where category_id='ai'
+                """, Ct),
+            "original_en" => await Ws.Exec(db, """
+                update workstation_software_originals761 set display_name_en='Changed original' where category_id='ai'
+                """, Ct),
+            "exception_reason" => await Ws.Exec(db, """
+                update workstation_unwanted_software_exceptions625 set reason='Second reason' where exception_id=@p0
+                """, Ct, id),
+            "exception_id" => await Ws.Exec(db, """
+                update workstation_unwanted_software_exceptions625 set exception_id=@p1 where exception_id=@p0
+                """, Ct, id, Guid.NewGuid()),
+            "version_only" => await Ws.Exec(db, """
+                update workstation_unwanted_software_categories625 set version=version+1 where category_id='ai'
+                """, Ct),
+            _ => throw new ArgumentOutOfRangeException(nameof(change))
+        };
+        Assert.Equal(1, changed);
+        string preserved = await Snapshot(db);
+        var conflict = await Send(client, HttpMethod.Put, Ai, Conflict, stale, "category_changed");
+        Assert.Single(conflict);
+        Assert.Equal(preserved, await Snapshot(db));
+
+        var reloaded = await Card(client);
+        if (change == "version_only")
+        {
+            Assert.Equal(before.Number("version") + 1, reloaded.Number("version"));
+            Assert.Equal(Tag(before), Tag(reloaded));
+        }
+        else
+        {
+            Assert.Equal(before.Number("version"), reloaded.Number("version"));
+            Assert.NotEqual(Tag(before), Tag(reloaded));
+        }
+        var saved = await Send(client, HttpMethod.Put, Ai, OK, RenameAndRemove(reloaded));
+        Assert.Equal(reloaded.Number("version") + 1, saved.Number("version"));
+        Assert.Equal("Explicit save", saved.Text("name_ru"));
+        Assert.Empty(saved["exceptions"]!.AsArray());
+        Assert.NotEqual(Tag(reloaded), Tag(saved));
+        Assert.True(JsonNode.DeepEquals(saved, await Card(client)));
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Fact]
+    public async Task Exception_presentation_order_does_not_rebase_the_editor()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long domain = await Domain(db);
+        var a = await Station(db, domain, "first.example.test", "a");
+        var b = await Station(db, domain, "second.example.test", "b");
+        await using var all = await Host(fixture);
+        var client = all.Client;
+        foreach (var station in new[] { a.Id, b.Id })
+            await Send(client, HttpMethod.Post, Exceptions, Created,
+                new { station_key = station, category_id = "ai", pattern = "Cursor" });
+        var before = await Card(client);
+        var draft = Draft(before, new { name = "After reorder" });
+        var rows = before["exceptions"]!.AsArray();
+        Assert.Equal(2, rows.Count);
+        var oldFirst = Guid.Parse(rows.First().Text("exception_id")!);
+        Assert.Equal(2, await Ws.Exec(db, """
+            update workstation_unwanted_software_exceptions625
+            set created_at=case when exception_id=@p0 then '2025-01-01'::timestamptz else '2025-01-02'::timestamptz end
+            where category_id='ai'
+            """, Ct, oldFirst));
+        var reordered = await Card(client);
+        Assert.Equal(rows.Last().Text("exception_id"), reordered["exceptions"]!.AsArray().First().Text("exception_id"));
+        Assert.Equal(Tag(before), Tag(reordered));
+        Assert.Equal(before.Number("version"), reordered.Number("version"));
+        var saved = await Send(client, HttpMethod.Put, Ai, OK, draft);
+        Assert.Equal("After reorder", saved.Text("name_en"));
+        Assert.True(JsonNode.DeepEquals(saved, await Card(client)));
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
     [Fact]
     public async Task Upgrade_testing_pauses_each_authorized_write_after_scope_checks_and_keeps_reads_available()
     {
@@ -533,24 +716,15 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         var prior = await Card(client);
         long version = prior.Number("version");
         var create = Create("Temporary category", "Example");
-        var save = new { expected_version = version, name = "New label" };
+        var save = Draft(prior, new { name = "New label" });
         var legacy = new { enabled = false };
         var add = Add(visible.Id, "Another");
 
-        async Task<string> Snapshot() => (string)(await Ws.Scalar(db, """
-            select jsonb_build_object(
-                'categories', (select jsonb_agg(to_jsonb(c) order by category_id)
-                               from workstation_unwanted_software_categories625 c),
-                'exceptions', (select jsonb_agg(to_jsonb(e) order by exception_id)
-                               from workstation_unwanted_software_exceptions625 e),
-                'journal', (select jsonb_agg(to_jsonb(j) order by to_jsonb(j)) from access_audit_v4 j
-                            where action like 'workstation_unwanted_%'))::text
-            """, Ct))!;
-        string original = await Snapshot();
+        string original = await Snapshot(db);
         async Task Paused(HttpMethod method, string route, object? body = null)
         {
             await Send(client, method, route, ServiceUnavailable, body, "upgrade_in_progress");
-            Assert.Equal(original, await Snapshot());
+            Assert.Equal(original, await Snapshot(db));
         }
 
         config[UpgradeTestingGate.Setting] = "1";
@@ -580,7 +754,7 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
             error: "unwanted_exception_not_found");
         await Send(client, HttpMethod.Delete, Exceptions + "/" + Guid.NewGuid(), NotFound,
             error: "unwanted_exception_not_found");
-        Assert.Equal(original, await Snapshot());
+        Assert.Equal(original, await Snapshot(db));
         await Paused(HttpMethod.Post, Exceptions, add);
         await Paused(HttpMethod.Delete, delete);
         repo.Value = Admin();
@@ -658,8 +832,9 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
                 repo.Value = Admin(1);
                 await Rejected(client, Forbidden, "insufficient_permissions");
                 repo.Value = Admin();
-                Assert.Equal(1L, (await Card(client)).Number("version"));
-                await Send(client, HttpMethod.Put, Ai, OK, new { expected_version = 1, enabled = false });
+                var initial = await Card(client);
+                Assert.Equal(1L, initial.Number("version"));
+                await Send(client, HttpMethod.Put, Ai, OK, Draft(initial, new { enabled = false }));
                 Assert.False((await Card(client))["enabled"]!.GetValue<bool>());
                 await Send(client, HttpMethod.Post, Categories, Created, Create("Example", "x"));
             }
@@ -700,8 +875,10 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         var added = await Send(client, HttpMethod.Post, Exceptions, Created,
             new { station_key = station.Id, category_id = "ai", pattern = "Cursor" });
         string id = added.Text("exception_id")!;
+        var snapshot = await Card(client);
+        Assert.Equal(2L, snapshot.Number("version"));
         Task<JsonObject> Save() => Send(client, HttpMethod.Put, Ai, deleteFirst ? Conflict : OK,
-            new { expected_version = 2, enabled = false, exceptions_remove = new[] { id } },
+            Draft(snapshot, new { enabled = false, exceptions_remove = new[] { id } }),
             deleteFirst ? "category_changed" : null);
         Task<JsonObject> Delete() => Send(client, HttpMethod.Delete, Exceptions + "/" + id, deleteFirst ? OK : NotFound,
             error: deleteFirst ? null : "unwanted_exception_not_found");
@@ -748,6 +925,8 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         var latest = await Card(host.Client);
         Assert.Equal(2L, latest.Number("version"));
         Assert.Single(latest["exceptions"]!.AsArray());
+        Assert.NotEqual(Tag(prior), Tag(latest));
+        Assert.Equal(Tag(latest), Tag(await Card(host.Client)));
         await fixture.AssertNoSqlErrorsAsync(Ct);
     }
 }

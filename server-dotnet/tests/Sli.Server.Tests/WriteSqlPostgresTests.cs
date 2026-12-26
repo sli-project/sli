@@ -749,15 +749,19 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             new { name = categoryName, severity = "low", enabled = true, patterns = new[] { "Synthetic SQL app" } },
             expected: 201);
         string? categoryId = createdCategory?["category_id"]?.GetValue<string>();
-        if (string.IsNullOrWhiteSpace(categoryId) || createdCategory?["version"]?.GetValue<long>() is not long categoryVersion
+        string? categoryStateTag = createdCategory?["state_tag"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(categoryStateTag) || string.IsNullOrWhiteSpace(categoryId) || createdCategory?["version"]?.GetValue<long>() is not long categoryVersion
             || categoryVersion < 1 || createdCategory["name_en"]?.GetValue<string>() != categoryName
             || createdCategory["severity"]?.GetValue<string>() != "low")
-            failures.Add("Category creation did not return the requested category with an ID and version");
+            failures.Add("Category creation did not return the requested category with an ID, version and state tag");
         else
         {
             var savedCard = await Check($"{categoriesPath}/{categoryId}/card",
-                new { expected_version = categoryVersion, severity = "high" }, expected: 200, method: "PUT");
-            if (savedCard?["category_id"]?.GetValue<string>() != categoryId
+                new { expected_version = categoryVersion, expected_state_tag = categoryStateTag, severity = "high" },
+                expected: 200, method: "PUT");
+            string? savedStateTag = savedCard?["state_tag"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(savedStateTag) || savedStateTag == categoryStateTag
+                || savedCard?["category_id"]?.GetValue<string>() != categoryId
                 || savedCard?["version"]?.GetValue<long>() != categoryVersion + 1
                 || savedCard?["severity"]?.GetValue<string>() != "high")
                 failures.Add("Category card update did not return the same ID, incremented version and new severity");
@@ -766,6 +770,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             var stored = editor?["items"]?.AsArray().OfType<JsonObject>()
                 .Where(item => item["category_id"]?.GetValue<string>() == categoryId).ToArray();
             if (stored?.Length != 1 || stored[0]["version"]?.GetValue<long>() != categoryVersion + 1
+                || stored[0]["state_tag"]?.GetValue<string>() != savedStateTag
                 || stored[0]["name_en"]?.GetValue<string>() != categoryName || stored[0]["severity"]?.GetValue<string>() != "high")
                 failures.Add("Category card version and severity were not preserved on readback");
         }

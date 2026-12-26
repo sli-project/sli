@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
@@ -168,6 +169,8 @@ internal sealed class WorkstationSoftwareCategories(
         const string query = """
             select c.category_id, c.version, c.display_name_en, c.display_name_ru, c.enabled, c.severity,
                    c.severity_chosen, c.action_mode, c.patterns, c.sort_order, c.updated_at as updated_at_utc, c.updated_by,
+                   o.severity_mode as original_severity_mode, o.severity as original_severity,
+                   o.sort_order as original_sort_order, o.deleted_at is not null as original_deleted,
                    case when o.category_id is not null then jsonb_build_object(
                        'name_ru',o.display_name_ru,'name_en',o.display_name_en,
                        'severity',case when o.severity_mode='automatic' then null else o.severity end,
@@ -183,6 +186,46 @@ internal sealed class WorkstationSoftwareCategories(
         (await ReadCategoriesAsync(id, forUpdate)).SingleOrDefault()
             ?? throw new WorkstationException("unwanted_category_not_found", 404);
 
+    // Version is checked separately. Hash persisted edit state before presentation defaults,
+    // without timestamps, display ordering of exception rows or request-specific values.
+    private static string StateTag(JsonObject row)
+    {
+        var original = row["original"] as JsonObject;
+        var state = new
+        {
+            category_id = row.Text("category_id"),
+            name_ru = row.Text("display_name_ru"),
+            name_en = row.Text("display_name_en"),
+            enabled = row["enabled"],
+            severity = row["severity"],
+            severity_chosen = row["severity_chosen"],
+            action_mode = row["action_mode"],
+            patterns = row["patterns"],
+            sort_order = row["sort_order"],
+            original = original is null ? null : new
+            {
+                name_ru = original.Text("name_ru"),
+                name_en = original.Text("name_en"),
+                severity_mode = row["original_severity_mode"],
+                severity = row["original_severity"],
+                patterns = original["patterns"],
+                sort_order = row["original_sort_order"],
+                deleted = row["original_deleted"]
+            },
+            exceptions = row["exceptions"]!.AsArray().Select(node => node!.AsObject())
+                .OrderBy(item => item.Text("exception_id"), StringComparer.Ordinal)
+                .Select(item => new
+                {
+                    exception_id = item.Text("exception_id"),
+                    category_id = item.Text("category_id"),
+                    station_key = item.Text("station_key"),
+                    pattern = item["pattern"],
+                    reason = item["reason"]
+                })
+        };
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(state)));
+    }
+
     private static JsonObject EditorItem(JsonObject row)
     {
         var original = row["original"] as JsonObject;
@@ -196,8 +239,9 @@ internal sealed class WorkstationSoftwareCategories(
             (item.Text("name_ru") != original.Text("name_ru") || item.Text("name_en") != original.Text("name_en")
              || (automatic ? chosen : item.Text("severity") != original.Text("severity"))
              || !JsonNode.DeepEquals(item["patterns"], original["patterns"]));
+        item["state_tag"] = StateTag(row);
+        item["exceptions"] = row["exceptions"]!.DeepClone();
         if (automatic && !chosen) item["severity"] = WorkstationControlsReader.ProfileSeverity(null);
-        item["exceptions"] = new JsonArray();
         return item;
     }
 
@@ -206,6 +250,7 @@ internal sealed class WorkstationSoftwareCategories(
     private async Task LoadExceptionsAsync(IReadOnlyList<JsonObject> items)
     {
         var byId = items.ToDictionary(row => row.Text("category_id")!, StringComparer.Ordinal);
+        foreach (var row in items) row["exceptions"] = new JsonArray();
         var scope = WorkstationAgentScope.Build(facts, access, reportKey: WorkstationWorkspaceReader.Key, workspace: true);
         await using var query = new NpgsqlCommand(WorkstationWorkspaceReader.Population + $$"""
 
@@ -236,8 +281,9 @@ internal sealed class WorkstationSoftwareCategories(
 
     internal async Task<(int, JsonObject)> ListAsync()
     {
-        var items = (await ReadCategoriesAsync()).Select(EditorItem).ToList();
-        await LoadExceptionsAsync(items);
+        var rows = await ReadCategoriesAsync();
+        await LoadExceptionsAsync(rows);
+        var items = rows.Select(EditorItem).ToList();
         var deleted = await Ws.Rows(db, """
             select category_id,display_name_ru as name_ru,display_name_en as name_en
             from public.workstation_software_originals761 where deleted_at is not null order by sort_order,category_id
@@ -289,6 +335,7 @@ internal sealed class WorkstationSoftwareCategories(
             """, ct, id, name, enabled, level, patterns, order, actorText);
         var result = await CategoryAsync(id);
         await AuditCategoryAsync(null, result);
+        await LoadExceptionsAsync([result]);
         return (201, EditorItem(result));
     }
 
@@ -301,15 +348,21 @@ internal sealed class WorkstationSoftwareCategories(
         using var body = await AuthJsonBody.ReadAsync(context, ct, legacy ? 16 * 1024 : MaxCategoryBody);
         var root = body.RootElement;
         long expected = 0;
+        string? expectedState = null;
         if (legacy)
             CheckKeys(root, "body", InvalidCategory, "enabled", "severity", "patterns");
         else
         {
-            CheckKeys(root, "body", InvalidCategory, "expected_version", "name", "enabled", "severity", "patterns",
+            CheckKeys(root, "body", InvalidCategory, "expected_version", "expected_state_tag", "name", "enabled", "severity", "patterns",
                 "exceptions_add", "exceptions_remove");
             var version = Required(root, "expected_version");
             if (version.ValueKind != JsonValueKind.Number || !version.TryGetInt64(out expected) || expected < 1)
                 throw new InvalidField("expected_version");
+            var tag = Required(root, "expected_state_tag");
+            if (tag.ValueKind != JsonValueKind.String || tag.GetString() is not { Length: 64 } token
+                || !token.All(char.IsAsciiHexDigit))
+                throw new InvalidField("expected_state_tag");
+            expectedState = token;
         }
         var (add, remove) = Changes(root);
         if (add.Count + remove.Count == 0 && !root.EnumerateObject().Any(p => p.Name is "name" or "enabled" or "severity" or "patterns"))
@@ -318,8 +371,15 @@ internal sealed class WorkstationSoftwareCategories(
         bool rename = root.TryGetProperty("name", out var name);
         if (rename) await LockNamesAsync();
         var before = await CategoryAsync(id, forUpdate: true);
-        if (!legacy && expected != before.Number("version"))
-            throw new WorkstationException("category_changed", 409);
+        if (!legacy)
+        {
+            if (expected != before.Number("version"))
+                throw new WorkstationException("category_changed", 409);
+            // Every exception writer takes this category lock before changing the set.
+            await LoadExceptionsAsync([before]);
+            if (!string.Equals(expectedState, StateTag(before), StringComparison.Ordinal))
+                throw new WorkstationException("category_changed", 409);
+        }
 
         var change = Definition(before);
         var original = before["original"] as JsonObject;
@@ -363,9 +423,8 @@ internal sealed class WorkstationSoftwareCategories(
         if (legacy)
             return (200, Ws.Pick(result, "category_id", "display_name_en", "display_name_ru", "severity", "enabled",
                 "action_mode", "patterns", "sort_order", "updated_at_utc", "updated_by"));
-        var item = EditorItem(result);
-        await LoadExceptionsAsync([item]);
-        return (200, item);
+        await LoadExceptionsAsync([result]);
+        return (200, EditorItem(result));
     }
 
     private async Task AdvanceVersionAsync(string categoryId)
