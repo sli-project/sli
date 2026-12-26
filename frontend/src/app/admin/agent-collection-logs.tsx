@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button, DataTable, FactList } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { en } from "../../i18n/en";
@@ -70,6 +70,7 @@ function LogReference({ log, unavailable }: { log: LogRow; unavailable: number[]
 
 function EventSearch({ entries, log }: { entries: SelectedEvent[]; log?: LogRow }) {
   const [query, setQuery] = useState("");
+  const input = useRef<HTMLInputElement>(null);
   const search = query.trim().toLowerCase();
   const rows = entries.map(entry => ({ ...entry, matches: entry.matches.filter(item => !log || item.log === log) }))
     .filter(entry => !log || entry.matches.length)
@@ -77,11 +78,14 @@ function EventSearch({ entries, log }: { entries: SelectedEvent[]; log?: LogRow 
   return <>
     <div className="sli-ds-form__actions">
       <label className="sli-ds-field">{t("agents.collectionLogs.search")}
-        <input type="search" value={query} onChange={event => setQuery(event.target.value)}/>
+        <input ref={input} type="search" value={query} onChange={event => setQuery(event.target.value)}/>
       </label>
-      <Button disabled={!query} onClick={() => setQuery("")}>{t("filters.reset")}</Button>
+      <Button disabled={!query} onClick={() => {
+        setQuery("");
+        input.current?.focus();
+      }}>{t("filters.reset")}</Button>
     </div>
-    {rows.length ? <DataTable key={search} caption={log?.name ?? t("agents.collectionLogs.shared")} compact wrapCells="all"
+    {rows.length ? <DataTable key={query} caption={log?.name ?? t("agents.collectionLogs.shared")} compact wrapCells="all"
       rows={rows} rowKey={entry => String(entry.id)} localPagination={rows.length > 50} showFooter={rows.length > 50}
       columns={[
         { key: "id", label: t("agents.collectionLogs.id"), render: entry => String(entry.id) },

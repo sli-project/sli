@@ -104,6 +104,55 @@ it.each(["ru", "en"] as const)("opens one log by keyboard and searches by transl
   expect(screen.queryByRole("searchbox")).toBeNull();
 });
 
+it.each(["ru", "en"] as const)("returns focus only to the active search after keyboard reset in %s", async locale => {
+  setLocale(locale);
+  const user = userEvent.setup();
+  const first = within(view([4624, 4625]).container);
+  await user.click(first.getByRole("button", { name: "Security" }));
+  const other = first.getByRole("searchbox");
+  await user.type(other, "4625");
+
+  const second = within(view([4624, 4625], { id: "dc-b", host_id: "b" }).container);
+  await user.click(second.getByRole("button", { name: new RegExp(t("agents.collectionLogs.shared")) }));
+  const field = second.getByRole("searchbox");
+  await user.type(field, "99999");
+  expect(second.getByRole("status").textContent).toBe(t("agents.collectionLogs.noMatches"));
+  await user.tab();
+  const reset = second.getByRole("button", { name: t("filters.reset") });
+  expect(document.activeElement).toBe(reset);
+  await user.keyboard("{Enter}");
+  expect(field).toHaveProperty("value", "");
+  expect(reset).toHaveProperty("disabled", true);
+  expect(document.activeElement).toBe(field);
+  await user.keyboard("4624");
+  expect(field).toHaveProperty("value", "4624");
+  expect(second.getByText("4624")).toBeTruthy();
+  expect(second.queryByText("4625")).toBeNull();
+  expect(other).toHaveProperty("value", "4625");
+  expect(first.getByText("4625")).toBeTruthy();
+  expect(first.queryByText("4624")).toBeNull();
+});
+
+it.each(["46", "  "])("returns focus and the first page after pointer reset of %j", async term => {
+  const user = userEvent.setup();
+  view(Array.from({ length: 150 }, (_, index) => 4600 + index));
+  shared();
+  const field = screen.getByRole("searchbox");
+  await user.type(field, term);
+  await user.click(screen.getByRole("button", { name: t("table.next") }));
+  expect(screen.queryByText("4600")).toBeNull();
+  expect(screen.getByText("4650")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: t("filters.reset") }));
+  expect(field).toHaveProperty("value", "");
+  expect(screen.getByText("4600")).toBeTruthy();
+  expect(screen.queryByText("4650")).toBeNull();
+  expect(document.activeElement).toBe(field);
+  await user.keyboard("4749");
+  expect(field).toHaveProperty("value", "4749");
+  expect(screen.getByText("4749")).toBeTruthy();
+  expect(screen.queryByText("4600")).toBeNull();
+});
+
 it.each(["ru", "en"] as const)("searches the reference when no shared IDs were specified in %s", locale => {
   setLocale(locale);
   view();
@@ -150,7 +199,7 @@ it.each(["ru", "en"] as const)("does not attribute shared IDs to disabled logs i
   expect(within(table).getByText("106").closest("tr")?.textContent).toContain(t("agents.collectionLogs.noTitle"));
 });
 
-it.each(["ru", "en"] as const)("counts a single ID and clears its details when switching agents in %s", locale => {
+it.each(["ru", "en"] as const)("counts a single ID and clears its details when switching agents in %s", async locale => {
   setLocale(locale);
   const result = view([4624]);
   const count = t("agents.collectionLogs.count", { count: 1 });
@@ -160,6 +209,11 @@ it.each(["ru", "en"] as const)("counts a single ID and clears its details when s
   shared();
   expect(screen.getByText("4624").closest("tr")?.textContent).toContain(name);
   search("4624");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: t("filters.reset") }));
+  expect(document.activeElement).toBe(screen.getByRole("searchbox"));
+  await user.keyboard("4624");
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "4624");
   const other: AgentItem = {
     id: "dc-b", host_id: "b", status: "active", last_seen: null, policy_revision: 7, applied_policy_revision: 6,
     certificates: [], rights_probe: {}, assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true,
