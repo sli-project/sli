@@ -381,6 +381,34 @@ public sealed class GenericEventLogImporterTests
         return packet;
     }
 
+    internal static async Task ImportNetworkLogonAsync(SqlPostgresFixture fixture, NpgsqlConnection admin,
+        string sid, DateTime at, CancellationToken ct)
+    {
+        await SeedAsync(admin, fixture.Pg.Root, ct);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string xml = $"""
+            <Event xmlns="{EventXml.Namespace}"><System>
+            <Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4624</EventID>
+            <EventRecordID>1</EventRecordID><TimeCreated SystemTime="{at:O}"/>
+            <Channel>Security</Channel><Computer>{Source}</Computer></System>
+            <EventData><Data Name="TargetUserSid">{sid}</Data><Data Name="LogonType">3</Data></EventData></Event>
+            """;
+        var payload = CollectionPacket.Make(Source, "Security", "synthetic-generation",
+            new JsonObject { ["after_record_id"] = null, ["last_record_id"] = 1 },
+            [new PacketRecord("event_xml", 1, EventXml.Parse(xml, Source, Source, "Security"))],
+            "not_proven", null, DateTimeOffset.UtcNow);
+        await InsertAsync(admin, Sign(key, payload, 1), ct);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using var runtime = DirectAdDcRuntime.TryCreate(
+            k => k == "ADLOG_STORAGE_V2_WORKER_DSN" ? fixture.Dsn("sli_storage_login") : null,
+            _ => [], Path.Combine(PostCollectionPostgres.Repository(), "config/event_catalog.json"));
+        await using var tx = await app.BeginTransactionAsync(ct);
+        var step = await AgentWorkstationInboxConsumer.ProcessNextAsync(app, tx, null, ct, runtime);
+        Assert.True(step.Imported, step.PendingReason);
+        await tx.CommitAsync(ct);
+    }
+
     private static async Task InsertAsync(NpgsqlConnection db,SignedPacket signed,CancellationToken ct)
     {
         var envelope=signed.Envelope.ToJson();var payload=signed.ToJson()["payload"]!.AsObject();
