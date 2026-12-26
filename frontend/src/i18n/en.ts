@@ -9637,6 +9637,7 @@ export const en: Record<MessageKey, string> = {
   "agents.collectionLogs.setting": "Saved setting",
   "agents.collectionLogs.reported": "Logs in the agent report",
   "agents.collectionLogs.notConfigured": "Not in settings",
+  "agents.collectionLogs.security.npsGranted": "NPS granted access",
   "agents.collectionLogs.noTitle": "No matching name in the catalog",
   "agents.collectionLogs.unsupported": "Unavailable for this agent",
   "agents.collectionLogs.noPurpose": "No description",

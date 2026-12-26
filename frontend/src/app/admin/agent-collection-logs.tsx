@@ -31,18 +31,24 @@ const excluded = new Map<string, number[]>([
   ["System", [33, 139, 142, 6013, 14554]],
 ]);
 
-const titles = new Map<string, Map<number, MessageKey | null>>();
-for (const key of Object.keys(en)) {
-  const match = /^events\.semantic\.([^:]+):([^:]+):(\d+)\.title$/.exec(key);
-  if (!match || !logs.has(match[1]) || excluded.get(match[1])?.includes(Number(match[3]))) continue;
-  // An ID shared by two providers in one log has no unambiguous title without a provider selection.
-  const channel = titles.get(match[1]) ?? new Map<number, MessageKey | null>();
-  const id = Number(match[3]);
-  channel.set(id, channel.has(id) || !Object.hasOwn(ru, key) ? null : key as MessageKey);
-  titles.set(match[1], channel);
+const npsGranted = "events.semantic.Security:Microsoft-Windows-Security-Auditing:6272.title";
+
+export function indexCollectionTitles(keys: string[]) {
+  const titles = new Map<string, Map<number, MessageKey | null>>();
+  for (const key of new Set([...keys, npsGranted])) {
+    const match = /^events\.semantic\.([^:]+):([^:]+):(\d+)\.title$/.exec(key);
+    if (!match || !logs.has(match[1]) || excluded.get(match[1])?.includes(Number(match[3]))) continue;
+    const channel = titles.get(match[1]) ?? new Map<number, MessageKey | null>();
+    const id = Number(match[3]);
+    const title = key === npsGranted ? "agents.collectionLogs.security.npsGranted"
+      : Object.hasOwn(ru, key) ? key as MessageKey : null;
+    // A shared number cannot identify a provider within this channel.
+    channel.set(id, channel.has(id) ? null : title);
+    titles.set(match[1], channel);
+  }
+  return titles;
 }
-// The DC catalog includes Security 6272, but neither locale currently has its title.
-titles.get("Security")?.set(6272, null);
+const titles = indexCollectionTitles(Object.keys(en));
 
 export function collectionTitleKey(channel: string, id: number) {
   return titles.get(channel)?.get(id) ?? undefined;

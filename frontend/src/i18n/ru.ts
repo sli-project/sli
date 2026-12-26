@@ -9633,6 +9633,7 @@ export const ru = {
   "agents.collectionLogs.setting": "В настройках",
   "agents.collectionLogs.reported": "Журналы в отчёте агента",
   "agents.collectionLogs.notConfigured": "Нет в настройках",
+  "agents.collectionLogs.security.npsGranted": "NPS разрешил запрос доступа",
   "agents.collectionLogs.noTitle": "Нет названия в справочнике",
   "agents.collectionLogs.unsupported": "Недоступно этому агенту",
   "agents.collectionLogs.noPurpose": "Описание отсутствует",
