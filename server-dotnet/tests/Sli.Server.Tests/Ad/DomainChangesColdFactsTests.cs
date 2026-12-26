@@ -524,6 +524,42 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.Equal(new[] { "%%8450", "%%8449" }, auditMembers["items"]!.AsArray().Select(item => AdJson.Text(item!["change"], "observed_value")));
         Assert.All(auditMembers["items"]!.AsArray(), item => Assert.Null(item!["change"]?["observed_values"]));
 
+        const string logon = "{0CCE9215-69AE-11D9-BED3-505054503030}";
+        const string state = "{0CCE9210-69AE-11D9-BED3-505054503030}";
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 6160+n,$1::timestamptz+n*interval '1 second',4719,domain_id,actor,target,source,computer,method,outcome,
+                jsonb_build_object('AuditPolicyChanges','—','SubcategoryGuid','-',
+                    'audit_policy_changes',case when n=1 then '%%8451' else '%%8448' end,
+                    'audit_subcategory_guid',case when n=2 then $2::text else $3::text end),216200+n
+            from event_cold_facts cross join generate_series(1,16) n where event_id=1;
+            """, ct, lockoutsTo.UtcDateTime.AddMinutes(4), state, logon);
+        await PostCollectionPostgres.Sql(db, """
+            insert into findings_active values (1694,'fixture.audit','high',7,true);
+            insert into finding_event_details337 select n,1694 from generate_series(6161,6176) n;
+            """, ct);
+        auditFilters.Remove("batch");
+        var groupsPage = await current.ReadAsync(auditRequest, false, ct);
+        Assert.Equal(3L, AdJson.Int(groupsPage, "filtered_count"));
+        var sixteen = Assert.Single(groupsPage["items"]!.AsArray(), item => AdJson.Int(item, "repeat_count") == 16)!;
+        Assert.Equal(new[] { "%%8448", "%%8451" }, sixteen["change"]!["observed_values"]!.AsArray().Select(v => v!.ToString()));
+        Assert.Equal(new[] { (state, "%%8448"), (logon, "%%8448"), (logon, "%%8451") },
+            sixteen["change"]!["audit_settings"]!.AsArray().Select(v =>
+                (v!["subcategory_guid"]!.ToString(), v["observed_value"]!.ToString())).Order());
+        var aliasOnly = await current.ReadAsync(auditRequest with {
+            Period = new AdPeriod(lockoutsTo.AddMinutes(4), lockoutsTo.AddMinutes(5))
+        }, false, ct);
+        Assert.True(aliasOnly["change_columns"]!["value"]!.GetValue<bool>());
+        auditFilters["batch"] = AdJson.Int(sixteen, "event_db_id");
+        var expandedAudit = (await current.ReadAsync(auditRequest, false, ct))["items"]!.AsArray();
+        Assert.Equal(16, expandedAudit.Count);
+        Assert.All(expandedAudit, item => {
+            var id = AdJson.Int(item, "event_db_id");
+            Assert.Equal(id == 6162 ? state : logon, AdJson.Text(item!["change"], "subcategory_guid"));
+            Assert.Equal(id == 6161 ? "%%8451" : "%%8448", AdJson.Text(item["change"], "observed_value"));
+            Assert.Null(item["change"]!["audit_settings"]);
+        });
+
         await AdJson.ReadAsync(db, """
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
             select 6200+n,$1::timestamptz+n*interval '100 milliseconds',code,domain_id,actor,target,source,computer,method,

@@ -407,7 +407,11 @@ public static class AdSecurity
             }
             else if (query.ChangeCounts && row.Int("event_id") == 4719 && row["source_native_change"] is JsonObject audit
                 && row.Text("audit_delta_values") is {} deltas)
+            {
                 audit["observed_values"] = JsonNode.Parse(deltas);
+                if (row.Text("audit_setting_values") is {} settings)
+                    audit["audit_settings"] = JsonNode.Parse(settings);
+            }
         }
         bool delivering = query.ChangeCounts && !scope.Limited && rows.Count == 0
             && await AdReportStore.SecurityStreamDelivering(db, request.Domain, ct);

@@ -12,7 +12,7 @@ import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { WorkspacePeriodContext } from "../workspace-period";
-import { category, ProblemsQueue } from "./ProblemsQueue";
+import { category, ProblemJournal, ProblemsQueue } from "./ProblemsQueue";
 import { ReportRenderer } from "./ReportRenderer";
 
 const access = vi.hoisted(() => ({ canManage: true }));
@@ -175,6 +175,196 @@ it("keeps the problem link and its complete details in one cell", async () => {
   expect(details.getAttribute("title")).toBe(full);
   expect(details.closest("tr")).toBe(link.closest("tr"));
   expect(within(screen.getByRole("table")).getAllByRole("row")).toHaveLength(2);
+});
+const auditEvent = (id: number, setting = "9215", delta = "%%8448") => ({
+  ...evidence, event_db_id: id, evidence_id: id, event_id: 4719, event_record_id: 5000 + id,
+  subcategory_guid: `{0CCE${setting}-69AE-11D9-BED3-505054503030}`, observed_value: delta,
+});
+
+it.each([
+  ["en", "Logon", "success auditing removed", "failure auditing removed"],
+  ["ru", "Вход в систему", "аудит успеха отключён", "аудит отказа отключён"],
+] as const)("ties each unlinked 4719 to its own change and account across pages in %s", async (locale, setting, success, failure) => {
+  setLocale(locale);
+  const user = userEvent.setup();
+  renderQueue(undefined, "domain=7&problem=43");
+  const first = { ...auditEvent(3), account: "alice", event_link_available: false };
+  const second = { ...auditEvent(4, "9215", "%%8450"), account: "bob", event_link_available: false,
+    subcategory_guid: first.subcategory_guid.slice(1, -1).toLowerCase(), time_created_utc: "2026-11-22T11:53:46Z" };
+  vi.mocked(api.reportV2Detail).mockImplementation(async (_, __, params) => params.get("cursor")
+    ? page([second, evidence]) : { ...page([first]), has_more: true, next_cursor: "next" });
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: setting + ": " + success });
+  button.focus();
+  await user.keyboard("{Enter}");
+  await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
+  const record4 = within((await table.findByText("5004")).closest("dl")!);
+  const record3 = within(table.getByText("5003").closest("dl")!);
+  expect(record3.getByText(success)).toBeTruthy();
+  expect(record4.getByText(failure)).toBeTruthy();
+  expect(record3.queryByText(failure)).toBeNull();
+  expect(record4.queryByText(success)).toBeNull();
+  expect(record3.getByText("alice")).toBeTruthy();
+  expect(record4.getByText("bob")).toBeTruthy();
+  expect(record3.queryByText("bob")).toBeNull();
+  expect(record4.queryByText("alice")).toBeNull();
+  expect(record3.getByText(/11:52:43/)).toBeTruthy();
+  expect(record4.getByText(/11:53:46/)).toBeTruthy();
+  for (const record of [record3, record4]) {
+    expect(record.getByText("Security")).toBeTruthy();
+    expect(record.getByText("example-dc")).toBeTruthy();
+  }
+  const summary = table.getByRole("button", { name: setting + ": " + success + " · " + failure }).closest("tr")!;
+  expect(within(summary).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual(["—", "example-dc"]);
+  expect(table.getAllByRole("button")).toHaveLength(2);
+  expect(table.getByText(/4625/)).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+});
+
+it.each(["TEST\\alice", "OTHER\\alice"])("keeps original 4719 accounts per record and separates sources and opposing changes (%s)", async other => {
+  renderQueue(undefined, "domain=7&problem=43");
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([
+    { ...auditEvent(3), source: "dc-a", account: "Alice", account_raw: "TEST\\alice" },
+    { ...auditEvent(4, "9215", "%%8449"), source: "dc-b", account: "Alice", account_raw: other },
+  ]));
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: "Logon: success auditing removed · success audit enabled" });
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual(["—", "—"]);
+  await userEvent.click(button);
+  const record3 = within(table.getByText("5003").closest("dl")!);
+  const record4 = within(table.getByText("5004").closest("dl")!);
+  expect(record3.getByText("dc-a")).toBeTruthy();
+  expect(record4.getByText("dc-b")).toBeTruthy();
+  expect(record3.getByText("success auditing removed")).toBeTruthy();
+  expect(record4.getByText("success audit enabled")).toBeTruthy();
+  expect(record3.getByText("TEST\\alice")).toBeTruthy();
+  expect(record4.getByText(other)).toBeTruthy();
+});
+
+it.each([
+  ["en", "alex", "alex"],
+  ["ru", "alex", "alex"],
+  ["en", "EXAMPLE\\alex", "OTHER\\alex"],
+  ["ru", "EXAMPLE\\alex", "OTHER\\alex"],
+  ["en", "EXAMPLE\\alex", "EXAMPLE\\alex"],
+  ["ru", "EXAMPLE\\alex", "EXAMPLE\\alex"],
+] as const)("checks the projected 4719 actor across pages in %s (%s and %s)", async (locale, left, right) => {
+  setLocale(locale);
+  const user = userEvent.setup();
+  renderQueue(undefined, "domain=7&problem=43");
+  const first = { ...auditEvent(3), account: left, hostname: "dc-a.example.test", source: "dc-a.example.test",
+    event_link_available: false };
+  const next = { ...auditEvent(4, "9215", "%%8450"), account: right, hostname: "dc-b.example.test",
+    source: "dc-b.example.test", event_link_available: false, time_created_utc: "2026-11-22T11:53:46Z",
+    subcategory_guid: first.subcategory_guid.slice(1, -1).toLowerCase() };
+  vi.mocked(api.reportV2Detail).mockImplementation(async (_, __, params) => params.get("cursor")
+    ? page([next]) : { ...page([first]), has_more: true, next_cursor: "next" });
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: /^(Logon|Вход в систему):/ });
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent))
+    .toEqual([left, first.source]);
+  await user.click(button);
+  await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
+  const record4 = within((await table.findByText("5004")).closest("dl")!);
+  const record3 = within(table.getByText("5003").closest("dl")!);
+  expect(record3.getByText(left)).toBeTruthy();
+  expect(record4.getByText(right)).toBeTruthy();
+  expect(record3.getByText(first.source)).toBeTruthy();
+  expect(record4.getByText(next.source)).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+  expect(within(table.getByRole("button").closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent))
+    .toEqual(["—", "—"]);
+});
+
+it("does not borrow missing 4719 fields or decode restricted rows", async () => {
+  renderQueue(undefined, "domain=7&problem=43");
+  vi.mocked(api.reportV2Detail).mockResolvedValue(page([
+    { ...auditEvent(3), source: "dc-a", account: "alice" },
+    { ...auditEvent(4), hostname: null, source: null, account: null, note: "private actor" },
+    { ...auditEvent(5), subcategory_guid: null, observed_value: null, event_link_available: false },
+  ]));
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const button = table.getByRole("button", { name: "Logon: success auditing removed" });
+  expect(within(button.closest("tr")!).getAllByRole("cell").slice(-2).map(cell => cell.textContent)).toEqual(["—", "—"]);
+  await userEvent.click(button);
+  const missing = within(table.getByText("5004").closest("dl")!);
+  expect(missing.getByText("success auditing removed")).toBeTruthy();
+  expect(missing.queryByText(/alice|dc-a|private actor/)).toBeNull();
+  expect(table.queryByText("5005")).toBeNull();
+  await userEvent.click(table.getByRole("button", { name: "4719" }));
+  expect(table.getByText("5005")).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+  expect(table.queryByText(/%%84|private actor/)).toBeNull();
+});
+
+it("groups copied audit settings across pages and discloses even unlinked members", async () => {
+  setLocale("ru");
+  renderQueue(undefined, "domain=7&problem=43");
+  const first = { ...auditEvent(1), event_link_available: false, event_record_id: null, hostname: "<b>dc</b>" };
+  vi.mocked(api.reportV2Detail).mockImplementation(async (_, __, params) => params.get("cursor")
+    ? page([{ ...auditEvent(3), subcategory_guid: first.subcategory_guid.slice(1, -1).toLowerCase() },
+      auditEvent(4, "9215", "%%8450"), evidence])
+    : { ...page([first, auditEvent(2, "9210", "%%8449")]), has_more: true, next_cursor: "next" });
+  const table = within(await screen.findByRole("table", { name: t("problems.card.events") }));
+  const user = userEvent.setup();
+  const logon = "Вход в систему: аудит успеха отключён";
+  await user.click(table.getByRole("button", { name: logon }));
+  expect(table.getByText("Security")).toBeTruthy();
+  expect(table.queryByRole("link")).toBeNull();
+  expect(within(table.getByRole("button", { name: logon }).closest("tr")!).getByText("<b>dc</b>").querySelector("b")).toBeNull();
+  expect(table.getByText("Security").closest("dl")!.querySelector("b")).toBeNull();
+  await user.click(screen.getByRole("button", { name: t("table.loadMore") }));
+  expect(await table.findByText("5003")).toBeTruthy();
+  expect(table.getByText("5004")).toBeTruthy();
+  expect(table.getAllByRole("button", { name: /Вход в систему:/ })).toHaveLength(1);
+  expect(table.queryByRole("columnheader", { name: t("problems.queue.account") })).toBeNull();
+  expect(table.getByText(logon + " · аудит отказа отключён")).toBeTruthy();
+  expect(table.getByText("Изменение состояния безопасности: аудит успеха включён")).toBeTruthy();
+  expect(table.getByText(/4625/)).toBeTruthy();
+  expect(table.getAllByRole("link").map(a => a.getAttribute("href"))).toEqual(["/app/events/3", "/app/events/4"]);
+});
+
+it.each([
+  ["en", "dc-b", "—"],
+  ["en", "dc-a", "dc-a"],
+  ["ru", "dc-b", "—"],
+  ["ru", "dc-a", "dc-a"],
+] as const)("limits the preview after grouping and keeps unrelated events in %s with second source %s", async (locale, source, expected) => {
+  setLocale(locale);
+  vi.spyOn(api, "problemsTrend").mockResolvedValue({
+    from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [],
+    open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [],
+  });
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([third]));
+  const account = "EXAMPLE\\alex";
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([
+    { ...auditEvent(1), source: "dc-a", account }, { ...auditEvent(2), source, account }, evidence,
+    auditEvent(3, "9210", "%%8449"), auditEvent(4, "ffff"),
+  ]));
+  render(<QueryClientProvider client={new QueryClient()}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: third.title_text }));
+  const preview = within(await screen.findByRole("dialog"));
+  const group = await preview.findByText(locale === "en" ? "Logon: success auditing removed" : "Вход в систему: аудит успеха отключён");
+  const table = within(group.closest("table")!);
+  expect(table.queryByRole("columnheader", { name: t("problems.queue.account") })).toBeNull();
+  expect(table.queryByText(/alex/)).toBeNull();
+  expect(within(group.closest("tr")!).getByText(expected)).toBeTruthy();
+  expect(preview.getByText(locale === "en" ? "Security State Change: success audit enabled"
+    : "Изменение состояния безопасности: аудит успеха включён")).toBeTruthy();
+  expect(preview.getByText(t("home.event.4625"))).toBeTruthy();
+  expect(preview.queryByText(/ffff/)).toBeNull();
+});
+
+it("keeps the journal row and link for each repeated 4719", async () => {
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([auditEvent(1), auditEvent(2)]));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProblemJournal definition={definition} finding={43} domain="7"/>
+  </QueryClientProvider>);
+  expect((await screen.findAllByRole("link", { name: "4719" })).map(a => a.getAttribute("href")))
+    .toEqual(["/app/events/1", "/app/events/2"]);
 });
 
 it("opens a row without a cohort directly and shows its exact evidence", async () => {

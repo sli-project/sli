@@ -56,7 +56,8 @@ public sealed partial class SecurityProblemsV2Tests
                     create table ad_context_sections(run_id uuid,section_name text,status text);
                     create table finding_event_details337(finding_id bigint,event_db_id bigint,event_id int,time_created_utc timestamptz,
                         domain_id bigint,server_id bigint,target_user_sid text,subject_user_sid text,membership_member_sid text,channel text,identity_provider text,
-                        target_domain_name text,target_user_name text,subject_user_name text,ip_address text,workstation_name text,
+                        target_domain_name text,target_user_name text,subject_user_name text,subject_domain_name text,
+                        ip_address text,workstation_name text,
                         event_record_id bigint,hostname text,evidence_role text,note text);
                     create table finding_event_copies337(finding_id bigint,event_id bigint,time_created_utc timestamptz,
                         event_kind int,domain_id bigint,evidence_role text,method jsonb,fields jsonb,source text,
@@ -344,6 +345,181 @@ public sealed partial class SecurityProblemsV2Tests
         restricted = await pg.Evidence.PageAsync(c with { FieldAccess = fields => !fields.Contains("technical") }, 7, null, Ct);
         Assert.Null(restricted["items"]![0]!["source"]);
         Assert.Equal("(unreadable account name)", restricted["items"]![0]!["account"]!.GetValue<string>());
+    }
+
+    static async Task SeedAuditActors(Pg pg)
+    {
+        // Exercise the retained-copy projection, including its extraction of Windows principals.
+        string migration = await File.ReadAllTextAsync(Path.Combine(PostCollectionPostgres.Repository(),
+            "config/postgres_migrations/337_detection_short_events.sql"), Ct);
+        int begin = migration.IndexOf("create view public.finding_event_details337 as", StringComparison.Ordinal);
+        int end = migration.IndexOf("revoke all on public.finding_event_details337", begin, StringComparison.Ordinal);
+        await pg.Sql("""
+            alter table finding_event_details337 rename to synthetic_event_details;
+            alter table finding_event_copies337 add column event_record_id bigint, add column computer text, add column note text;
+            """);
+        await pg.Sql(migration[begin..end]);
+        await pg.Sql("""
+            insert into finding_event_copies337(finding_id,event_id,event_record_id,time_created_utc,event_kind,domain_id,
+                evidence_role,computer,method,fields)
+            select 7,id,5000+id,at_utc::timestamptz,4719,7,'primary',computer,
+                jsonb_build_object('$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',jsonb_build_object('SubjectDomainName',domain_name,'SubjectUserName','alex',
+                    'SubjectUserSid','S-1-5-21-100000001-200000002-300000003-' || rid)),
+                jsonb_build_object('SubcategoryGuid',setting,'AuditPolicyChanges',delta)
+            from (values
+                (3,'2026-11-22T11:52:43Z','dc-a.example.test','EXAMPLE',1101,'{0CCE9215-69AE-11D9-BED3-505054503030}','%%8448'),
+                (4,'2026-11-22T11:53:46Z','dc-b.example.test','OTHER',1102,'0cce9215-69ae-11d9-bed3-505054503030','%%8450')
+            ) events(id,at_utc,computer,domain_name,rid,setting,delta);
+            """);
+    }
+
+    [Fact]
+    public async Task Audit_actors_remain_distinct_across_expired_evidence_pages()
+    {
+        await using var pg = await Pg.Start();
+        await SeedAuditActors(pg);
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        var context = Context(limit: 1) with { DomainIds = [7], Language = "en" };
+        var actors = new List<(string? Account, bool HasRaw)>();
+        foreach (int id in new[] { 3, 4 })
+        {
+            var page = await reader.DetailAsync(context, "7", Ct);
+            var item = Assert.Single(page["items"]!.AsArray())!.AsObject();
+            Assert.Equal(5000L + id, item["event_record_id"]!.GetValue<long>());
+            Assert.False(item["event_link_available"]!.GetValue<bool>());
+            Assert.Equal(id == 3 ? "%%8448" : "%%8450", (string?)item["observed_value"]);
+            Assert.Equal(id == 3 ? "dc-a.example.test" : "dc-b.example.test", (string?)item["source"]);
+            Assert.DoesNotContain("S-1-", item.ToJsonString());
+            actors.Add(((string?)item["account"], item.ContainsKey("account_raw")));
+            Assert.Equal(id == 3, page["has_more"]!.GetValue<bool>());
+            context = context with { Paging = context.Paging with { Cursor = (string?)page["next_cursor"] } };
+        }
+        Assert.Equal(new (string?, bool)[] { (@"EXAMPLE\alex", false), (@"OTHER\alex", false) }, actors);
+    }
+
+    [Fact]
+    public async Task Audit_actors_with_distinct_sids_can_share_the_same_qualified_name()
+    {
+        await using var pg = await Pg.Start();
+        await SeedAuditActors(pg);
+        await pg.Sql("""
+            update finding_event_copies337 set method=jsonb_set(method,'{$principals,SubjectDomainName}','"EXAMPLE"'::jsonb)
+                where event_id=4;
+            """);
+        var subjects = Assert.Single(await pg.Rows("""
+            select count(distinct subject_user_sid) as actors
+            from finding_event_details337 where event_record_id in (5003,5004)
+                and subject_domain_name='EXAMPLE' and subject_user_name='alex'
+            """));
+        Assert.Equal(2, subjects!["actors"]!.GetValue<int>());
+
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        var page = await reader.DetailAsync(Context() with { DomainIds = [7], Language = "ru" }, "7", Ct);
+        var items = page["items"]!.AsArray();
+        Assert.Equal(new long[] { 5003, 5004 }, items.Select(item => item!["event_record_id"]!.GetValue<long>()));
+        Assert.All(items, item => Assert.Equal(@"EXAMPLE\alex", (string?)item!["account"]));
+        string text = page.ToJsonString();
+        foreach (string hidden in new[] { "S-1-", "subject_user_sid", "account_sid", "account_raw", "audit_actor" })
+            Assert.DoesNotContain(hidden, text);
+    }
+
+    [Fact]
+    public async Task Audit_actors_use_only_authorized_subject_fields_and_ignore_targets()
+    {
+        await using var pg = await Pg.Start();
+        await SeedAuditActors(pg);
+        await pg.Sql("""
+            update finding_event_copies337 set method=jsonb_set(method,'{$principals}',method->'$principals' ||
+                '{"TargetDomainName":"TARGET","TargetUserName":"recipient","TargetUserSid":"S-1-5-21-100000001-200000002-300000003-1201"}'::jsonb);
+            """);
+        async Task<JsonArray> Read(ReportQueryContext context)
+        {
+            var items = (await pg.Evidence.PageAsync(context, 7, null, Ct))["items"]!.AsArray();
+            Assert.Equal(2, items.Count);
+            string text = items.ToJsonString();
+            foreach (string hidden in new[] { "recipient", "TARGET", "S-1-", "account_raw", "account_sid", "audit_actor", "account_domain" })
+                Assert.DoesNotContain(hidden, text);
+            return items;
+        }
+
+        var allowed = Context() with { DomainIds = [7], Language = "ru" };
+        var rows = await Read(allowed);
+        Assert.Equal(@"EXAMPLE\alex", (string?)rows[0]!["account"]);
+        Assert.Equal(@"OTHER\alex", (string?)rows[1]!["account"]);
+        foreach (string category in new[] { "identity_basic", "raw_evidence", "security" })
+        {
+            var denied = await Read(allowed with { FieldAccess = fields => !fields.Contains(category) });
+            Assert.All(denied, item => Assert.Null(item!["account"]));
+        }
+        var limited = await Read(allowed with { FieldAccess = fields => !fields.Contains("technical") });
+        Assert.All(limited, item => Assert.Equal("alex", (string?)item!["account"]));
+        var split = await Read(allowed with { FieldAccess = fields => !(fields.Contains("identity_basic") && fields.Contains("technical")) });
+        Assert.All(split, item => Assert.Equal("alex", (string?)item!["account"]));
+        Assert.All(await Read(allowed with { DomainIds = [8] }), item => Assert.Null(item!["account"]));
+
+        await pg.Sql("""
+            update finding_event_copies337 set method=(select method from finding_event_copies337 where event_id=3)
+                where event_id=4;
+            """);
+        Assert.All(await Read(allowed), item => Assert.Equal(@"EXAMPLE\alex", (string?)item!["account"]));
+        await pg.Sql("""
+            update finding_event_copies337 set method=method #- '{$principals,SubjectDomainName}' where event_id=3;
+            update finding_event_copies337 set method=method #- '{$principals,SubjectUserName}' where event_id=4;
+            """);
+        rows = await Read(allowed);
+        Assert.Equal("alex", (string?)rows[0]!["account"]);
+        Assert.Null(rows[1]!["account"]);
+        await pg.Sql("""
+            update finding_event_copies337 set method=jsonb_set(method,'{$principals,SubjectUserName}',
+                method#>'{$principals,SubjectUserSid}');
+            """);
+        Assert.All(await Read(allowed), item => Assert.Null(item!["account"]));
+    }
+
+    [Fact]
+    public async Task Audit_evidence_uses_only_scoped_technical_fields_and_preserves_source_and_paging()
+    {
+        await using var pg = await Pg.Start();
+        await pg.Sql("""
+            insert into finding_event_details337(finding_id,event_db_id,event_id,time_created_utc,evidence_role,
+                channel,identity_provider,hostname)
+            select 7,n,4719,'2026-10-01T00:00:00Z','primary','Security',
+                case when n=2 then 'Other' else 'Microsoft-Windows-Security-Auditing' end,'dc.example.test'
+            from generate_series(1,3) n;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,evidence_role,fields,source)
+            select finding_id,event_db_id,time_created_utc,evidence_role,
+                case when event_db_id=3 then '{}'::jsonb else
+                '{"SubcategoryGuid":"-","audit_subcategory_guid":"{0CCE9215-69AE-11D9-BED3-505054503030}",
+                  "AuditPolicyChanges":"%%8448","IpAddress":"192.0.2.5","private":"excluded"}'::jsonb end,'excluded'
+            from finding_event_details337;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,evidence_role,fields)
+            values (8,3,'2026-10-01T00:00:00Z','primary','{"AuditPolicyChanges":"%%8451"}'),
+                   (7,3,'2026-10-01T00:00:00Z','other','{"AuditPolicyChanges":"%%8451"}');
+            insert into event_cold_facts(event_id,time_created_utc) values(2,'2026-10-01T00:00:00Z');
+            """);
+        var context = Context(limit: 1) with { FieldAccess = fields => !fields.Contains("identity_basic") };
+        var reader = new SecurityProblemsReader(pg.Repository, pg.Evidence);
+        foreach (var id in new long[] { 1, 2, 3 })
+        {
+            var page = await reader.DetailAsync(context, "7", Ct);
+            Assert.Equal(3L, page["filtered_count"]!.GetValue<long>());
+            var item = Assert.Single(page["items"]!.AsArray())!;
+            Assert.Equal(id, item["event_db_id"]!.GetValue<long>());
+            Assert.Equal(id == 2, item["event_link_available"]!.GetValue<bool>());
+            Assert.Equal("dc.example.test", item["source"]!.ToString());
+            Assert.Equal(id == 1 ? "{0CCE9215-69AE-11D9-BED3-505054503030}" : null, (string?)item["subcategory_guid"]);
+            Assert.Equal(id == 1 ? "%%8448" : null, (string?)item["observed_value"]);
+            Assert.Null(item["fields"]);
+            Assert.DoesNotContain("excluded", item.ToJsonString());
+            Assert.Equal(id < 3, page["has_more"]!.GetValue<bool>());
+            context = context with { Paging = context.Paging with { Cursor = (string?)page["next_cursor"] } };
+        }
+        var denied = await pg.Evidence.PageAsync(Context() with { FieldAccess = fields => !fields.Contains("technical") }, 7, null, Ct);
+        Assert.All(denied["items"]!.AsArray(), item => {
+            Assert.Null(item!["subcategory_guid"]);
+            Assert.Null(item["observed_value"]);
+        });
     }
 
     [Fact]
