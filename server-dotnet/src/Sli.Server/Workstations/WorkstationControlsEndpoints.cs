@@ -12,6 +12,7 @@ using Sli.Server.Agents.Control;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
+using Sli.Server.Hosting;
 using Sli.Server.Infrastructure;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Storage.EventReports;
@@ -22,20 +23,23 @@ internal static class WorkstationControlsEndpoints
 {
     private const string Prefix = "/api/v2/reports/workstations.overview";
     internal const string ControlsRoute = Prefix + "/controls";
-    internal const string CategoryRoute = Prefix + "/unwanted-software/categories/{categoryId}";
+    internal const string CategoriesRoute = Prefix + "/unwanted-software/categories";
+    internal const string CategoryRoute = CategoriesRoute + "/{categoryId}";
+    internal const string CategoryCardRoute = CategoryRoute + "/card";
     internal const string ExceptionsRoute = Prefix + "/unwanted-software/exceptions";
     internal const string ExceptionRoute = ExceptionsRoute + "/{exceptionId}";
     internal const string FolderAuditsRoute = Prefix + "/folder-audits";
     internal const string FolderAuditRoute = FolderAuditsRoute + "/{targetId}";
 
-    private static readonly HashSet<string> AllowedSeverities = ["critical", "high", "medium", "low"];
-
     internal static void Map(IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet(ControlsRoute, HandleGetControlsAsync);
-        endpoints.MapPut(CategoryRoute, HandleUpdateCategoryAsync);
-        endpoints.MapPost(ExceptionsRoute, HandleCreateExceptionAsync);
-        endpoints.MapDelete(ExceptionRoute, HandleDeleteExceptionAsync);
+        endpoints.MapGet(CategoriesRoute, CategoryRequest(CategoryContract.Editor, service => service.ListAsync()));
+        endpoints.MapPost(CategoriesRoute, CategoryRequest(CategoryContract.Editor, service => service.CreateAsync()));
+        endpoints.MapPut(CategoryCardRoute, CategoryRequest(CategoryContract.Editor, service => service.SaveAsync(legacy: false)));
+        endpoints.MapPut(CategoryRoute, CategoryRequest(CategoryContract.Legacy, service => service.SaveAsync(legacy: true)));
+        endpoints.MapPost(ExceptionsRoute, CategoryRequest(CategoryContract.Station, service => service.CreateExceptionAsync()));
+        endpoints.MapDelete(ExceptionRoute, CategoryRequest(CategoryContract.Station, service => service.DeleteExceptionAsync()));
         endpoints.MapPost(FolderAuditsRoute, HandleCreateFolderAuditAsync);
         endpoints.MapDelete(FolderAuditRoute, HandleDeleteFolderAuditAsync);
     }
@@ -50,7 +54,7 @@ internal static class WorkstationControlsEndpoints
         new(principal.Type, principal.Id > 0 ? principal.Id : null);
 
     private static async Task<(Principal Principal, AccessFacts Facts, AccessDecision Access)?> AuthorizeAsync(
-        HttpContext context, bool mutation, CancellationToken ct)
+        HttpContext context, bool mutation, bool sharedCategory, CancellationToken ct)
     {
         var services = context.RequestServices;
         if (services.GetRequiredService<TransportGate>().CheckTransport(context) is { } transport)
@@ -82,6 +86,8 @@ internal static class WorkstationControlsEndpoints
         {
             string expected = (services.GetRequiredService<IConfiguration>()["Sli:OperatorToken"]
                 ?? Environment.GetEnvironmentVariable("ADLOG_OPERATOR_TOKEN") ?? "").Trim();
+            if (sharedCategory && expected.Length == 0)
+                throw new WorkstationException("operator_token_required", 401);
             if (expected.Length > 0 && !CryptographicOperations.FixedTimeEquals(
                 SHA256.HashData(Encoding.UTF8.GetBytes(expected)),
                 SHA256.HashData(Encoding.UTF8.GetBytes(context.Request.Headers["X-ADLog-Operator-Token"].ToString()))))
@@ -97,18 +103,45 @@ internal static class WorkstationControlsEndpoints
         return (principal, facts, access);
     }
 
+    private enum CategoryContract { Editor, Legacy, Station }
+
+    private static RequestDelegate CategoryRequest(CategoryContract contract,
+        Func<WorkstationSoftwareCategories, Task<(int Status, JsonObject Body)>> work) =>
+        context => ExecuteGuardedAsync(context, mutation: true, async (principal, facts, access, db, tx) =>
+        {
+            // Editor GET needs mutation rights but remains available during upgrade testing.
+            bool writesPaused = !HttpMethods.IsGet(context.Request.Method)
+                && UpgradeTestingGate.Active(context.RequestServices.GetRequiredService<IConfiguration>());
+            var service = new WorkstationSoftwareCategories(context, facts, access, db, tx,
+                AuditActor(principal), ActorText(principal), writesPaused);
+            try { return await work(service); }
+            catch (WorkstationSoftwareCategories.InvalidField e) when (contract != CategoryContract.Editor)
+            {
+                throw new WorkstationException(e.Message, 400);
+            }
+            catch (AuthInputException e) when (contract == CategoryContract.Editor && e.StatusCode == 400)
+            {
+                throw new WorkstationSoftwareCategories.InvalidField("body", e.Code);
+            }
+        }, sharedCategory: contract != CategoryContract.Station);
+
     private static async Task ExecuteGuardedAsync(HttpContext context, bool mutation,
-        Func<Principal, AccessFacts, AccessDecision, NpgsqlConnection, NpgsqlTransaction, Task<(int Status, JsonObject Body)>> work)
+        Func<Principal, AccessFacts, AccessDecision, NpgsqlConnection, NpgsqlTransaction, Task<(int Status, JsonObject Body)>> work,
+        bool sharedCategory = false)
     {
         var ct = context.RequestAborted;
         context.Response.Headers.CacheControl = "no-store";
         try
         {
-            if (await AuthorizeAsync(context, mutation, ct) is not { } auth) return;
+            if (await AuthorizeAsync(context, mutation, sharedCategory, ct) is not { } auth) return;
+            if (sharedCategory && !WorkstationSoftwareCategories.CanEdit(auth.Access))
+                throw new WorkstationException("insufficient_permissions", 403);
             var services = context.RequestServices;
             await using var db = await services.GetRequiredService<IPostgresConnectionFactory>().OpenAsync(ct);
-            await using var tx = await db.BeginTransactionAsync(mutation ? IsolationLevel.ReadCommitted : IsolationLevel.RepeatableRead, ct);
-            if (!mutation)
+            // Editor GET requires the same authorization as a write, but reads one consistent snapshot.
+            bool readOnly = !mutation || HttpMethods.IsGet(context.Request.Method);
+            await using var tx = await db.BeginTransactionAsync(readOnly ? IsolationLevel.RepeatableRead : IsolationLevel.ReadCommitted, ct);
+            if (readOnly)
                 await Ws.Exec(db, "set transaction read only; set local statement_timeout='5000ms'; set local constraint_exclusion=off", ct);
             await Ws.Exec(db, "set local time zone 'UTC'; set local jit=off", ct);
 
@@ -116,6 +149,8 @@ internal static class WorkstationControlsEndpoints
             await tx.CommitAsync(ct);
             await DomainHttp.WriteAsync(context, body, status, ct);
         }
+        catch (WorkstationSoftwareCategories.InvalidField e)
+        { await DomainHttp.WriteAsync(context, new { error = e.Message, field = e.Field }, 400, ct); }
         catch (WorkstationException e) { await DomainHttp.WriteAsync(context, new { error = e.Message }, e.Status, ct); }
         catch (AgentControlException e) { await DomainHttp.WriteAsync(context, new { error = e.Message }, e.Status, ct); }
         catch (ReportRequestException e) { await DomainHttp.WriteAsync(context, new { error = e.Message }, e.Status, ct); }
@@ -142,271 +177,6 @@ internal static class WorkstationControlsEndpoints
             var result = await WorkstationControlsReader.ReadAsync(db, tx, facts, access, domainId, period, from, to, boundary, now,
                 context.RequestAborted, collection: collection, principal: principal);
             return (200, result);
-        });
-
-    private static Task HandleUpdateCategoryAsync(HttpContext context) =>
-        ExecuteGuardedAsync(context, mutation: true, async (principal, _, _, db, tx) =>
-        {
-            var ct = context.RequestAborted;
-            string categoryId = (context.Request.RouteValues["categoryId"]?.ToString() ?? "").Trim();
-            if (categoryId.Length is 0 or > 64)
-                throw new WorkstationException("unwanted_category_not_found", 404);
-
-            using var body = await AuthJsonBody.ReadAsync(context, ct, 16 * 1024);
-            var root = body.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-                throw new WorkstationException("unwanted_category_update_invalid", 400);
-
-            string[] allowedKeys = ["enabled", "severity", "patterns"];
-            if (root.EnumerateObject().Any(p => !allowedKeys.Contains(p.Name)) || !root.EnumerateObject().Any())
-                throw new WorkstationException("unwanted_category_update_invalid", 400);
-
-            bool? enabled = null;
-            if (root.TryGetProperty("enabled", out var enabledEl))
-            {
-                if (enabledEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                    throw new WorkstationException("unwanted_category_update_invalid", 400);
-                enabled = enabledEl.GetBoolean();
-            }
-
-            string? severity = null;
-            if (root.TryGetProperty("severity", out var sevEl))
-            {
-                if (sevEl.ValueKind != JsonValueKind.String || sevEl.GetString() is not { } sevStr
-                    || !AllowedSeverities.Contains(sevStr))
-                    throw new WorkstationException("unwanted_category_update_invalid", 400);
-                severity = sevStr;
-            }
-
-            string[]? patterns = null;
-            if (root.TryGetProperty("patterns", out var patEl))
-            {
-                if (patEl.ValueKind != JsonValueKind.Array || patEl.GetArrayLength() > 64)
-                    throw new WorkstationException("unwanted_category_update_invalid", 400);
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var list = new List<string>();
-                foreach (var item in patEl.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.String)
-                        throw new WorkstationException("unwanted_category_update_invalid", 400);
-                    string p = (item.GetString() ?? "").Trim();
-                    if (p.Length is 0 or > 256 || p.Any(char.IsControl))
-                        throw new WorkstationException("unwanted_category_update_invalid", 400);
-                    if (seen.Add(p))
-                        list.Add(p);
-                }
-                patterns = list.ToArray();
-            }
-
-            await using var cmd = new NpgsqlCommand("""
-                update public.workstation_unwanted_software_categories625
-                set enabled = coalesce(@enabled, enabled),
-                    severity = coalesce(@severity, severity),
-                    severity_chosen = severity_chosen or @severity is not null,
-                    version = version + 1,
-                    patterns = coalesce(@patterns, patterns),
-                    updated_at = statement_timestamp(),
-                    updated_by = @actor
-                where category_id = @id
-                returning jsonb_build_object(
-                    'category_id', category_id,
-                    'display_name_en', display_name_en,
-                    'display_name_ru', display_name_ru,
-                    'severity', severity,
-                    'enabled', enabled,
-                    'action_mode', action_mode,
-                    'patterns', patterns,
-                    'sort_order', sort_order,
-                    'updated_at_utc', updated_at,
-                    'updated_by', updated_by
-                )::text
-                """, db, tx);
-            cmd.Parameters.AddWithValue("id", categoryId);
-            cmd.Parameters.AddWithValue("enabled", NpgsqlDbType.Boolean, (object?)enabled ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("severity", NpgsqlDbType.Text, (object?)severity ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("patterns", NpgsqlDbType.Jsonb,
-                patterns is null ? DBNull.Value : JsonSerializer.Serialize(patterns));
-            cmd.Parameters.AddWithValue("actor", ActorText(principal));
-
-            if (await cmd.ExecuteScalarAsync(ct) is not string json)
-                throw new WorkstationException("unwanted_category_not_found", 404);
-
-            var result = JsonNode.Parse(json)!.AsObject();
-            await AssignmentAudit.AppendEventAsync(
-                tx,
-                AuditActor(principal),
-                "workstation_unwanted_category_updated",
-                null,
-                null,
-                "workstation_unwanted_category",
-                categoryId,
-                null,
-                new
-                {
-                    enabled = result["enabled"]!.GetValue<bool>(),
-                    severity = result.Text("severity"),
-                    pattern_count = result["patterns"]!.AsArray().Count,
-                },
-                context.Connection.RemoteIpAddress?.ToString(),
-                ct);
-            return (200, result);
-        });
-
-    private static async Task AdvanceCategoryVersionAsync(
-        NpgsqlConnection db, NpgsqlTransaction tx, string categoryId, CancellationToken ct)
-    {
-        await using var cmd = new NpgsqlCommand("""
-            update public.workstation_unwanted_software_categories625
-            set version = version + 1 where category_id = @id
-            """, db, tx);
-        cmd.Parameters.AddWithValue("id", categoryId);
-        if (await cmd.ExecuteNonQueryAsync(ct) != 1)
-            throw new WorkstationException("unwanted_category_not_found", 404);
-    }
-
-    private static Task HandleCreateExceptionAsync(HttpContext context) =>
-        ExecuteGuardedAsync(context, mutation: true, async (principal, facts, _, db, tx) =>
-        {
-            var ct = context.RequestAborted;
-            using var body = await AuthJsonBody.ReadAsync(context, ct, 4096);
-            var root = body.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-                throw new WorkstationException("unwanted_exception_invalid", 400);
-
-            string[] allowedKeys = ["station_key", "category_id", "pattern", "reason"];
-            if (root.EnumerateObject().Any(p => !allowedKeys.Contains(p.Name))
-                || !root.TryGetProperty("station_key", out var stEl) || stEl.ValueKind != JsonValueKind.String
-                || !root.TryGetProperty("category_id", out var catEl) || catEl.ValueKind != JsonValueKind.String
-                || !root.TryGetProperty("pattern", out var patEl) || patEl.ValueKind != JsonValueKind.String)
-                throw new WorkstationException("unwanted_exception_invalid", 400);
-
-            string rawStation = (stEl.GetString() ?? "").Trim();
-            string categoryId = (catEl.GetString() ?? "").Trim();
-            string pattern = (patEl.GetString() ?? "").Trim();
-            string reason = "";
-            if (root.TryGetProperty("reason", out var reasonEl))
-            {
-                if (reasonEl.ValueKind == JsonValueKind.String)
-                    reason = (reasonEl.GetString() ?? "").Trim();
-                else if (reasonEl.ValueKind != JsonValueKind.Null)
-                    throw new WorkstationException("unwanted_exception_invalid", 400);
-            }
-
-            if (rawStation.Length is 0 or > 128 || categoryId.Length is 0 or > 64
-                || pattern.Length is 0 or > 256 || pattern.Any(char.IsControl)
-                || reason.Length > 500 || reason.Any(char.IsControl))
-                throw new WorkstationException("unwanted_exception_invalid", 400);
-
-            var station = await WorkstationWorkspaceReader.ResolveStationAsync(db, tx, facts, rawStation, ct);
-            string canonicalStationKey = station.Text("station_id")!;
-
-            await AdvanceCategoryVersionAsync(db, tx, categoryId, ct);
-
-            string? json;
-            try
-            {
-                await using var insert = new NpgsqlCommand("""
-                    insert into public.workstation_unwanted_software_exceptions625
-                        (station_key, category_id, pattern, reason, created_by)
-                    values (@station, @category, @pattern, @reason, @actor)
-                    returning jsonb_build_object(
-                        'exception_id', exception_id::text,
-                        'station_key', station_key,
-                        'category_id', category_id,
-                        'pattern', pattern,
-                        'reason', reason,
-                        'created_at_utc', created_at,
-                        'created_by', created_by
-                    )::text
-                    """, db, tx);
-                insert.Parameters.AddWithValue("station", canonicalStationKey);
-                insert.Parameters.AddWithValue("category", categoryId);
-                insert.Parameters.AddWithValue("pattern", pattern);
-                insert.Parameters.AddWithValue("reason", reason);
-                insert.Parameters.AddWithValue("actor", ActorText(principal));
-                json = (string?)await insert.ExecuteScalarAsync(ct);
-            }
-            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
-            {
-                throw new WorkstationException("unwanted_exception_already_exists", 409);
-            }
-
-            var result = JsonNode.Parse(json!)!.AsObject();
-            await AssignmentAudit.AppendEventAsync(
-                tx,
-                AuditActor(principal),
-                "workstation_unwanted_exception_created",
-                null,
-                null,
-                "workstation_unwanted_exception",
-                result.Text("exception_id"),
-                reason.Length > 0 ? reason : null,
-                new { station_key = canonicalStationKey, category_id = categoryId, pattern },
-                context.Connection.RemoteIpAddress?.ToString(),
-                ct);
-            return (201, result);
-        });
-
-    private static Task HandleDeleteExceptionAsync(HttpContext context) =>
-        ExecuteGuardedAsync(context, mutation: true, async (principal, facts, _, db, tx) =>
-        {
-            var ct = context.RequestAborted;
-            if (!Guid.TryParseExact(context.Request.RouteValues["exceptionId"]?.ToString(), "D", out var exceptionId))
-                throw new WorkstationException("unwanted_exception_not_found", 404);
-
-            string? existingStation = null;
-            string? existingCat = null;
-            string? existingPattern = null;
-            await using (var select = new NpgsqlCommand("""
-                select station_key, category_id, pattern
-                from public.workstation_unwanted_software_exceptions625
-                where exception_id = @id
-                for update
-                """, db, tx))
-            {
-                select.Parameters.AddWithValue("id", exceptionId);
-                await using var reader = await select.ExecuteReaderAsync(ct);
-                if (await reader.ReadAsync(ct))
-                {
-                    existingStation = reader.GetString(0);
-                    existingCat = reader.GetString(1);
-                    existingPattern = reader.GetString(2);
-                }
-            }
-            if (existingStation is null)
-                throw new WorkstationException("unwanted_exception_not_found", 404);
-
-            try
-            {
-                await WorkstationWorkspaceReader.ResolveStationAsync(db, tx, facts, existingStation, ct);
-            }
-            catch (ReportRequestException ex) when (ex.Status == 404)
-            {
-                throw new WorkstationException("unwanted_exception_not_found", 404);
-            }
-
-            await AdvanceCategoryVersionAsync(db, tx, existingCat!, ct);
-            await using (var del = new NpgsqlCommand(
-                "delete from public.workstation_unwanted_software_exceptions625 where exception_id = @id", db, tx))
-            {
-                del.Parameters.AddWithValue("id", exceptionId);
-                if (await del.ExecuteNonQueryAsync(ct) != 1)
-                    throw new WorkstationException("unwanted_exception_not_found", 404);
-            }
-
-            await AssignmentAudit.AppendEventAsync(
-                tx,
-                AuditActor(principal),
-                "workstation_unwanted_exception_deleted",
-                null,
-                null,
-                "workstation_unwanted_exception",
-                exceptionId.ToString("D"),
-                null,
-                new { station_key = existingStation, category_id = existingCat, pattern = existingPattern },
-                context.Connection.RemoteIpAddress?.ToString(),
-                ct);
-            return (200, new JsonObject { ["deleted"] = true, ["exception_id"] = exceptionId.ToString("D") });
         });
 
     private static Task HandleCreateFolderAuditAsync(HttpContext context) =>
