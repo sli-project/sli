@@ -509,6 +509,46 @@ describe("AppShell", () => {
     expect(within(related.closest("details")!).getByRole("link").getAttribute("href")).toBe("/settings");
   });
 
+  it("shares one setup request with the status page and clears both views on denial", async () => {
+    state.access = adminAccess;
+    const setup = vi.mocked(api.setupStatus).mockClear();
+    const sample: Awaited<ReturnType<typeof api.setupStatus>> = {
+      api_version: "v1", read_only: true, generated_at_utc: "2026-10-13T00:00:00Z", steps: [],
+      sources: [], domains: [], domain_controllers: [], domain_controller_source: null, report_domain: null,
+      collection: null, agent_collection: { state: "current", checked_at_utc: "2026-10-13T00:00:00Z",
+        items: [{ ...fixtureAgent, connection: "online" }], active_agents: 1, current_agents: 1 },
+    };
+    const original = setup.getMockImplementation();
+    try {
+      setup.mockResolvedValue(sample);
+      const client = await renderShell("/admin/status");
+      const count = () => screen.queryByRole("button", { name: "Агенты 1/1" });
+      await waitFor(() => expect(count()).not.toBeNull());
+      await waitFor(() => expect(screen.getByText(fixtureAgent.name)).toBeTruthy());
+      expect(setup).toHaveBeenCalledTimes(1);
+      setup.mockRejectedValue(new ApiResponseError(403));
+      await client.invalidateQueries({ queryKey: ["setup-status"] });
+      await waitFor(() => expect(count()).toBeNull());
+      expect(screen.queryByText(fixtureAgent.name)).toBeNull();
+      await client.invalidateQueries({ queryKey: ["setup-status"] });
+      expect(setup).toHaveBeenCalledTimes(2);
+
+      const nextAgent = { ...fixtureAgent, name: "new-grant-host", connection: "online" as const };
+      const next = { ...sample, agent_collection: { ...sample.agent_collection!, items: [nextAgent] } };
+      setup.mockResolvedValue(next);
+      client.setQueryData(["v4", "access", "shell"], { ...adminAccess, evaluated_at_utc: "2026-10-13T00:02:00Z" });
+      await waitFor(() => expect(screen.getByText(nextAgent.name)).toBeTruthy());
+      expect(count()).not.toBeNull();
+      expect(setup).toHaveBeenCalledTimes(3);
+      client.setQueryData(["v4", "access", "shell"], { ...adminAccess, capabilities: ["operations.view"] });
+      await waitFor(() => expect(count()).toBeNull());
+      expect(screen.queryByText(nextAgent.name)).toBeNull();
+      expect(setup).toHaveBeenCalledTimes(3);
+    } finally {
+      if (original) setup.mockImplementation(original);
+    }
+  });
+
   it.each([["online", "0", "1"], ["never_seen", "1", "0"]] as const)("links the header count while an agent is %s", async (connection, silent, online) => {
     state.access = adminAccess;
     vi.mocked(api.setupStatus).mockResolvedValueOnce({ api_version: "v1", read_only: true,

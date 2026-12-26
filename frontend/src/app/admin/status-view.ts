@@ -372,6 +372,8 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
       host: host ? JSON.stringify(["host", host, domain]) : null,
       server: server ? JSON.stringify(["server", server, domain]) : null };
   });
+  const registrations = new Map<string, number>();
+  for (const { agent } of entries) registrations.set(agent.id, (registrations.get(agent.id) ?? 0) + 1);
   const serversByHost = new Map<string, Set<string>>();
   for (const { agent, server, host } of entries) {
     if (!agent.identity_conflict && server && host) {
@@ -395,6 +397,9 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
     const history = sourceGaps(agents, timeZone);
     if (!observations.length && !gpo && !history.length) return [];
 
+    // A GPO fallback can be the main issue without being the Security producer.
+    const eligible = agents.filter(securityEventAgeEligible);
+    const eventAgeAgent = eligible.length === 1 && registrations.get(eligible[0].id) === 1 ? eligible[0] : undefined;
     const primary = observations.find((source) => source.fallback) ?? observations.find((source) => source.receiving) ?? observations[0];
     const currentModules = new Map<string, string>();
     for (const agent of agents) {
@@ -415,7 +420,7 @@ export function statusSourceHosts(health: AgentCollectionHealth | null | undefin
       name: agents.find((agent) => agent.id === primary?.id && agent.name.trim())?.name.trim().slice(0, 200)
         ?? agents.find((agent) => agent.name.trim())?.name.trim().slice(0, 200) ?? t("agents.enrollmentReason.unknownComputer"),
       domains: scope(agents[0]), primary, agentId: primary?.id ?? gpo?.agentId ?? agents[0].id, state, gpo, history, issues,
-      eventAgeAgent: agents.find((agent) => agent.id === primary?.id && securityEventAgeEligible(agent)),
+      eventAgeAgent, ambiguousEventAge: eligible.length > 0 && !eventAgeAgent,
       deliveryShort: delivery ? formatDateTime(delivery, timeZone, { withYear: false }) : undefined,
       currentModules: [...currentModules].map(([moduleId, time]) => ({
         moduleId, label: t(modules[moduleId]), time: formatDateTime(time, timeZone),
@@ -464,7 +469,9 @@ export function statusServices(workers: RuntimeWorker[], timeZone: string, probl
     const stopped = worker.feature_enabled === false || worker.state === "disabled";
     const running = !stopped && worker.state === "active" && !["failed", "error", "blocked", "partial", "warning", "stopped"].includes(worker.status ?? "");
     const unobserved = worker.state === "unknown" || worker.state === "not_registered";
-    const broken = failed?.has(worker.worker_name) ?? (!running && !stopped && !unobserved);
+    // A missing summary issue cannot turn an explicit detection error into "Running".
+    const broken = failed?.has(worker.worker_name) ||
+      ((!failed || worker.worker_name === "semantic") && !running && !stopped && !unobserved);
     return { id: worker.worker_name, name: t(services[worker.worker_name]), healthy: running && !broken,
       state: stopped ? t("systemStatus.service.disabled") : unobserved ? t("systemStatus.service.check")
         : broken ? serviceWarning(worker) : t("systemStatus.service.running"),

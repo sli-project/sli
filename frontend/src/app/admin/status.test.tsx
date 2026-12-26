@@ -11,7 +11,7 @@ import { formatDateTime } from "../../shared/date-time";
 import * as actions from "../operations-actions";
 import { OperationsPage } from "./operations";
 import { OverlayProvider } from "../../design-system";
-import { SystemStatusPage } from "./status";
+import { AuditChecks, SystemStatusPage } from "./status";
 import { statusAuditChecks, statusServices } from "./status-view";
 
 
@@ -20,8 +20,8 @@ function openRow(cell: HTMLElement) {
   return within(screen.getByRole("dialog"));
 }
 
-const access = vi.hoisted(() => ({ platform_owner: true, subject: { coarse_role: "admin" }, capabilities: ["operations.view"] }));
-vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: "UTC" }), useEffectiveAccess: () => access }));
+const access = vi.hoisted(() => ({ pending: false, evaluated_at_utc: "2026-11-14T01:15:00Z", timeZone: "UTC", platform_owner: true, subject: { coarse_role: "admin" }, capabilities: ["operations.view"] }));
+vi.mock("../App", () => ({ useTimeZone: () => ({ timeZone: access.timeZone }), useEffectiveAccess: () => access.pending ? undefined : access }));
 
 const agent: AgentCollectionHealth["items"][number] = {
   id: "00000000-0000-4000-8000-000000000001", host_id: "00000000-0000-4000-8000-000000000002",
@@ -43,6 +43,129 @@ const notifications = (enabled = false): NotificationWorkspace => ({ channels: [
   can_configure: true, subscriptions: [], counts: { total: 0, new_count: 0, accepted: 0, errors: 0, waiting: 0, other: 0 }, items: [], has_more: false, next_cursor: null, previous_login_at: null });
 const clients: QueryClient[] = [];
 const postgresVolume = { mount_point: "/srv/sli-db", used_bytes: 2 * 1024 ** 3, free_bytes: 3 * 1024 ** 3 };
+
+const dcOne = { ...agent, name: "DC-01" };
+const dcTwo = { ...agent, name: "DC-02", id: "00000000-0000-4000-8000-000000000003",
+  host_id: "00000000-0000-4000-8000-000000000004" };
+const ageCheck = "2026-11-14T01:16:00Z";
+const recentSecurity = { agent_id: dcOne.id, policy_revision: 1, state: "observed" as const,
+  last_received_at_utc: "2026-11-14T01:15:00Z", last_event_at_utc: "2026-11-14T01:14:00Z",
+  pending_limit_reached: false, newer_pending_packets: 0 };
+const delayedSecurity = { ...recentSecurity, state: "delayed" as const, last_event_at_utc: "2026-11-13T22:34:40Z" };
+const detector = { worker_name: "semantic", label: "", state: "active", status: "running" };
+
+const gpoFallback = { ...dcOne, id: "gpo-registration", agent_version: "1.1.0",
+  modules: [{ module_id: "sli.gpo-snapshot", channels: [{ ...agent.modules[0].channels[0], channel: null }] }],
+  delivery_fallback: { agent_id: "old-gpo", last_packet_at: "2026-11-14T00:00:00Z",
+    since: "2026-11-14T00:30:00Z", can_restore: true } } satisfies typeof agent;
+
+it.each(["ru", "en"] as const)("requests the only Security controller despite its GPO fallback (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([gpoFallback, dcOne]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  renderPage();
+  const delayed = await screen.findByText(t("systemStatus.eventAge.delayed"));
+  expect(delayed.closest("tr")!.textContent).toContain(dcOne.name);
+  expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+});
+
+it.each(["ru", "en"] as const)("keeps Security separate from the GPO fallback in either order (%s)", async locale => {
+  setLocale(locale);
+  const events = { ...dcOne, server_id: 7 };
+  const peer = { ...dcTwo, server_id: 8 };
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+  vi.mocked(api.setupStatus).mockResolvedValueOnce(setup([gpoFallback, events, peer]))
+    .mockResolvedValue(setup([peer, events, gpoFallback]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [
+    { ...recentSecurity, agent_id: gpoFallback.id, last_event_at_utc: "2026-11-14T01:08:00Z" },
+    { ...recentSecurity, agent_id: peer.id }, delayedSecurity,
+  ] });
+  renderPage();
+  const fallback = t("agents.deliveryFallback", { name: dcOne.name, version: gpoFallback.agent_version,
+    since: formatDateTime(gpoFallback.delivery_fallback.since, "UTC", { withYear: false }),
+    until: formatDateTime(gpoFallback.delivery_fallback.last_packet_at, "UTC", { withYear: false }) });
+  const check = () => {
+    const row = screen.getByText(fallback).closest("tr")!;
+    expect(row.textContent).toContain(t("systemStatus.eventAge.delayed"));
+    expect(row.textContent).toContain("22:34");
+    expect(row.textContent).not.toMatch(/01:08|01:14/);
+    const other = screen.getByText(peer.name).closest("tr")!;
+    expect(other.textContent).toContain("01:14");
+    expect(other.textContent).not.toContain("22:34");
+    expect(screen.getByText(t("systemStatus.service.detection")).closest("tr")!.textContent)
+      .toContain(t("systemStatus.eventAge.inputsDelayed"));
+  };
+  await screen.findByText(t("systemStatus.eventAge.confirmed", { time: "01:14" }));
+  check();
+  await clients.at(-1)!.invalidateQueries({ queryKey: ["setup-status"] });
+  await waitFor(() => expect(screen.getByText(peer.name).closest("tr")!.nextElementSibling).toBeTruthy());
+  check();
+  const drawer = openRow(screen.getByText(fallback));
+  expect(drawer.getByText(t("systemStatus.eventAge.native"))).toBeTruthy();
+  expect(screen.getByRole("dialog").textContent).not.toContain("01:08");
+});
+
+it.each(["revision", "two registrations", "duplicate ID"] as const)("does not borrow a Security fact with a stale or ambiguous %s", async kind => {
+  const other = { ...dcOne, id: "other-ad-dc" };
+  const events = kind === "revision" ? { ...dcOne, policy_revision: 2, applied_policy_revision: 2 } : dcOne;
+  const items = kind === "revision" ? [events] : [events, kind === "duplicate ID" ? { ...other, id: events.id } : other];
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([gpoFallback, ...items, dcTwo]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [
+    delayedSecurity, { ...recentSecurity, agent_id: other.id }, { ...recentSecurity, agent_id: dcTwo.id },
+    { ...delayedSecurity, agent_id: gpoFallback.id },
+  ] });
+  renderPage();
+  await screen.findByText(t("systemStatus.eventAge.confirmed", { time: "01:14" }));
+  const row = screen.getByText(dcOne.name).closest("tr")!;
+  expect(row.textContent).toContain(t("systemStatus.eventAge.unconfirmed"));
+  expect(row.textContent).not.toMatch(/22:34|01:14/);
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+});
+
+it.each(["ru", "en"] as const)("reports confirmed Security times by controller and qualifies running detection (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector, ...operations.workers.items] } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne, dcTwo]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck,
+    items: [{ ...delayedSecurity, agent_id: dcTwo.id }, recentSecurity] });
+  renderPage();
+  const first = (await screen.findByText(dcOne.name)).closest("tr")!;
+  const second = screen.getByText(dcTwo.name).closest("tr")!;
+  const service = screen.getByText(t("systemStatus.service.detection")).closest("tr")!;
+  await waitFor(() => expect(first.textContent).toContain(locale === "ru"
+    ? "Security на DC-01 · последнее подтверждённое событие 01:14" : "Security on DC-01 · last confirmed event 01:14"));
+  expect(first.textContent).not.toMatch(/22:34|с задержкой|arriving late/);
+  const day = formatDateTime(delayedSecurity.last_event_at_utc, "UTC", { withTime: false });
+  expect(second.textContent).toContain(locale === "ru"
+    ? `Security на DC-02 · последнее подтверждённое событие ${day} 22:34 · события поступают с задержкой`
+    : `Security on DC-02 · last confirmed event ${day} 22:34 · events are arriving late`);
+  expect(second.textContent).not.toContain("01:14");
+  expect(service.textContent).toContain(locale === "ru" ? "входные данные поступают с задержкой" : "input data is delayed");
+  expect(within(service).queryByText(t("systemStatus.service.running"))).toBeNull();
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+  expect(document.body.textContent).not.toMatch(/прочитан до|read up to|история загружается|loading history/i);
+});
+
+it.each(["ru", "en"] as const)("reports a verified Security queue and its upper bound without inferring delay (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne, dcTwo]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck,
+    items: [{ ...recentSecurity, newer_pending_packets: 3 },
+      { ...recentSecurity, agent_id: dcTwo.id, state: "not_assessed", pending_limit_reached: true,
+        last_event_at_utc: null, last_received_at_utc: null, newer_pending_packets: null }] });
+  renderPage();
+  const first = (await screen.findByText(dcOne.name)).closest("tr")!;
+  const second = screen.getByText(dcTwo.name).closest("tr")!;
+  await waitFor(() => expect(first.textContent).toContain(locale === "ru"
+    ? "3 новых пакета ждут импорта" : "3 newer packets await import"));
+  expect(second.textContent).toContain(locale === "ru"
+    ? "более 8 пакетов ждут импорта, время событий не оценено" : "more than 8 packets await import, event times not assessed");
+  expect(second.textContent).not.toContain("01:14");
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+});
 
 it.each(["ru", "en"] as const)("shows the Security observation separately from readiness (%s)", async (locale) => {
   setLocale(locale);
@@ -96,13 +219,423 @@ it.each(["ru", "en"] as const)("distinguishes a long pending tail from a fresh e
   expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
 });
 
-it("does not request Security details with only operations.view", async () => {
+it.each(["operations", "pending"] as const)("hides all setup entry points with %s access", async role => {
   access.platform_owner = false;
-  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  access.pending = role === "pending";
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
   renderPage();
-  const drawer = openRow(await screen.findByText(agent.name));
+  await screen.findByText(/1\.0\.0/);
+  if (!access.pending) expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(api.setupStatus).not.toHaveBeenCalled();
   expect(api.agentEventAge).not.toHaveBeenCalled();
-  expect(drawer.queryByText(t("systemStatus.eventAge.title"))).toBeNull();
+  expect(screen.queryByText(t("systemStatus.sources"))).toBeNull();
+  expect(screen.queryByText(t("flagship.status.agents"))).toBeNull();
+  expect(screen.queryByText(t("systemStatus.eventAge.title"))).toBeNull();
+  expect(screen.queryByRole("button", { name: t("systemStatus.retry") })).toBeNull();
+  expect(screen.queryByRole("button", { name: t("systemStatus.download") })).toBeNull();
+  expect(document.body.textContent).not.toContain(dcOne.name);
+});
+
+it("drops cached Security details, source counts and pending exports on same-page permission loss", async () => {
+  const download = vi.spyOn(actions, "downloadOperationsExport").mockReturnValue(ageCheck);
+  let finish!: (data: OperationsOverview) => void;
+  const pending = new Promise<OperationsOverview>(resolve => { finish = resolve; });
+  vi.mocked(api.operations).mockReturnValue(pending);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...dcOne, dc_dropped_packets: 3 }]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  const view = renderPage();
+  const warning = await screen.findByText(t("systemStatus.eventAge.delayed"));
+  fireEvent.click(screen.getByRole("button", { name: t("systemStatus.download") }));
+  expect(api.operations).toHaveBeenCalledTimes(1);
+  expect(openRow(warning).getByText(t("systemStatus.eventAge.native"))).toBeTruthy();
+  access.platform_owner = false;
+  view.refresh();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText(t("systemStatus.sources"))).toBeNull();
+  expect(screen.queryByText(t("flagship.status.agents"))).toBeNull();
+  expect(screen.queryByText(t("systemStatus.eventAge.native"))).toBeNull();
+  expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
+  expect(document.body.textContent).not.toContain(dcOne.name);
+  expect(document.body.textContent).not.toContain("22:34");
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t("systemStatus.download") })).toBeNull();
+  finish({ ...operations, agent_collection: health([dcOne]) });
+  await pending;
+  await clients.at(-1)!.invalidateQueries({ queryKey: ["setup-status"] });
+  await clients.at(-1)!.invalidateQueries({ queryKey: ["agent-event-age"] });
+  expect(download).not.toHaveBeenCalled();
+  expect(api.setupStatus).toHaveBeenCalledTimes(1);
+  expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+});
+
+it("ignores late setup and Security results and makes no dependent requests after permission loss", async () => {
+  const agents = vi.spyOn(api, "agents").mockRejectedValue(new Error("unexpected"));
+  const audit = vi.spyOn(api, "fileAuditStatus").mockRejectedValue(new Error("unexpected"));
+  let finishSetup!: (data: SetupStatus) => void;
+  let finishAge!: (data: Awaited<ReturnType<typeof api.agentEventAge>>) => void;
+  const pendingSetup = new Promise<SetupStatus>(resolve => { finishSetup = resolve; });
+  const pendingAge = new Promise<Awaited<ReturnType<typeof api.agentEventAge>>>(resolve => { finishAge = resolve; });
+  vi.mocked(api.setupStatus).mockResolvedValueOnce(setup([dcOne])).mockReturnValue(pendingSetup);
+  vi.mocked(api.agentEventAge).mockReturnValue(pendingAge);
+  const view = renderPage();
+  await waitFor(() => expect(api.agentEventAge).toHaveBeenCalledTimes(1));
+  const refresh = clients.at(-1)!.invalidateQueries({ queryKey: ["setup-status"] });
+  await waitFor(() => expect(api.setupStatus).toHaveBeenCalledTimes(2));
+  access.platform_owner = false;
+  access.pending = true;
+  view.refresh();
+  finishSetup(setup([dcOne, { ...dcTwo, name: "", file_audit_blocked: true }]));
+  finishAge({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  await Promise.all([refresh, pendingAge]);
+  access.pending = false;
+  view.refresh();
+  expect(await screen.findByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(document.body.textContent).not.toContain(dcOne.name);
+  expect(document.body.textContent).not.toContain("22:34");
+  expect(screen.queryByText(t("systemStatus.sources"))).toBeNull();
+  expect(agents).not.toHaveBeenCalled();
+  expect(audit).not.toHaveBeenCalled();
+  expect(api.setupStatus).toHaveBeenCalledTimes(2);
+  expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+});
+
+it("shows no controller data when the real setup client receives a 403", async () => {
+  vi.mocked(api.setupStatus).mockRestore();
+  vi.mocked(fetch).mockImplementation(async path => String(path).includes("/setup/status")
+    ? Response.json({ error: "forbidden", detail: dcOne.name }, { status: 403 }) : Response.json({}));
+  renderPage();
+  await screen.findByText(t("systemStatus.failed", { table: t("systemStatus.sources") }));
+  expect(fetch).toHaveBeenCalledWith("/api/v1/setup/status", expect.anything());
+  expect(screen.queryByRole("button", { name: t("systemStatus.retry") })).toBeNull();
+  expect(api.agentEventAge).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toContain(dcOne.name);
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+});
+
+it("keeps a confirmed setup 403 closed after a cached result, late Security response, re-render and timer", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    vi.mocked(api.setupStatus).mockRestore();
+    let calls = 0;
+    vi.mocked(fetch).mockImplementation(async path => {
+      if (!String(path).includes("/setup/status")) return Response.json({});
+      return ++calls === 1 ? Response.json(setup([dcOne])) : Response.json({ error: "forbidden" }, { status: 403 });
+    });
+    let finish!: (data: Awaited<ReturnType<typeof api.agentEventAge>>) => void;
+    const pending = new Promise<Awaited<ReturnType<typeof api.agentEventAge>>>(resolve => { finish = resolve; });
+    vi.mocked(api.agentEventAge).mockReturnValue(pending);
+    const view = renderPage();
+    await screen.findByText(dcOne.name);
+    expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+    const client = clients.at(-1)!;
+    await client.invalidateQueries({ queryKey: ["setup-status"] });
+    const failure = t("systemStatus.failed", { table: t("systemStatus.sources") });
+    await screen.findByText(failure);
+    finish({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+    await pending;
+    view.refresh();
+    await vi.advanceTimersByTimeAsync(30_001);
+    await client.invalidateQueries({ queryKey: ["setup-status"] });
+    expect(calls).toBe(2);
+    expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+    expect(api.operationsWorkers).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(failure)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: t("systemStatus.retry") })).toBeNull();
+    expect(document.body.textContent).not.toContain(dcOne.name);
+    expect(document.body.textContent).not.toContain("22:34");
+    expect(JSON.stringify(client.getQueriesData({ queryKey: ["setup-status"] }))).not.toContain(dcOne.name);
+  } finally { vi.useRealTimers(); }
+});
+
+it("stops denied event-age refresh while polling authorized setup and services", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    vi.mocked(api.agentEventAge).mockRestore();
+    let calls = 0;
+    vi.mocked(fetch).mockImplementation(async path => {
+      if (!String(path).includes("/setup/event-age")) return Response.json({});
+      return ++calls === 1 ? Response.json({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] })
+        : Response.json({ error: "forbidden" }, { status: 403 });
+    });
+    vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne]));
+    vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+    const view = renderPage();
+    await screen.findByText(t("systemStatus.eventAge.delayed"));
+    const client = clients.at(-1)!;
+    await client.invalidateQueries({ queryKey: ["agent-event-age"] });
+    await screen.findByText(t("systemStatus.service.running"));
+    view.refresh();
+    await vi.advanceTimersByTimeAsync(30_001);
+    await client.invalidateQueries({ queryKey: ["agent-event-age"] });
+    expect(calls).toBe(2);
+    expect(api.setupStatus).toHaveBeenCalledTimes(2);
+    expect(api.operationsWorkers).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(dcOne.name)).toBeTruthy();
+    expect(document.body.textContent).not.toContain("22:34");
+    expect(JSON.stringify(client.getQueriesData({ queryKey: ["agent-event-age"] }))).not.toContain("22:34");
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["setup", "event-age"] as const)("keeps a %s 403 after navigating away with the same access decision", async resource => {
+  vi.mocked(api.setupStatus).mockRestore();
+  vi.mocked(api.agentEventAge).mockRestore();
+  const calls = { setup: 0, "event-age": 0 };
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  vi.mocked(fetch).mockImplementation(async path => {
+    const key = String(path).includes("/setup/status") ? "setup" : String(path).includes("/setup/event-age") ? "event-age" : null;
+    if (!key) return Response.json({});
+    const call = ++calls[key];
+    if (key === resource && call === 2) return pending;
+    if (key === resource && call === 3) return Response.json({ error: "forbidden", detail: dcTwo.name }, { status: 403 });
+    return key === "setup" ? Response.json(setup([dcOne]))
+      : Response.json({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  });
+  const first = renderPage();
+  await screen.findByText(t("systemStatus.eventAge.delayed"));
+  const client = clients.at(-1)!;
+  const queryKey = [resource === "setup" ? "setup-status" : "agent-event-age"];
+  // A successful response to an older request arrives after a new authorization failure.
+  const previous = client.invalidateQueries({ queryKey });
+  await waitFor(() => expect(calls[resource]).toBe(2));
+  await client.invalidateQueries({ queryKey });
+  await waitFor(() => expect(document.body.textContent).not.toContain("22:34"));
+  expect(calls[resource]).toBe(3);
+  first.unmount();
+  finish(resource === "setup" ? Response.json(setup([dcTwo]))
+    : Response.json({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] }));
+  await previous;
+  await waitFor(() => {
+    for (const prefix of ["setup-status", "agent-event-age"]) {
+      expect(client.getQueriesData({ queryKey: [prefix] })).toHaveLength(0);
+    }
+  });
+
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const back = renderPage(client);
+    await screen.findByText(t("systemStatus.service.running"));
+    if (resource === "event-age") await screen.findByText(dcOne.name);
+    await vi.advanceTimersByTimeAsync(30_001);
+    await client.invalidateQueries({ queryKey });
+    expect(calls[resource]).toBe(3);
+    expect(document.body.textContent).not.toContain("22:34");
+    expect(document.body.textContent).not.toContain(dcTwo.name);
+    expect(screen.queryByRole("button", { name: t("systemStatus.retry") })).toBeNull();
+    if (resource === "setup") {
+      expect(screen.getByText(t("systemStatus.failed", { table: t("systemStatus.sources") }))).toBeTruthy();
+      expect(document.body.textContent).not.toContain(dcOne.name);
+      expect(calls["event-age"]).toBe(1);
+    } else {
+      expect(calls.setup).toBe(3);
+      expect(screen.getByText(dcOne.name)).toBeTruthy();
+    }
+    back.unmount();
+  } finally { vi.useRealTimers(); }
+
+  const other = renderPage();
+  await screen.findByText(t("systemStatus.eventAge.delayed"));
+  expect(calls[resource]).toBe(4);
+  other.unmount();
+  access.evaluated_at_utc = ageCheck;
+  renderPage(client);
+  await screen.findByText(t("systemStatus.eventAge.delayed"));
+  expect(calls[resource]).toBe(5);
+});
+
+it("hides a superseded setup 403 while a newer check is still pending after a File Audit action", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    vi.mocked(api.setupStatus).mockRestore();
+    let deny!: (response: Response) => void;
+    let finish!: (response: Response) => void;
+    const older = new Promise<Response>(resolve => { deny = resolve; });
+    const newer = new Promise<Response>(resolve => { finish = resolve; });
+    let calls = 0;
+    vi.mocked(fetch).mockImplementation(async path => {
+      if (!String(path).includes("/setup/status")) return Response.json({});
+      calls++;
+      if (calls === 2) return older;
+      if (calls === 3) return newer;
+      return Response.json(setup([{ ...dcOne, file_audit_blocked: true }]));
+    });
+    vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+    vi.spyOn(api, "fileAuditStatus").mockResolvedValue({ can_accept_current: true, command: { command_id: "old" },
+      folders: { files: "C:\\Files" }, scopes: { files: { state: "blocked", reason_code: "restore_conflict" } }, reported_at: ageCheck });
+    const action = vi.spyOn(api, "agentAction").mockResolvedValue({});
+    const view = renderPage();
+    const client = clients.at(-1)!;
+    await screen.findByText(t("systemStatus.eventAge.delayed"));
+    const label = t("file-audit.resources.acceptCurrent");
+    const button = await screen.findByRole("button", { name: label });
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(calls).toBe(2);
+    fireEvent.click(button);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: label }));
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(true));
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(calls).toBe(3);
+    expect(screen.getByRole("button", { name: t("systemStatus.download") })).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(0);
+    deny(Response.json({ error: "forbidden", detail: dcTwo.name }, { status: 403 }));
+    const failed = t("systemStatus.failed", { table: t("systemStatus.sources") });
+    // Do not rerender, invalidate, or resolve the newer request to make the denial visible.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.isFetching({ queryKey: ["setup-status"] })).toBe(1);
+    expect(JSON.stringify(client.getQueriesData({ queryKey: ["setup-status"] }))).not.toContain(dcOne.name);
+    expect.soft({
+      previous: document.body.textContent?.includes(dcOne.name),
+      security: document.body.textContent?.includes("22:34"),
+      export: !!screen.queryByRole("button", { name: t("systemStatus.download") }),
+    }).toEqual({ previous: false, security: false, export: false });
+    finish(Response.json(setup([dcTwo])));
+    await screen.findByText(failed);
+    await waitFor(() => expect(client.isFetching({ queryKey: ["setup-status"] })).toBe(0));
+    expect(JSON.stringify(client.getQueriesData({ queryKey: ["setup-status"] }))).not.toContain(dcTwo.name);
+    expect(document.body.textContent).not.toContain(dcTwo.name);
+    view.unmount();
+    const back = renderPage(client);
+    await screen.findByText(failed);
+    expect(document.body.textContent).not.toContain(dcOne.name);
+    expect(document.body.textContent).not.toContain(dcTwo.name);
+    expect(calls).toBe(3);
+    back.unmount();
+  } finally { vi.useRealTimers(); }
+});
+
+it("accepts a fresh access decision after the previous setup request was denied", async () => {
+  vi.mocked(api.setupStatus).mockRestore();
+  let calls = 0;
+  vi.mocked(fetch).mockImplementation(async path => {
+    if (!String(path).includes("/setup/status")) return Response.json({});
+    return ++calls === 1 ? Response.json({ error: "forbidden" }, { status: 403 }) : Response.json(setup([dcTwo]));
+  });
+  const view = renderPage();
+  await screen.findByText(t("systemStatus.failed", { table: t("systemStatus.sources") }));
+  view.refresh();
+  expect(calls).toBe(1);
+  access.evaluated_at_utc = ageCheck;
+  view.refresh();
+  expect(await screen.findByText(dcTwo.name)).toBeTruthy();
+  expect(calls).toBe(2);
+  expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+});
+
+it("still retries a temporary setup 503 using the real client", async () => {
+  vi.mocked(api.setupStatus).mockRestore();
+  let calls = 0;
+  vi.mocked(fetch).mockImplementation(async path => {
+    if (!String(path).includes("/setup/status")) return Response.json({});
+    return ++calls === 1 ? Response.json({ error: "busy" }, { status: 503 }) : Response.json(setup([dcOne]));
+  });
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: t("systemStatus.retry") }));
+  expect(await screen.findByText(dcOne.name)).toBeTruthy();
+  expect(calls).toBe(2);
+  expect(api.agentEventAge).toHaveBeenCalledTimes(1);
+});
+
+it.each(["ru", "en"] as const)("keeps a quiet Security source distinct from missing evidence (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne, dcTwo]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "partial", checked_at_utc: ageCheck, items: [
+    { ...recentSecurity, state: "not_assessed", newer_pending_packets: null, last_event_at_utc: null, last_received_at_utc: null },
+    { ...delayedSecurity, agent_id: dcTwo.id, policy_revision: 2 },
+  ] });
+  renderPage();
+  const quiet = await screen.findByText(locale === "ru" ? "агент на связи, время нового события не подтверждено"
+    : "agent online, time of a new event unconfirmed");
+  expect(quiet.closest("tr")!.textContent).toContain(dcOne.name);
+  const other = screen.getByText(dcTwo.name).closest("tr")!;
+  expect(other.textContent).toContain(t("systemStatus.eventAge.unconfirmed"));
+  expect(document.body.textContent).not.toContain("22:34");
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(screen.queryByText(t("systemStatus.eventAge.inputsDelayed"), { exact: false })).toBeNull();
+});
+
+it.each(["ru", "en"] as const)("uses the local Security date and only the same agent's history assignment (%s)", async locale => {
+  setLocale(locale);
+  access.timeZone = "Etc/GMT+1";
+  access.platform_owner = false;
+  access.capabilities = ["access.manage", "operations.view"];
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector], password_detection: {
+    status: "ok", items: [{ rule_id: "qw.password-spray", state: "history_pending", observed_at: ageCheck }],
+  } } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([
+    { ...dcOne, modules: [...dcOne.modules, { module_id: "sli.windows.ad-dc-history", channels: [] }] }, dcTwo,
+  ]));
+  const older = "2026-11-14T00:58:00Z";
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [
+    recentSecurity, { ...recentSecurity, agent_id: dcTwo.id, newer_pending_packets: 8, last_event_at_utc: older },
+  ] });
+  renderPage();
+  const history = await screen.findByText(locale === "ru" ? "ход чтения истории не подтверждён" : "history reading progress unconfirmed");
+  const own = history.closest("tr")!;
+  expect(own.textContent).toContain(dcOne.name);
+  expect(own.textContent).toContain("00:14");
+  expect(own.textContent).not.toMatch(/жд[ёу]т импорта|awaits? import|%/);
+  const other = screen.getByText(dcTwo.name).closest("tr")!;
+  expect(other.textContent).toContain(formatDateTime(older, access.timeZone, { withTime: false }) + " 23:58");
+  expect(other.textContent).toContain(locale === "ru" ? "8 новых пакетов ждут импорта" : "8 newer packets await import");
+  expect(other.textContent).not.toContain(t("systemStatus.eventAge.history"));
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+  expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
+});
+
+it.each(["revision", "agent", "snapshot", "unavailable"] as const)("drops stale Security evidence on %s replacement", async kind => {
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { items: [detector] } });
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  renderPage();
+  const warning = await screen.findByText(t("systemStatus.eventAge.delayed"));
+  expect(openRow(warning).getByText(t("systemStatus.eventAge.native"))).toBeTruthy();
+  const client = clients.at(-1)!;
+  if (kind === "unavailable") {
+    vi.mocked(api.agentEventAge).mockResolvedValue({ state: "unavailable", checked_at_utc: ageCheck, items: [delayedSecurity] });
+    await client.invalidateQueries({ queryKey: ["agent-event-age"] });
+  } else {
+    const replacement = setup([kind === "revision" ? { ...dcOne, policy_revision: 2, applied_policy_revision: 2 }
+      : kind === "agent" ? { ...dcOne, id: dcTwo.id } : dcOne]);
+    if (kind === "snapshot") replacement.agent_collection!.checked_at_utc = "2026-11-14T01:32:00Z";
+    vi.mocked(api.setupStatus).mockResolvedValue(replacement);
+    await client.invalidateQueries({ queryKey: ["setup-status"] });
+  }
+  expect(await screen.findByText(t("systemStatus.eventAge.unconfirmed"))).toBeTruthy();
+  expect(screen.queryByText(t("systemStatus.eventAge.native"))).toBeNull();
+  expect(document.body.textContent).not.toContain("22:34");
+  expect(screen.getByText(t("systemStatus.service.running"))).toBeTruthy();
+});
+
+it.each(["ru", "en"] as const)("keeps detection service errors ahead of delayed Security input (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([dcOne]));
+  vi.mocked(api.agentEventAge).mockResolvedValue({ state: "ok", checked_at_utc: ageCheck, items: [delayedSecurity] });
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: {
+    items: [{ ...detector, state: "warning", status: "error" }], status_problems: [],
+  } });
+  renderPage();
+  await screen.findByText(t("systemStatus.eventAge.delayed"));
+  const row = within(screen.getByText(t("systemStatus.service.detection")).closest("tr")!);
+  expect(row.getByText(t("systemStatus.service.processingError"))).toBeTruthy();
+  expect(row.queryByText(t("systemStatus.service.running"))).toBeNull();
+});
+
+it("removes the manual setup retry when permission is lost", async () => {
+  vi.mocked(api.setupStatus).mockRejectedValue(new Error("forbidden"));
+  const view = renderPage();
+  await screen.findByText(t("systemStatus.failed", { table: t("systemStatus.sources") }));
+  const retry = screen.getByRole("button", { name: t("systemStatus.retry") });
+  access.platform_owner = false;
+  view.refresh();
+  expect(retry.isConnected).toBe(false);
+  expect(screen.queryByRole("button", { name: t("systemStatus.retry") })).toBeNull();
+  fireEvent.click(retry);
+  expect(api.setupStatus).toHaveBeenCalledTimes(1);
+  expect(api.agentEventAge).not.toHaveBeenCalled();
 });
 
 it.each(["missing", "expired", "error", "different-agent"] as const)("keeps Security warning unconfirmed when data is %s", async (reason) => {
@@ -470,10 +1003,12 @@ it("shows a single-record collection gap under its computer and channel", async 
   expect(gaps.getByText(formatDateTime(observation, "UTC", { seconds: true }))).toBeTruthy();
 });
 
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  clients.push(client);
-  return render(<QueryClientProvider client={client}><OverlayProvider><SystemStatusPage/></OverlayProvider></QueryClientProvider>);
+function renderPage(reuse?: QueryClient) {
+  const client = reuse ?? new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  if (!reuse) clients.push(client);
+  const content = () => <QueryClientProvider client={client}><OverlayProvider><SystemStatusPage/></OverlayProvider></QueryClientProvider>;
+  const view = render(content());
+  return { ...view, refresh: () => view.rerender(content()) };
 }
 
 it.each(["ru", "en"] as const)("names incomplete AD sections once beside the affected domain (%s)", async locale => {
@@ -639,6 +1174,10 @@ beforeEach(() => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
   access.subject.coarse_role = "admin";
   access.platform_owner = true;
+  access.pending = false;
+  access.evaluated_at_utc = "2026-11-14T01:15:00Z";
+  access.capabilities = ["operations.view"];
+  access.timeZone = "UTC";
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(api, "setupStatus").mockResolvedValue(setup());
   vi.spyOn(api, "agentEventAge").mockResolvedValue({ state: "ok", checked_at_utc: "2026-11-14T01:16:00Z", items: [] });
@@ -1203,7 +1742,7 @@ it("gates operations queries by canViewOperations and surfaces visible action li
   setLocale("ru");
   access.platform_owner = false;
   access.subject.coarse_role = "viewer";
-  access.capabilities = [];
+  access.capabilities = ["access.manage"];
   renderPage();
 
   const firstRun = within(await screen.findByRole("table", { name: t("systemStatus.firstRun") }));
@@ -1398,9 +1937,8 @@ it("switches computers and leaves a single policy step unnumbered", async () => 
 });
 
 it("shows the settings without an enable action for a read-only viewer", async () => {
-  access.platform_owner = false;
-  vi.mocked(api.setupStatus).mockResolvedValue(setup([auditFixture()]));
-  renderPage();
+  const checks = statusAuditChecks(health([auditFixture()]), []);
+  render(<AuditChecks checks={checks} checked="01:16" canManage={false}/>);
   fireEvent.click(await screen.findByRole("button", { name: t("systemStatus.audit.toggle") }));
   const panel = screen.getByRole("complementary", { name: agent.name });
   expect(panel.textContent).toContain(t("agents.auditPlan.adws_connections"));

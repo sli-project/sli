@@ -1,6 +1,6 @@
 import type { AgentCollectionHealth, AgentEventAge, AgentItem } from "../../api/client";
-import { t } from "../../i18n";
-import { formatDateTime } from "../../shared/date-time";
+import { pluralKey, t } from "../../i18n";
+import { dayKey, formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 
 export function securityEventAgeEligible(agent: AgentCollectionHealth["items"][number]) {
@@ -29,6 +29,42 @@ export function validSecurityEventAge(sample: AgentEventAge["items"][number] | u
   const event = Date.parse(sample.last_event_at_utc ?? "");
   const elapsed = Date.parse(checked ?? "") - received;
   if (elapsed >= 0 && elapsed <= 900_000 && event <= received + 300_000) return sample;
+}
+
+/** The current Security sample describes imported events, never a log cursor. */
+export function securityEventStatus(agent: AgentCollectionHealth["items"][number], snapshot: AgentEventAge | undefined,
+  sourceChecked: string | undefined, timeZone: string) {
+  const checked = snapshot?.checked_at_utc ?? "";
+  const checkedAt = Date.parse(checked);
+  const sourceAt = Date.parse(sourceChecked ?? "");
+  const matches = snapshot?.items.filter(item => item.agent_id === agent.id);
+  const item = matches?.length === 1 ? matches[0] : undefined;
+  const sample = item && item.policy_revision === agent.policy_revision && Math.abs(checkedAt - sourceAt) <= 900_000
+    ? item : undefined;
+  // Both responses refresh independently. An old sample must also be recent at the source check.
+  const age = sample && (sample.state === "not_assessed" || sourceAt - Date.parse(sample.last_received_at_utc ?? "") <= 900_000)
+    ? validSecurityEventAge(sample, checked) : undefined;
+  const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
+  const line = [t("systemStatus.eventAge.on", { name })];
+  if (age?.pending_limit_reached) {
+    line.push(t("systemStatus.eventAge.pendingLimit"));
+  } else if (age?.last_event_at_utc) {
+    const event = age.last_event_at_utc;
+    const clock = formatDateTime(event, timeZone, { timeOnly: true });
+    const time = dayKey(event, timeZone) === dayKey(checked, timeZone) ? clock
+      : `${formatDateTime(event, timeZone, { withTime: false })} ${clock}`;
+    line.push(t("systemStatus.eventAge.confirmed", { time }));
+    if (age.state === "delayed")
+      line.push(t(age.newer_pending_packets ? "systemStatus.eventAge.delayedPending" : "systemStatus.eventAge.delayed"));
+    if (age.newer_pending_packets)
+      line.push(pluralKey("systemStatus.eventAge.waiting", age.newer_pending_packets));
+    if (agent.modules.some(module => module.module_id === "sli.windows.ad-dc-history"))
+      line.push(t("systemStatus.eventAge.history"));
+  } else {
+    const quiet = agent.connection === "online" && sample?.state === "not_assessed" && !sample.pending_limit_reached;
+    line.push(t(quiet ? "systemStatus.eventAge.quiet" : "systemStatus.eventAge.unconfirmed"));
+  }
+  return { line, age };
 }
 
 export function securityEventAgeFacts(sample: AgentEventAge["items"][number] | undefined, timeZone: string) {
