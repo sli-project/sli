@@ -58,6 +58,46 @@ def test_wait_api_rejects_untrusted_tls_without_retry(monkeypatch, wrapped):
     assert caught.value.__suppress_context__
 
 
+@pytest.mark.parametrize("ready_after, seconds, own, expected", [
+    (15.5, 7.5, True, 19),  # The failed trial first reached the API after 15 seconds.
+    (None, 7.5, True, 23),
+    (None, 7.5, False, 15),
+    (None, 86400, True, 15),
+])
+def test_upgrade_api_wait_uses_only_accepted_local_timings(monkeypatch, tmp_path, ready_after, seconds, own, expected):
+    from urllib.error import HTTPError
+
+    operation = install.operations()
+    clock, probes, successes = [0], [], []
+    history = tmp_path / "summary.json"
+    sample = {"machine_id": "here" if own else "elsewhere", "seconds": seconds, "size_bytes": 0}
+    monkeypatch.setattr(operation, "readiness_history", lambda: history)
+    monkeypatch.setattr(operation, "read_history", lambda path: {"operation_samples": {"api_ready": [sample]}})
+    monkeypatch.setattr(operation, "machine_id", lambda: "here")
+    monkeypatch.setattr(operation, "record_success", lambda *args, **kwargs: successes.append(args[2]))
+    monkeypatch.setattr(install.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(install.time, "sleep", lambda interval: clock.__setitem__(0, clock[0] + interval))
+    monkeypatch.setattr("ssl.create_default_context", lambda **kwargs: object())
+
+    def probe(url, *, context, timeout):
+        probes.append(clock[0])
+        assert 0 < timeout <= 3
+        if ready_after is None or clock[0] < ready_after:
+            raise HTTPError(url, 503, "starting", None, None)
+        return nullcontext(SimpleNamespace(status=200))
+
+    monkeypatch.setattr("urllib.request.urlopen", probe)
+    config = {"health_url": "https://192.0.2.10/api/health/ready"}
+    if ready_after is None:
+        with pytest.raises(RuntimeError, match="^native_install_api_unready$"):
+            install.wait_api(config, startup_timeout=native_upgrade.UPGRADE_API_READY_SECONDS)
+        assert not successes and probes[-1] == expected - 1
+    else:
+        install.wait_api(config, startup_timeout=native_upgrade.UPGRADE_API_READY_SECONDS)
+        assert successes == [clock[0]] and probes[-1] >= ready_after
+    assert clock[0] == expected
+
+
 @pytest.mark.parametrize("ready_after", [5, 14, None])
 def test_upgrade_waits_for_api_before_worker_health(monkeypatch, ready_after):
     from urllib.error import HTTPError, URLError

@@ -660,6 +660,12 @@ def wait_api(config, *, startup_timeout=None):
     operation = operations()
     watch = operation.Watch('api_ready', minimum=3600, history=operation.readiness_history(),
                             native=True, stall=startup_timeout)
+    if startup_timeout is not None:
+        # An API start has no intermediate progress signal. Allow the measured local
+        # startup time plus the existing grace period, once, across all probes.
+        # Watch rejects foreign or implausible samples and otherwise falls back
+        # to the original grace period when no accepted timings are available.
+        watch.stall = watch.limit
     delay = 1 if startup_timeout is not None else 30
     while True:
         started = time.monotonic()
