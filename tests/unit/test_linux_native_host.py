@@ -728,6 +728,13 @@ def _setup_directory_prepare(machine, monkeypatch, *, directory=host.DIRECTORY):
 
     def fake_run(argv, **kw):
         result = original_run(argv, **kw)
+        if argv[0] == "findmnt":
+            volume = {"target": str(parent), "fstype": "ext4", "uuid": DB_UUID, "options": "rw", "fsroot": "/"}
+            bind = dict(volume, target=str(machine.path(host.MOUNT)), fsroot="/" + source.name)
+            if "--target" in argv:
+                active = state["mounted"] and argv[argv.index("--target") + 1] == bind["target"]
+                return json.dumps({"filesystems": [bind if active else volume]})
+            return json.dumps({"filesystems": [volume, bind] if state["mounted"] else [volume]})
         if argv == ["systemctl", "start", host.MOUNT_UNIT]:
             state["mounted"] = True
         return result

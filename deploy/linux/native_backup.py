@@ -104,26 +104,45 @@ def units():
     }
 
 
-def configure():
+def configure(*, retained_check=None):
     from deploy.linux import backup_policy
     from deploy.linux import native_host as host
 
+    def check():
+        if retained_check is not None:
+            return retained_check()
+        return None
+
+    directory = check()
     host.Host().require_backup_mount()
+    check()
     estimate = host.Host().backup_space_estimate(ROOT)
+    check()
     admission = capture_volume_admission(ROOT, ROOT, {
         'data': {'device': backup_policy.filesystem(Path(host.MOUNT)),
                  'free_bytes': shutil.disk_usage(host.MOUNT).free}},
         estimate['capture_bytes'], work_required=0)
+    check()
     if admission['status'] != 'admitted':
         backup_policy.report_refusal(admission)
     require(admission['status'] == 'admitted', 'native_backup_separate_volume_required')
     machine = host.Host()
-    machine.directory(str(ROOT), 0o700)
+    if retained_check is None:
+        machine.directory(str(ROOT), 0o700)
+    else:
+        # This descriptor is held by retained_operation_lock for the whole
+        # acceptance. Never create, chown or chmod a replacement by name.
+        os.fchown(directory, 0, 0)
+        check()
+        os.fchmod(directory, 0o700)
+        check()
     machine.write(HELPER, Path(__file__).read_text(), 0o644)
     for name, body in units().items():
         unit = '/usr/lib/systemd/system/' + name
         if '[Service]' in body:
+            check()
             budget = systemd_budget(Path(host.MOUNT))
+            check()
             body = body.replace('TimeoutStartSec=12h', 'TimeoutStartSec=' + str(budget))
             daily, weekly = backup_policy.retention_settings()
             settings = {'SLI_RESTORE_CHECK_ROOT': str(DRILLS), 'SLI_BACKUP_RETENTION': str(daily),
@@ -131,8 +150,11 @@ def configure():
             body = body.replace('[Service]\n', '[Service]\n' + ''.join(
                 'Environment=' + json.dumps(key + '=' + value.replace('%', '%%')) + '\n' for key, value in settings.items()))
             body = preserve_accepted_start_timeout(machine.path(unit), body, budget)
+        check()
         machine.write(unit, body, 0o644)
+    check()
     command(['systemctl', 'daemon-reload'])
+    check()
 
 
 def preserve_accepted_start_timeout(path, body, budget):

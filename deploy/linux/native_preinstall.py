@@ -212,6 +212,41 @@ def check_runtime_helper(candidate_sha256, *, path=Path(RUNTIME_HELPER),
     raise runtime_helper_conflict()
 
 
+def check_reuse_marker(marker):
+    """Only the original two-field staging request may be replaced by preinst."""
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return
+    try:
+        # Preserve duplicate keys until the shape has been checked.
+        pairs = json.loads(marker.read_bytes(), object_pairs_hook=tuple) if stat.S_ISREG(info.st_mode) else ()
+        value = dict(pairs) if isinstance(pairs, tuple) and len(pairs) == 2 else {}
+    except (OSError, ValueError, RecursionError):
+        value = {}
+    if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+            or not isinstance(value.get('release'), str)
+            or not re.fullmatch(r'[a-z0-9][a-z0-9.+-]{0,63}', value['release'])):
+        # A matching release name alone cannot confirm the retained setup's
+        # manifest, site and storage. Only sli-setup may consume its intent.
+        raise GuardError('native_install_interrupted_requires_recovery', 'SLI setup',
+                         'retained setup is incomplete or its marker is invalid',
+                         'Complete sudo sli-setup on the retained release before retrying package installation')
+
+
+def require_no_reuse_claim(state):
+    """A predecessor may have placed another request beside an interrupted claim."""
+    try:
+        (state / '.reuse-package-completing').lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    raise GuardError('native_install_interrupted_requires_recovery', 'SLI setup',
+                     'retained setup completion is unconfirmed',
+                     'Check the retained operation before retrying setup') from None
+
+
 def package_install(action, release, *, root=Path('/')):
     """Remember dpkg's install/upgrade distinction before unpack replaces helpers.
 
@@ -221,8 +256,10 @@ def package_install(action, release, *, root=Path('/')):
     if action not in {'install', 'upgrade'} or not re.fullmatch(r'[a-z0-9][a-z0-9.+-]{0,63}', release):
         raise RuntimeError('native_install_release_invalid')
     state = root / 'var/lib/sli/state'
+    require_no_reuse_claim(state)
     marker = state / 'reuse-package.json'
     trusted(marker)
+    check_reuse_marker(marker)
     installed = state / 'installed.json'
     trusted(installed)
     if action != 'install' or not installed.exists() or not recovery_required(root=root):

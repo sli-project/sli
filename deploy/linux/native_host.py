@@ -67,6 +67,8 @@ DIRECTORY = "/var/lib/sli-db"
 MOUNT_UNIT = r"srv-sli\x2ddb.mount"
 MIN_DATABASE_FREE = 20 * 1024**3
 STATE = "/var/lib/sli/state"
+DATABASE_ORIGIN = STATE + "/database-directory-origin.json"
+DATABASE_CHOICE = STATE + "/database-directory-choice.json"
 HELPER = "/usr/lib/sli/native_host.py"
 VENDOR_START_FILES = ("/lib/systemd/system/clickhouse-server.service", "/etc/init.d/clickhouse-server")
 CREDENTIALS_ROOT = Path("/run/credentials")
@@ -388,6 +390,12 @@ def administrative_lock(*, wait=False):
         os.close(fd)
 
 
+def backup_mount_unit(source):
+    return ("[Unit]\nDescription=SLI backup volume\nRequiresMountsFor=" + source + "\n"
+            "Before=sli.target\n[Mount]\nWhat=" + source + "\n"
+            "Where=/var/backups/sli\nType=none\nOptions=bind\n")
+
+
 class Host:
     def __init__(self, root=Path("/")):
         self.root = root
@@ -641,10 +649,7 @@ class Host:
         source = self.validate_backup_root(site["backup_root"])
         target = self.check_backup_target(source)
         self.directory("/var/backups/sli", 0o711)
-        self.write("/etc/systemd/system/var-backups-sli.mount",
-                   "[Unit]\nDescription=SLI backup volume\nRequiresMountsFor=" + site["backup_root"] + "\n"
-                   "Before=sli.target\n[Mount]\nWhat=" + site["backup_root"] + "\n"
-                   "Where=/var/backups/sli\nType=none\nOptions=bind\n", 0o644)
+        self.write("/etc/systemd/system/var-backups-sli.mount", backup_mount_unit(site["backup_root"]), 0o644)
         for unit in sorted(self.backup_dependent_units()):
             self.write(f"/etc/systemd/system/{unit}.d/{BACKUP_DROP_IN}", BACKUP_DROP_IN_BODY, 0o644)
         run(["systemctl", "daemon-reload"])
@@ -943,11 +948,87 @@ class Host:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600:
             raise HostError("native_preparation_receipt_invalid")
 
+    def _read_directory_origin(self, name=DATABASE_ORIGIN):
+        path = self.path(name)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        self.backup_trusted(path)
+        self.validate_receipt_file(path)
+        return path.read_bytes()
+
+    def _directory_origin(self, prepared, *, require_active, expected_parent=None, archived_unit=None):
+        """Build the exact expected bytes without publishing or fixing any file."""
+        try:
+            saved = json.loads(prepared)
+            directory = saved["directory"]
+            uuid = saved["filesystem_uuid"]
+            if (saved["version"] != 1 or saved["storage_mode"] != "directory" or saved["mount"] != MOUNT
+                    or saved["uuid"] is not None or not isinstance(directory, str) or not isinstance(uuid, str) or not uuid):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise HostError("native_preparation_receipt_invalid") from None
+
+        source = self.validate_database_directory(directory, fresh=False, filesystem_uuid=uuid)
+        target = self.path(MOUNT)
+        unit = self.path(SYSTEMD_DIRECTORY + "/" + MOUNT_UNIT)
+        expected = directory_mount_unit(directory).encode()
+        if not source.is_dir() or (archived_unit is not None and archived_unit != expected):
+            raise HostError("native_database_location_unconfirmed")
+        if unit.exists():
+            self.backup_trusted(unit)
+            if not unit.is_file() or unit.read_bytes() != expected:
+                raise HostError("native_database_location_unconfirmed")
+        elif require_active or archived_unit is None:
+            raise HostError("native_database_location_unconfirmed")
+        parent = self._directory_volume(source, target, uuid, allow_xfs_root=True)
+        if expected_parent is not None and parent != expected_parent:
+            raise HostError("native_database_mount_mismatch")
+        if require_active and not self.backup_mounted(source, target):
+            raise HostError("native_database_mount_mismatch")
+        return self._directory_record(prepared, directory, uuid, source, parent)
+
+    def _directory_record(self, prepared, directory, uuid, source, parent):
+        if not parent.is_relative_to(self.root):
+            raise HostError("native_database_location_unconfirmed")
+        body = directory_mount_unit(directory).encode()
+        record = {
+            "version": 1, "prepared_sha256": hashlib.sha256(prepared).hexdigest(),
+            "filesystem_uuid": uuid, "volume_mount": "/" if parent == self.root else "/" + parent.relative_to(self.root).as_posix(),
+            "volume_fsroot": "/", "relative_path": source.relative_to(parent).as_posix(),
+            "directory": directory, "mount": MOUNT, "unit_sha256": hashlib.sha256(body).hexdigest(),
+        }
+        return (json.dumps(record, sort_keys=True) + "\n").encode()
+
+    @staticmethod
+    def _pending_choice(record):
+        # A durable constraint on retries, never a confirmation of an active bind.
+        return (json.dumps({"pending": json.loads(record)}, sort_keys=True) + "\n").encode()
+
+    def validate_directory_origin(self, *, require_active=True, archived_unit=None):
+        """Strict read-only verification. Legacy receipts alone are not proof."""
+        origin = self._read_directory_origin()
+        if origin is None:
+            raise HostError("native_database_location_unconfirmed")
+        path = self.path(STATE + "/host-prepared.json")
+        if not path.is_file():
+            raise HostError("native_preparation_receipt_invalid")
+        self.backup_trusted(path)
+        self.validate_receipt_file(path)
+        choice = self._read_directory_origin(DATABASE_CHOICE)
+        if (self._directory_origin(path.read_bytes(), require_active=require_active, archived_unit=archived_unit) != origin
+                or choice is not None and choice != self._pending_choice(origin)):
+            raise HostError("native_database_location_unconfirmed")
+
     def start_prepared_mount(self):
         path = self.path(STATE + "/host-prepared.json")
         if not path.exists():
             return
         self.validate_receipt_file(path)
+        protected = self._read_directory_origin() is not None or self._read_directory_origin(DATABASE_CHOICE) is not None
+        if protected:
+            self.validate_directory_origin(require_active=False)
         try:
             value = json.loads(path.read_text())
             if value["version"] != 1 or value["mount"] != MOUNT:
@@ -980,7 +1061,13 @@ class Host:
         else:
             self.directory(MOUNT, 0o755)
         run(["systemctl", "daemon-reload"])
+        if protected:
+            self.validate_directory_origin(require_active=False)
+            if self.backup_mounted(source, target):
+                return
         run(["systemctl", "start", MOUNT_UNIT])
+        if protected:
+            self.validate_directory_origin()
 
     def receipt(self):
         path = self.path(STATE + "/host-prepared.json")
@@ -1003,7 +1090,304 @@ class Host:
         self.vendor_guards()
         return value
 
-    def restore_removed_units(self):
+    def _retained_uuid_volume(self, expected_uuid):
+        # A bind of a different cluster on the same ext4 volume also has its
+        # UUID and PG_VERSION. Require the exact root in one mount observation.
+        try:
+            # A query restricted to MOUNT misses an overmount of the cluster.
+            mounts = json.loads(run(["findmnt", "--json", "--list",
+                                     "--output", "TARGET,FSTYPE,UUID,OPTIONS,FSROOT"]))["filesystems"]
+            rows = []
+            root = Path(MOUNT)
+            for entry in mounts:
+                path = Path(entry["target"])
+                if path.is_relative_to(root / "pgdata"):
+                    raise ValueError
+                if path == root:
+                    rows.append(entry)
+            if (len(rows) != 1 or rows[0]["target"] != MOUNT or rows[0]["fstype"] != "ext4"
+                    or rows[0]["uuid"] != expected_uuid or rows[0]["fsroot"] != "/"):
+                raise ValueError
+            options = rows[0]["options"].split(",")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise HostError("native_database_mount_mismatch") from None
+        if "rw" not in options or "ro" in options:
+            raise HostError("native_database_filesystem_readonly")
+
+    def _retained_volume(self, target, expected_uuid):
+        """A writable source alone does not establish the mode of the active mount."""
+        if expected_uuid is not None:
+            row = self.database_filesystem(target)
+            if row.get("target") != str(target) or row.get("uuid") != expected_uuid:
+                raise HostError("native_database_mount_mismatch")
+            code = "native_database_filesystem_readonly"
+        else:
+            # Backup roots need not use a database filesystem.
+            code = "native_backup_root_mount_mismatch"
+            try:
+                rows = json.loads(run(["findmnt", "--json", "--target", str(target),
+                                       "--output", "TARGET,OPTIONS"]))["filesystems"]
+                if len(rows) != 1 or rows[0]["target"] != str(target):
+                    raise ValueError
+                row = rows[0]
+            except (KeyError, TypeError, ValueError):
+                raise HostError(code) from None
+        options = (row.get("options") or "").split(",")
+        if "rw" not in options or "ro" in options:
+            raise HostError(code)
+
+    @staticmethod
+    def _check_pg_version(source):
+        pg_parts = (source / "pgdata", source / "pgdata/18",
+                    source / "pgdata/18/main", source / "pgdata/18/main/PG_VERSION")
+        pg_version = pg_parts[-1]
+        try:
+            if (any(part.is_symlink() for part in pg_parts) or not pg_version.is_file()
+                    or pg_version.read_text(encoding="utf-8", errors="replace").strip() != "18"):
+                raise HostError("native_database_mount_mismatch")
+        except OSError:
+            raise HostError("native_database_mount_mismatch") from None
+
+    def _retained_directory(self, source, target, expected_uuid, *, archived_unit=None):
+        """Verify the prepared location, not the contents of a database."""
+        self.backup_trusted(source)
+        self._check_pg_version(source)
+        if self.database_filesystem(source).get("target") == str(source):
+            self.validate_directory_origin(require_active=False, archived_unit=archived_unit)
+            return self._directory_volume(source, target, expected_uuid, allow_xfs_root=True)
+        return self._directory_volume(source, target, expected_uuid)
+
+    def _dedicated_xfs_root(self, source, target, expected_uuid, rows):
+        if (source == target or not source.is_dir()
+                or not re.fullmatch(r"(?:mnt|srv)/[A-Za-z0-9_-]+", source.relative_to(self.root).as_posix())):
+            return False
+        # Reject a second location for this filesystem even if its UUID matches.
+        current = self.database_filesystem(source)
+        return (current.get("target") == str(source) and current.get("uuid") == expected_uuid
+                and current.get("fstype") == "xfs"
+                and not any(other.get("uuid") == expected_uuid and Path(other["target"]) not in {source, target}
+                            for other in rows))
+
+    def _directory_volume(self, source, target, expected_uuid, *, allow_xfs_root=False):
+        # --target alone can hide stacked mounts and overlays below pgdata.
+        # Inspect only the relevant paths and never emit the mount table.
+        try:
+            rows = json.loads(run(["findmnt", "--json", "--list",
+                                   "--output", "TARGET,FSTYPE,UUID,OPTIONS,FSROOT"]))["filesystems"]
+            ancestors, active = {}, []
+            data = (source / "pgdata", target / "pgdata")
+            for row in rows:
+                path = Path(row["target"])
+                if any(path.is_relative_to(root) for root in data):
+                    raise ValueError
+                if path == source and (not allow_xfs_root or row["fstype"] != "xfs"
+                                       or not self._dedicated_xfs_root(source, target, expected_uuid, rows)):
+                    raise ValueError
+                if path == source or path in source.parents or path in target.parents:
+                    if path in ancestors or row["fsroot"] != "/":
+                        raise ValueError
+                    ancestors[path] = row
+                if path == target:
+                    active.append(row)
+            parent = next((item for item in (source, *source.parents) if item in ancestors), None)
+            if parent is None or len(active) > 1:
+                raise ValueError
+            volume = ancestors[parent]
+            if (volume["uuid"] != expected_uuid or volume["fstype"] not in {"ext4", "xfs"}
+                    or any(item != parent and item in source.parents and row.get("uuid") == expected_uuid
+                           for item, row in ancestors.items())):
+                raise ValueError
+            bind_root = "/" if source == parent else "/" + source.relative_to(parent).as_posix()
+            if active and (active[0]["fsroot"] != bind_root
+                           or active[0]["uuid"] != expected_uuid or active[0]["fstype"] != volume["fstype"]):
+                raise ValueError
+            for row in (volume, *active):
+                options = row["options"].split(",")
+                if "rw" not in options or "ro" in options:
+                    raise HostError("native_database_filesystem_readonly")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise HostError("native_database_mount_mismatch") from None
+        if bool(active) != (source.is_dir() and self.backup_mounted(source, target)):
+            raise HostError("native_database_mount_mismatch")
+        return parent
+
+    def _retained_bind_active(self, source, target, expected_uuid):
+        """Return False only for an unused target. A foreign bind is an error."""
+        code = "native_database_mount_mismatch" if expected_uuid is not None else "native_backup_root_mount_mismatch"
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            return False
+        if not target.is_dir():
+            raise HostError(code)
+        self.backup_trusted(target)
+        points = run(["findmnt", "--noheadings", "--list", "--target", str(target),
+                      "--output", "TARGET"]).splitlines()
+        if self.backup_mounted(source, target):
+            if points != [str(target)]:
+                raise HostError(code)
+            self._retained_volume(target, expected_uuid)
+            return True
+        # ismount alone misses a foreign bind over an empty directory.
+        if (len(points) != 1 or points[0] not in {str(parent) for parent in target.parents}
+                or os.path.ismount(target) or any(target.iterdir())):
+            raise HostError(code)
+        return False
+
+    def validate_retained_storage(self, saved, read_policy, *, archive=None):
+        """Read-only. An archive may stand in for an unpublished unit, never for the database origin."""
+        prepared = self.path(STATE + "/host-prepared.json")
+        self.backup_trusted(prepared)
+        self.validate_receipt_file(prepared)
+        if (not isinstance(saved, dict) or saved != json.loads(prepared.read_bytes())
+                or saved.get("version") != 1 or saved.get("mount") != MOUNT):
+            raise HostError("native_preparation_receipt_invalid")
+        if saved.get("storage_mode", "uuid") == "directory":
+            self.validate_directory_origin(require_active=archive is None,
+                                           archived_unit=archive[MOUNT_UNIT] if archive is not None else None)
+            source = self.path(saved["directory"])
+            self._check_pg_version(source)
+            active = self._retained_bind_active(source, self.path(MOUNT), saved["filesystem_uuid"])
+            if archive is None and not active:
+                raise HostError("native_database_mount_mismatch")
+        elif (saved.get("storage_mode", "uuid") == "uuid" and isinstance(saved.get("uuid"), str)
+              and saved["uuid"] and self._read_directory_origin() is None
+              and self._read_directory_origin(DATABASE_CHOICE) is None):
+            self._retained_uuid_volume(saved["uuid"])
+            self._check_pg_version(self.path(MOUNT))
+        else:
+            raise HostError("native_preparation_receipt_invalid")
+        return self._retained_backup(read_policy, require_active=archive is None)
+
+    def _retained_archive(self, base, *, required):
+        path = base / "sli-regular-backups"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if required:
+                raise
+            return None
+        self.backup_trusted(path)
+        info = path.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_dev != base.stat().st_dev:
+            raise HostError("native_backup_root_untrusted")
+        return path
+
+    def _retained_regular(self, policy, rows, target):
+        """A separate regular policy need not share the native lock's local volume."""
+        if policy is None or policy["enabled"] is False:
+            return
+        identity = policy["identity"]
+        local = policy["path"] == (target / "sli-regular-backups").as_posix()
+        path = target / "sli-regular-backups" if local else self.path(policy["path"])
+        if path.is_relative_to(target / "native"):
+            raise ValueError
+        self.backup_trusted(path)
+        if not path.is_dir():
+            raise ValueError
+        mounts = {}
+        for row in rows:
+            point = Path(row["target"])
+            if point == path or point in path.parents:
+                if point in mounts:
+                    raise ValueError
+                mounts[point] = row
+            if point.is_relative_to(path / "sli-regular-backups"):
+                raise ValueError
+        parent = next(item for item in (path, *path.parents) if item in mounts)
+        actual = mounts[parent]
+        flags = actual["options"].split(",")
+        expected = "/" if parent == self.root else "/" + parent.relative_to(self.root).as_posix()
+        if ((parent == self.root and not local) or expected != identity["target"]
+                or identity["uuid"] != actual["uuid"] or identity["fsroot"] != actual["fsroot"]
+                or "rw" not in flags or "ro" in flags):
+            raise ValueError
+        if local:
+            if path.stat().st_mode & 0o077:
+                raise ValueError
+        else:
+            self._retained_archive(path, required=False)
+
+    def _retained_backup(self, read_policy, *, require_active):
+        """Bind the native lock to the configured storage, not a neighbouring backup policy."""
+        target = self.path("/var/backups/sli")
+        configured = clickhouse.site_configuration(self.root).get("backup_root")
+        source = self.path(configured) if configured is not None else None
+        try:
+            policy = read_policy()
+            rows = json.loads(run(["findmnt", "--json", "--list",
+                                   "--output", "TARGET,FSTYPE,UUID,OPTIONS,FSROOT"]))["filesystems"]
+            mounts = {}
+            bases = (target,) if source is None else (target, source)
+            for row in rows:
+                path = Path(row["target"])
+                if any(path.is_relative_to(base / "native") or (source is not None and
+                       path.is_relative_to(base / "sli-regular-backups")) for base in bases):
+                    raise ValueError
+                if any(path == base or path in base.parents for base in bases):
+                    flags = row["options"].split(",")
+                    if (path in mounts or "rw" not in flags or "ro" in flags
+                            or (path != target and row["fsroot"] != "/")):
+                        raise ValueError
+                    mounts[path] = row
+            if source is None:
+                # A local installation uses the system volume, without a bind.
+                if set(mounts) != {self.root}:
+                    raise ValueError
+                self._retained_regular(policy, rows, target)
+                base = target
+            else:
+                self.backup_trusted(source)
+                identity = policy["identity"]
+                parent = next(item for item in (source, *source.parents) if item in mounts)
+                volume = mounts[parent]
+                relative = "/" if parent == source else "/" + source.relative_to(parent).as_posix()
+                if parent == self.root or volume["uuid"] != identity["uuid"] or not volume["uuid"]:
+                    raise ValueError
+                if policy["path"] == configured:
+                    if identity["target"] != "/" + parent.relative_to(self.root).as_posix() or identity["fsroot"] != "/":
+                        raise ValueError
+                elif policy["path"] == (target / "sli-regular-backups").as_posix():
+                    if identity["target"] != "/var/backups/sli" or identity["fsroot"] != relative:
+                        raise ValueError
+                else:
+                    raise ValueError
+                active = self._retained_bind_active(source, target, None)
+                if active != (target in mounts) or (require_active and not active):
+                    raise ValueError
+                if active and (mounts[target]["uuid"] != identity["uuid"] or mounts[target]["fsroot"] != relative
+                               or mounts[target]["fstype"] != volume["fstype"]):
+                    raise ValueError
+                # The default policy names the archive itself. For a direct
+                # root its optional child may not have been created yet.
+                required = policy["path"] != configured
+                original = self._retained_archive(source, required=required)
+                if active:
+                    archive = self._retained_archive(target, required=required)
+                    if ((original is None) != (archive is None)
+                            or original is not None and not original.samefile(archive)):
+                        raise ValueError
+                base = target if active else source
+            native = base / "native"
+            self.backup_trusted(native)
+            if not native.is_dir():
+                raise ValueError
+            directory = native.stat()
+            lock = native / ".backup.lock"
+            try:
+                lock.lstat()
+            except FileNotFoundError:
+                return native, directory, None
+            self.backup_trusted(lock)
+            info = lock.stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_nlink != 1 or info.st_dev != directory.st_dev):
+                raise ValueError
+            return native, directory, info
+        except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError):
+            raise HostError("native_backup_root_mount_mismatch") from None
+
+    def restore_removed_units(self, *, retained_units=None, verify_only=None, check_storage=None):
         path = self.path(STATE + "/host-prepared.json")
         self.validate_receipt_file(path)
         try:
@@ -1026,7 +1410,32 @@ class Host:
 
         pg_unit = self.path(SYSTEMD_DIRECTORY + "/sli-postgresql.service")
         mount_unit = self.path(SYSTEMD_DIRECTORY + "/" + MOUNT_UNIT)
-        if pg_unit.exists() and (mode == "uuid" or mount_unit.exists()):
+        published = pg_unit.exists() and (mode == "uuid" or mount_unit.exists())
+        retained = retained_units is not None
+        if verify_only is not None:
+            # A plain reuse marker cannot authorize a repair or a timer change.
+            if not published or value != verify_only or not pg_unit.is_file():
+                raise HostError("native_preparation_receipt_invalid")
+            self.backup_trusted(pg_unit)
+            if mode == "directory":
+                filesystem_uuid = value.get("filesystem_uuid")
+                if not isinstance(filesystem_uuid, str) or not filesystem_uuid:
+                    raise HostError("native_database_mount_mismatch")
+                self.backup_trusted(mount_unit)
+                source = self.validate_database_directory(directory, fresh=False, filesystem_uuid=filesystem_uuid)
+                self._retained_directory(source, self.path(MOUNT), filesystem_uuid)
+                if (not mount_unit.is_file() or mount_unit.read_bytes() != directory_mount_unit(directory).encode()
+                        or not self._retained_bind_active(source, self.path(MOUNT), filesystem_uuid)):
+                    raise HostError("native_database_mount_mismatch")
+            else:
+                if mount_unit.exists():
+                    raise HostError("native_removed_units_untrusted")
+                self._retained_uuid_volume(expected_uuid)
+                self._check_pg_version(self.path(MOUNT))
+            if self.receipt() != value:
+                raise HostError("native_preparation_receipt_invalid")
+            return False
+        if published and not retained:
             return False
 
         def trust_removed(item):
@@ -1036,7 +1445,7 @@ class Host:
                 raise HostError("native_removed_units_untrusted") from None
 
         archive_root = self.root / (STATE + "/removed-units").lstrip("/")
-        if not archive_root.exists() and not archive_root.is_symlink():
+        if not retained and not archive_root.exists() and not archive_root.is_symlink():
             return False
         trust_removed(archive_root)
         if not archive_root.is_dir():
@@ -1055,6 +1464,8 @@ class Host:
             if marker.exists() or marker.is_symlink():
                 candidates.append((entry.lstat().st_mtime_ns, entry.name, entry))
         if not candidates:
+            if retained:
+                raise HostError("native_removed_units_untrusted")
             return False
         archive = max(candidates)[2]
         trust_removed(archive)
@@ -1089,29 +1500,48 @@ class Host:
                         raise HostError("native_removed_units_untrusted")
         if "sli-postgresql.service" not in local_files:
             raise HostError("native_removed_units_untrusted")
+        if retained and any(local_files.get(name, "").encode() != body for name, body in retained_units.items()):
+            raise HostError("native_removed_units_untrusted")
 
+        binds = []
         if mode == "directory":
             source = self.validate_database_directory(
                 directory, fresh=False, filesystem_uuid=value.get("filesystem_uuid"))
             if local_files.get(MOUNT_UNIT) != directory_mount_unit(directory):
                 raise HostError("native_removed_units_untrusted")
-            pg_parts = (source / "pgdata", source / "pgdata/18",
-                        source / "pgdata/18/main", source / "pgdata/18/main/PG_VERSION")
-            pg_version = pg_parts[-1]
-            try:
-                if (any(part.is_symlink() for part in pg_parts) or not pg_version.is_file()
-                        or pg_version.read_text(encoding="utf-8", errors="replace").strip() != "18"):
-                    raise HostError("native_database_mount_mismatch")
-            except OSError:
-                raise HostError("native_database_mount_mismatch") from None
             target = self.path(MOUNT)
-            if (not self.backup_mounted(source, target) and target.exists()
-                    and (not target.is_dir() or any(target.iterdir()) or os.path.ismount(target))):
-                raise HostError("native_existing_database")
+            if retained:
+                filesystem_uuid = value.get("filesystem_uuid")
+                if not isinstance(filesystem_uuid, str) or not filesystem_uuid:
+                    raise HostError("native_database_mount_mismatch")
+                volume = self._retained_directory(source, target, filesystem_uuid, archived_unit=retained_units[MOUNT_UNIT])
+                binds.append((MOUNT_UNIT, source, target, filesystem_uuid))
         else:
             self.mount(expected_uuid)
-            if MOUNT_UNIT in local_files:
+            if MOUNT_UNIT in local_files or (retained and mount_unit.exists()):
                 raise HostError("native_removed_units_untrusted")
+            if retained:
+                source = self.path(MOUNT)
+                self._retained_uuid_volume(expected_uuid)
+
+        if mode == "directory" or retained:
+            self._check_pg_version(source)
+            if (not retained and not self.backup_mounted(source, target) and target.exists()
+                    and (not target.is_dir() or any(target.iterdir()) or os.path.ismount(target))):
+                raise HostError("native_existing_database")
+
+        if retained:
+            backup_root = clickhouse.site_configuration(self.root).get("backup_root")
+            backup_unit = "var-backups-sli.mount"
+            if backup_root is not None:
+                backup = self.validate_backup_root(backup_root, database=source)
+                if local_files.get(backup_unit) != backup_mount_unit(backup_root):
+                    raise HostError("native_removed_units_untrusted")
+                binds.append((backup_unit, backup, self.path("/var/backups/sli"), None))
+            elif backup_unit in local_files:
+                raise HostError("native_removed_units_untrusted")
+            for _, origin, destination, uuid in binds:
+                self._retained_bind_active(origin, destination, uuid)
 
         ordered_local = [
             (rel, local_files[rel]) for rel in sorted(local_files)
@@ -1124,18 +1554,62 @@ class Host:
         for rel, body in ordered_local:
             dest = SYSTEMD_DIRECTORY + "/" + rel
             existing = self.path(dest)
+            if published and not existing.exists():
+                raise HostError("native_removed_units_untrusted")
+            if retained and existing.exists():
+                trust_removed(existing)
             if existing.exists() and (not existing.is_file() or existing.read_bytes() != body.encode("utf-8")):
                 raise configuration_conflict(dest)
 
-        for rel, body in sorted(vendor_files.items()):
-            dest = "/usr/lib/systemd/system/" + rel
-            if self.path(dest).exists():
-                continue
-            self.write(dest, body, 0o644)
-        for rel, body in ordered_local:
-            self.write(SYSTEMD_DIRECTORY + "/" + rel, body, 0o644)
+        if check_storage is not None:
+            check_storage()
+        if not published:
+            for rel, body in sorted(vendor_files.items()):
+                dest = "/usr/lib/systemd/system/" + rel
+                if self.path(dest).exists():
+                    continue
+                self.write(dest, body, 0o644)
+            for rel, body in ordered_local:
+                self.write(SYSTEMD_DIRECTORY + "/" + rel, body, 0o644)
 
         run(["systemctl", "daemon-reload"])
+        if retained:
+            # Publication can precede a crash. Reload even for UUID storage, but
+            # start only a proven inactive managed bind, never an active mount.
+            for unit, origin, destination, uuid in binds:
+                if check_storage is not None:
+                    check_storage()
+                try:
+                    destination.lstat()
+                except FileNotFoundError:
+                    if uuid is None:
+                        self.directory("/var/backups/sli", 0o711)
+                    else:
+                        self.directory(MOUNT, 0o755)
+                if uuid is not None and self._retained_directory(origin, destination, uuid) != volume:
+                    raise HostError("native_database_mount_mismatch")
+                if not self._retained_bind_active(origin, destination, uuid):
+                    if check_storage is not None:
+                        check_storage()
+                    run(["systemctl", "start", unit])
+                    if not self.backup_mounted(origin, destination):
+                        raise HostError("native_database_mount_mismatch" if uuid is not None
+                                        else "native_backup_root_mount_mismatch")
+            if backup_root is not None:
+                self.require_backup_mount()
+            # Later unit activation may have changed an earlier mount's mode.
+            for _, origin, destination, uuid in binds:
+                if uuid is not None and self._retained_directory(origin, destination, uuid) != volume:
+                    raise HostError("native_database_mount_mismatch")
+                if not self._retained_bind_active(origin, destination, uuid):
+                    raise HostError("native_database_mount_mismatch" if uuid is not None
+                                    else "native_backup_root_mount_mismatch")
+            if mode == "uuid":
+                self._retained_uuid_volume(expected_uuid)
+            if self.receipt() != value:
+                raise HostError("native_preparation_receipt_invalid")
+            return not published
+
         if mode == "directory":
             if not target.exists():
                 self.directory(MOUNT, 0o755)
@@ -1201,8 +1675,39 @@ class Host:
             if (saved["uuid"] != expected or expected is None and saved.get("directory") != directory):
                 raise HostError("native_database_mount_mismatch")
             return
+        origin = self._read_directory_origin()
+        choice = self._read_directory_origin(DATABASE_CHOICE)
         if expected is None:
+            # A missing receipt on an existing installation is not first preparation.
+            if self.path("/opt/sli/current").exists() or (origin is not None and not source.is_dir()) or any(
+                    self.path(STATE + "/" + name).exists() for name in
+                    ("installed.json", "package-install.json", "reuse-package.json", "removed-units")):
+                raise HostError("native_database_location_unconfirmed")
+            unit = self.path(SYSTEMD_DIRECTORY + "/" + MOUNT_UNIT)
+            target = self.path(MOUNT)
+            if unit.exists():
+                if (choice is None and origin is None) or not source.is_dir():
+                    raise HostError("native_database_location_unconfirmed")
+                self.backup_trusted(unit)
+                if not unit.is_file() or unit.read_bytes() != directory_mount_unit(directory).encode():
+                    raise HostError("native_database_location_unconfirmed")
+            elif source.is_dir() and self.backup_mounted(source, target):
+                raise HostError("native_database_location_unconfirmed")
             filesystem_uuid = self.new_database_directory_uuid(directory, source)
+            parent = self._directory_volume(source, target, filesystem_uuid, allow_xfs_root=True)
+        elif origin is not None or choice is not None:
+            raise HostError("native_database_location_unconfirmed")
+        prepared = json.dumps(
+            {"version": 1, "mount": MOUNT, "uuid": expected,
+             **({"filesystem_uuid": filesystem_uuid} if filesystem_uuid else {}),
+             **({"storage_mode": "directory", "directory": directory} if expected is None else {})},
+            sort_keys=True) + "\n"
+        if expected is None:
+            selected = self._directory_record(prepared.encode(), directory, filesystem_uuid, source, parent)
+            if choice is not None and choice != self._pending_choice(selected):
+                raise HostError("native_database_location_unconfirmed")
+            if origin is not None and self._directory_origin(prepared.encode(), require_active=False) != origin:
+                raise HostError("native_database_location_unconfirmed")
         config = self.path("/etc/postgresql-common/createcluster.conf")
         backup = self.path(STATE + "/createcluster.conf.before")
         original, current, managed = cluster_guard(config, backup)
@@ -1219,6 +1724,12 @@ class Host:
                 raise HostError("native_existing_database")
         check_ports()
         self.directory(STATE, 0o700)
+        if expected is None and origin is None and choice is None:
+            # Publish once, before the unit can exist or the first activation can run.
+            choice = self._pending_choice(selected)
+            self.write(DATABASE_CHOICE, choice.decode(), 0o600)
+            if self._read_directory_origin(DATABASE_CHOICE) != choice:
+                raise HostError("native_database_location_unconfirmed")
         self.write(STATE + "/createcluster.conf.before", original, 0o600)
         run(["groupadd", "--system", "--gid", "10001", "sli-secrets"]) if not group(10001) else None
         for name in ACCOUNTS:
@@ -1238,15 +1749,26 @@ class Host:
             self.directory(directory, 0o755)
             self.directory(MOUNT, 0o755)
             self.write("/etc/systemd/system/" + MOUNT_UNIT, directory_mount_unit(directory), 0o644)
-            run(["systemctl", "daemon-reload"])
-            run(["systemctl", "start", MOUNT_UNIT])
-            if not self.backup_mounted(source, self.path(MOUNT)):
-                raise HostError("native_database_mount_mismatch")
-        self.write(STATE + "/host-prepared.json", json.dumps(
-            {"version": 1, "mount": MOUNT, "uuid": expected,
-             **({"filesystem_uuid": filesystem_uuid} if filesystem_uuid else {}),
-             **({"storage_mode": "directory", "directory": directory} if expected is None else {})},
-            sort_keys=True) + "\n", 0o600)
+            target = self.path(MOUNT)
+            if origin is None or not self.backup_mounted(source, target):
+                run(["systemctl", "daemon-reload"])
+            candidate = self._directory_origin(prepared.encode(), require_active=False, expected_parent=parent)
+            if candidate != selected or self._read_directory_origin(DATABASE_CHOICE) != choice:
+                raise HostError("native_database_location_unconfirmed")
+            if origin is not None and (candidate != origin or self._read_directory_origin() != origin):
+                raise HostError("native_database_location_unconfirmed")
+            if not self.backup_mounted(source, target):
+                run(["systemctl", "start", MOUNT_UNIT])
+            if (self._directory_origin(prepared.encode(), require_active=True) != selected
+                    or self._read_directory_origin(DATABASE_CHOICE) != choice):
+                raise HostError("native_database_location_unconfirmed")
+            # Publish the proof first. A retry can verify it against the exact
+            # pending receipt even if power was lost between the two fsyncs.
+            if origin is None:
+                self.write(DATABASE_ORIGIN, candidate.decode(), 0o600)
+            if self._read_directory_origin() != candidate:
+                raise HostError("native_database_location_unconfirmed")
+        self.write(STATE + "/host-prepared.json", prepared, 0o600)
 
     def postgres_system_identifier(self):
         data = self.path(POSTGRES_DATA_DIRECTORY)
