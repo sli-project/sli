@@ -43,6 +43,76 @@ public sealed class WorkstationControlsPolishPostgresTests
         json is null ? [] : JsonNode.Parse(json)!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
 
     [Fact]
+    public async Task Category_upgrade_preserves_local_edits_and_missing_rows_across_rollback_and_reapply()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        int previous = MigrationDirectory.Read().Last(m => m.Version < 761).Version;
+        await fixture.StartAsync(ct, throughVersion: previous);
+        string migration = MigrationDirectory.Read(761).Single(m => m.Version == 761).Path;
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Ws.Exec(owner, """
+            delete from public.workstation_unwanted_software_categories625 where category_id='ai';
+            update public.workstation_unwanted_software_categories625
+            set display_name_ru='Локальное имя',patterns='["Local"]',enabled=false where category_id='cloud';
+            update public.workstation_unwanted_software_categories625
+            set display_name_en='Software in the user profile (AppData / Temp)',
+                display_name_ru='ПО в профиле пользователя (AppData / Temp)',severity='low'
+            where category_id='unsigned_user';
+            """, ct);
+
+        async Task CheckUpgrade()
+        {
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+            await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select deleted_at is not null and patterns ?& array['Ollama','ChatGPT','Claude']
+                    and not exists(select from public.workstation_unwanted_software_categories625 where category_id='ai')
+                from public.workstation_software_originals761 where category_id='ai'
+                """, ct));
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select display_name_en='Personal Cloud & Messengers (DLP)' and display_name_ru='Локальное имя'
+                    and patterns='["Local"]' and not enabled
+                from public.workstation_unwanted_software_categories625 where category_id='cloud'
+                """, ct));
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select display_name_en='Programs in user folders' and display_name_ru='Программы из папок пользователя'
+                    and not severity_chosen and severity='low' and version=1
+                from public.workstation_unwanted_software_categories625 where category_id='unsigned_user'
+                """, ct));
+            Assert.Equal(true, await Ws.Scalar(db, """
+                select bool_and(has_column_privilege(table_schema||'.'||table_name,column_name,'UPDATE')
+                                = (column_name in ('deleted_at','deleted_by')))
+                from information_schema.columns where table_schema='public' and table_name='workstation_software_originals761'
+                """, ct));
+        }
+
+        await CheckUpgrade();
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(true, await Ws.Scalar(owner, """
+            select display_name_en='Software in the user profile (AppData / Temp)'
+                and display_name_ru='ПО в профиле пользователя (AppData / Temp)'
+                and to_regclass('public.workstation_software_originals761') is null
+                and not (to_jsonb(c) ?| array['version','severity_chosen'])
+            from public.workstation_unwanted_software_categories625 c where category_id='unsigned_user'
+            """, ct));
+        Assert.Equal("Remote Access (RMM)", await Ws.Scalar(owner, """
+            select display_name_en from public.workstation_unwanted_software_categories625 where category_id='rmm'
+            """, ct));
+        await CheckUpgrade();
+        await owner.CloseAsync();
+        await fixture.Pg.RestartExistingAsync(ct);
+        await using var restarted = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        Assert.Equal(true, await Ws.Scalar(restarted, """
+            select o.deleted_at is not null and c.category_id is null
+            from public.workstation_software_originals761 o
+            left join public.workstation_unwanted_software_categories625 c using(category_id)
+            where o.category_id='ai'
+            """, ct));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task Migrations_658_and_659_apply_rollback_and_reapply_cleanly()
     {
         var ct = TestContext.Current.CancellationToken;

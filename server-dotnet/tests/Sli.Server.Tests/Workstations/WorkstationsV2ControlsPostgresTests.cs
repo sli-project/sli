@@ -856,8 +856,15 @@ public sealed class WorkstationsV2ControlsPostgresTests
         var categories = controls["unwanted_categories"]!.AsArray().OfType<JsonObject>().ToArray();
         Assert.Equal(7, categories.Length);
         var aiCat = categories.Single(c => c.Text("category_id") == "ai");
+        Assert.Equal("AI programs", aiCat.Text("display_name_en"));
+        Assert.Equal(3, aiCat.Number("version"));
+        Assert.True(aiCat["severity_chosen"]!.GetValue<bool>());
+        Assert.True(aiCat["built_in"]!.GetValue<bool>());
         Assert.Equal(1, aiCat.Number("hit_count"));
         var unsignedCat = categories.Single(c => c.Text("category_id") == "unsigned_user");
+        Assert.Equal("Programs in user folders", unsignedCat.Text("display_name_en"));
+        Assert.Equal("medium", unsignedCat.Text("severity"));
+        Assert.False(unsignedCat["severity_chosen"]!.GetValue<bool>());
         Assert.Equal(1, unsignedCat.Number("hit_count"));
 
         var folderAudits = controls["folder_audits"]!.AsObject();
@@ -880,6 +887,54 @@ public sealed class WorkstationsV2ControlsPostgresTests
 
         // 4. Delete exception & revoke all folder audit targets -> verify removal from CheckIn policy + audit log
         Assert.Equal(HttpStatusCode.OK, (await host.Client.DeleteAsync($"{ExceptionsRoute}/{exceptionId}", ct)).StatusCode);
+        Assert.Equal(4L, await Ws.Scalar(owner, """
+            select version from public.workstation_unwanted_software_categories625 where category_id='ai'
+            """, ct));
+
+        await Ws.Exec(owner, """
+            insert into public.event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,actor,method,outcome,fields)
+            select id,@p0 - age * interval '1 second',4688,@p1,@p2,'alice.admin',@p3::jsonb,'{}',
+                jsonb_build_object('NewProcessName','C:\Users\alice\AppData\Local\launch.exe','ProcessSignatureStatus',signature)
+            from (values (625094,1,'signed'),(625095,2,'unsigned')) as launches(id,age,signature)
+            """, ct, now.AddMinutes(-2).UtcDateTime, domainId, hostName, hotMethodSecurity);
+        var automatic = await ReadControls();
+        Assert.Contains(automatic["fleet_software"]!.AsArray().OfType<JsonObject>(),
+            h => h.Text("name") == "launch.exe" && h.Text("severity") == "high");
+        using var choose = await host.Client.PutAsync($"{CategoriesRoute}/unsigned_user", JsonBody(new { severity = "low" }), ct);
+        Assert.Equal(HttpStatusCode.OK, choose.StatusCode);
+        using var toggle = await host.Client.PutAsync($"{CategoriesRoute}/unsigned_user", JsonBody(new { enabled = true }), ct);
+        Assert.Equal(HttpStatusCode.OK, toggle.StatusCode);
+        var chosen = await ReadControls();
+        var profile = Assert.Single(chosen["unwanted_categories"]!.AsArray().OfType<JsonObject>(),
+            c => c.Text("category_id") == "unsigned_user");
+        Assert.True(profile["severity_chosen"]!.GetValue<bool>());
+        Assert.Equal("low", profile.Text("severity"));
+        var profileHits = chosen["fleet_software"]!.AsArray().OfType<JsonObject>()
+            .Where(h => h.Text("category_id") == "unsigned_user").ToList();
+        Assert.Contains(profileHits, h => h.Text("name") == "helper.exe");
+        Assert.Single(profileHits, h => h.Text("name") == "launch.exe");
+        Assert.All(profileHits, h => Assert.Equal("low", h.Text("severity")));
+
+        await Ws.Exec(owner, """
+            insert into public.workstation_unwanted_software_categories625
+                (category_id,display_name_en,display_name_ru,severity,patterns,sort_order)
+            values ('local','Local','Локальные','high','["helper.exe","launch.exe"]',8)
+            """, ct);
+        var specific = await ReadControls();
+        Assert.Contains(specific["unwanted_categories"]!.AsArray().OfType<JsonObject>(),
+            c => c.Text("category_id") == "local" && !c["built_in"]!.GetValue<bool>());
+        Assert.Contains(specific["software_inventory"]!.AsArray().OfType<JsonObject>(),
+            r => r.Text("name") == "helper.exe" && r.Text("category_id") == "local");
+        foreach (string name in new[] { "helper.exe", "launch.exe" })
+            Assert.Equal("local", Assert.Single(specific["fleet_software"]!.AsArray().OfType<JsonObject>(),
+                h => h.Text("name") == name).Text("category_id"));
+
+        await Ws.Exec(owner, "delete from public.workstation_unwanted_software_categories625", ct);
+        var withoutCategories = await ReadControls();
+        Assert.Empty(withoutCategories["unwanted_categories"]!.AsArray());
+        Assert.Empty(withoutCategories["fleet_software"]!.AsArray());
+        Assert.NotEmpty(withoutCategories["software_inventory"]!.AsArray());
+
         var primaryId = Guid.Parse(primaryTargetId);
         await Ws.Exec(owner, """
             update public.workstation_folder_audit_targets625

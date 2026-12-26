@@ -202,6 +202,8 @@ internal static class WorkstationControlsEndpoints
                 update public.workstation_unwanted_software_categories625
                 set enabled = coalesce(@enabled, enabled),
                     severity = coalesce(@severity, severity),
+                    severity_chosen = severity_chosen or @severity is not null,
+                    version = version + 1,
                     patterns = coalesce(@patterns, patterns),
                     updated_at = statement_timestamp(),
                     updated_by = @actor
@@ -250,6 +252,18 @@ internal static class WorkstationControlsEndpoints
             return (200, result);
         });
 
+    private static async Task AdvanceCategoryVersionAsync(
+        NpgsqlConnection db, NpgsqlTransaction tx, string categoryId, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            update public.workstation_unwanted_software_categories625
+            set version = version + 1 where category_id = @id
+            """, db, tx);
+        cmd.Parameters.AddWithValue("id", categoryId);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1)
+            throw new WorkstationException("unwanted_category_not_found", 404);
+    }
+
     private static Task HandleCreateExceptionAsync(HttpContext context) =>
         ExecuteGuardedAsync(context, mutation: true, async (principal, facts, _, db, tx) =>
         {
@@ -286,13 +300,7 @@ internal static class WorkstationControlsEndpoints
             var station = await WorkstationWorkspaceReader.ResolveStationAsync(db, tx, facts, rawStation, ct);
             string canonicalStationKey = station.Text("station_id")!;
 
-            await using (var checkCat = new NpgsqlCommand(
-                "select 1 from public.workstation_unwanted_software_categories625 where category_id=@id", db, tx))
-            {
-                checkCat.Parameters.AddWithValue("id", categoryId);
-                if (await checkCat.ExecuteScalarAsync(ct) is null)
-                    throw new WorkstationException("unwanted_category_not_found", 404);
-            }
+            await AdvanceCategoryVersionAsync(db, tx, categoryId, ct);
 
             string? json;
             try
@@ -377,6 +385,7 @@ internal static class WorkstationControlsEndpoints
                 throw new WorkstationException("unwanted_exception_not_found", 404);
             }
 
+            await AdvanceCategoryVersionAsync(db, tx, existingCat!, ct);
             await using (var del = new NpgsqlCommand(
                 "delete from public.workstation_unwanted_software_exceptions625 where exception_id = @id", db, tx))
             {

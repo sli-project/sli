@@ -188,7 +188,7 @@ internal static class WorkstationControlsReader
 
         // Also match 4688 user-profile launches against unsigned_user / rmm / ai categories if present
         var processHits = MatchProcessEvents(events, stationById, categories, exceptions);
-        var allSoftwareHits = DeduplicateUnwantedHits(softwareHits.Concat(processHits), categories);
+        var allSoftwareHits = DeduplicateUnwantedHits(softwareHits.Concat(processHits));
 
         // Software user scopes for fallback AD SID correlation
         var scopeSidsByStation = hasSoftwareScopes
@@ -690,12 +690,17 @@ internal static class WorkstationControlsReader
 
     private static async Task<List<JsonObject>> LoadCategoriesAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
     {
-        await using var cmd = new NpgsqlCommand("""
+        bool migrated = await TableExistsAsync(db, tx, "public.workstation_software_originals761", ct);
+        string metadata = migrated
+            ? "'version', version, 'severity_chosen', severity_chosen, 'built_in', exists(select from public.workstation_software_originals761 o where o.category_id=c.category_id)"
+            : "'version', 1, 'severity_chosen', false, 'built_in', category_id in ('rmm','tunnels','offensive','ai','cloud','p2p','unsigned_user')";
+        await using var cmd = new NpgsqlCommand($"""
             select jsonb_build_object(
                 'category_id', category_id,
-                'display_name_en', case when category_id='unsigned_user' then 'Software in the user profile (AppData / Temp)' else display_name_en end,
-                'display_name_ru', case when category_id='unsigned_user' then 'ПО в профиле пользователя (AppData / Temp)' else display_name_ru end,
-                'severity', case when category_id='unsigned_user' then 'medium' else severity end,
+                'display_name_en', display_name_en,
+                'display_name_ru', display_name_ru,
+                'severity', severity,
+                {metadata},
                 'enabled', enabled,
                 'action_mode', action_mode,
                 'patterns', patterns,
@@ -703,10 +708,14 @@ internal static class WorkstationControlsReader
                 'updated_at_utc', updated_at,
                 'updated_by', updated_by
             )::text
-            from public.workstation_unwanted_software_categories625
+            from public.workstation_unwanted_software_categories625 c
             order by sort_order, category_id
             """, db, tx);
-        return await Ws.Rows(cmd, ct);
+        var rows = await Ws.Rows(cmd, ct);
+        foreach (var row in rows)
+            row["severity"] = HitSeverity(row.Text("category_id")!, row.Text("severity")!,
+                row["severity_chosen"]!.GetValue<bool>(), null);
+        return rows;
     }
 
     private static async Task<List<JsonObject>> LoadExceptionsAsync(
@@ -844,6 +853,11 @@ internal static class WorkstationControlsReader
         return await Ws.Rows(cmd, ct);
     }
 
+    private static bool IsFallback(string id) => id == "unsigned_user";
+
+    private static string HitSeverity(string id, string severity, bool chosen, string? signature) =>
+        IsFallback(id) && !chosen ? ProfileSeverity(signature) : severity;
+
     internal static string ProfileSeverity(string? signature) =>
         signature?.Trim().ToLowerInvariant() is "unsigned" or "notsigned" or "invalid" or "hashmismatch" ? "high" : "medium";
 
@@ -866,10 +880,12 @@ internal static class WorkstationControlsReader
                 NameEn: c.Text("display_name_en")!,
                 NameRu: c.Text("display_name_ru")!,
                 Severity: c.Text("severity")!,
+                Chosen: c["severity_chosen"]?.GetValue<bool>() == true,
                 SortOrder: (int)Ws.Number(c, "sort_order"),
                 Patterns: (c["patterns"] as JsonArray ?? []).Select(p => p?.ToString() ?? "").Where(p => p.Length > 0).ToArray()))
             .Where(c => c.Patterns.Length > 0)
-            .OrderBy(c => c.SortOrder)
+            .OrderBy(c => IsFallback(c.Id))
+            .ThenBy(c => c.SortOrder)
             .ThenBy(c => c.Id, StringComparer.Ordinal)
             .ToArray();
 
@@ -916,11 +932,11 @@ internal static class WorkstationControlsReader
                 bool matchedSpecific = false;
                 foreach (var cat in enabledCategories)
                 {
-                    if (cat.Id == "unsigned_user" && matchedSpecific) continue;
+                    if (IsFallback(cat.Id) && matchedSpecific) continue;
                     if (ascii && !MayMatch(cat.Patterns, name, location)) continue;
                     string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, name, location, entryId);
                     if (matched is null) continue;
-                    if (cat.SortOrder < 7 && cat.Id != "unsigned_user")
+                    if (!IsFallback(cat.Id))
                         matchedSpecific = true;
 
                     exByStationCat.TryGetValue((stationId, cat.Id), out var stationEx);
@@ -947,8 +963,8 @@ internal static class WorkstationControlsReader
                         ["category_id"] = cat.Id,
                         ["category_name_en"] = cat.NameEn,
                         ["category_name_ru"] = cat.NameRu,
-                        ["severity"] = cat.Id == "unsigned_user"
-                            ? ProfileSeverity(entry?.Text("signature_status") ?? entry?.Text("signature")) : cat.Severity,
+                        ["severity"] = HitSeverity(cat.Id, cat.Severity, cat.Chosen,
+                            entry?.Text("signature_status") ?? entry?.Text("signature")),
                         ["matched_pattern"] = matched,
                         ["excepted"] = exception is not null,
                         ["exception_id"] = exception?["exception_id"]?.DeepClone(),
@@ -1027,19 +1043,14 @@ internal static class WorkstationControlsReader
         return await Ws.Rows(cmd, ct);
     }
 
-    private static List<JsonObject> DeduplicateUnwantedHits(IEnumerable<JsonObject> hits, List<JsonObject> categories)
+    private static List<JsonObject> DeduplicateUnwantedHits(IEnumerable<JsonObject> hits)
     {
-        var orderByCat = categories.ToDictionary(
-            c => c.Text("category_id")!,
-            c => (int)Ws.Number(c, "sort_order"),
-            StringComparer.Ordinal);
         var list = hits.ToList();
         var specificKeys = new HashSet<(string Station, string Key)>();
         foreach (var hit in list)
         {
             string catId = hit.Text("category_id") ?? "";
-            int sortOrder = orderByCat.GetValueOrDefault(catId, 99);
-            if (sortOrder >= 7 || catId == "unsigned_user") continue;
+            if (IsFallback(catId)) continue;
             string stationId = hit.Text("station_id") ?? "";
             foreach (var key in HitDedupKeys(hit))
                 specificKeys.Add((stationId, key));
@@ -1047,8 +1058,7 @@ internal static class WorkstationControlsReader
         return list.Where(hit =>
         {
             string catId = hit.Text("category_id") ?? "";
-            int sortOrder = orderByCat.GetValueOrDefault(catId, 99);
-            if (sortOrder < 7 && catId != "unsigned_user") return true;
+            if (!IsFallback(catId)) return true;
             string stationId = hit.Text("station_id") ?? "";
             return !HitDedupKeys(hit).Any(key => specificKeys.Contains((stationId, key)));
         }).ToList();
@@ -1091,6 +1101,7 @@ internal static class WorkstationControlsReader
                 NameEn: c.Text("display_name_en")!,
                 NameRu: c.Text("display_name_ru")!,
                 Severity: c.Text("severity")!,
+                Chosen: c["severity_chosen"]?.GetValue<bool>() == true,
                 Patterns: (c["patterns"] as JsonArray ?? []).Select(p => p?.ToString() ?? "").Where(p => p.Length > 0).ToArray()))
             .Where(c => c.Patterns.Length > 0)
             .ToArray();
@@ -1113,18 +1124,18 @@ internal static class WorkstationControlsReader
             string? path = fields?.Text("NewProcessName");
             if (string.IsNullOrWhiteSpace(path)) continue;
             string? sig = fields?.Text("ProcessSignatureStatus");
-            string severity = ProfileSeverity(sig);
-            if (!checkedPaths.Add((stationId, path, severity))) continue;
+            if (!checkedPaths.Add((stationId, path, ProfileSeverity(sig)))) continue;
             string fileName = ExtractFileName(path);
 
             foreach (var cat in enabledCategories)
             {
                 string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, fileName, path);
                 if (matched is null) continue;
+                string severity = HitSeverity(cat.Id, cat.Severity, cat.Chosen, sig);
                 var key = (stationId, cat.Id, path.ToLowerInvariant());
                 if (seen.TryGetValue(key, out var previous))
                 {
-                    if (cat.Id == "unsigned_user" && severity == "high" && previous.Text("severity") != "high")
+                    if (IsFallback(cat.Id) && severity == "high" && previous.Text("severity") != "high")
                     {
                         previous["severity"] = severity;
                         previous["entry_id"] = "4688:" + EventIdText(ev);
@@ -1152,7 +1163,7 @@ internal static class WorkstationControlsReader
                     ["category_id"] = cat.Id,
                     ["category_name_en"] = cat.NameEn,
                     ["category_name_ru"] = cat.NameRu,
-                    ["severity"] = cat.Id == "unsigned_user" ? severity : cat.Severity,
+                    ["severity"] = severity,
                     ["matched_pattern"] = matched,
                     ["excepted"] = exception is not null,
                     ["exception_id"] = exception?["exception_id"]?.DeepClone(),
