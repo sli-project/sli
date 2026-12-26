@@ -18,9 +18,9 @@ const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn()
   dcAuditPlan: vi.fn(), dcAuditApply: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), firewallAuditApply: vi.fn(),
   defenderPlan: vi.fn(), defenderApply: vi.fn(), appControlPlan: vi.fn(), appControlApply: vi.fn(),
   workstationSysmonPlan: vi.fn(), workstationSysmonApply: vi.fn(), workstationSigmaPlan: vi.fn(), workstationSigmaApply: vi.fn(),
-  npsAuditPlan: vi.fn(), agentDcGaps: vi.fn(), agentEventAge: vi.fn() }));
+  npsAuditPlan: vi.fn(), agentDcGaps: vi.fn(), agentDcGapHistory: vi.fn(), agentEventAge: vi.fn(), timeZone: "UTC" }));
 const AccessRevision = createContext("first");
-vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
+vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: state.timeZone }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
   agentDeploymentDirectory: (body: { domain_id?: number }) => state.deploymentDirectory(body),
   agentTemplates: () => state.deploymentTemplates(), agentGroupTokens: () => state.deploymentTokens(),
@@ -39,6 +39,7 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   setupStatus: () => state.setupStatus(),
   agentEventAge: (id?: string) => state.agentEventAge(id),
   agentDcGaps: state.agentDcGaps,
+  agentDcGapHistory: state.agentDcGapHistory,
   agentInstallPackage: () => state.consoleSettings(),
   configureAgentInstallPackage: (settings: unknown) => state.configurePackage(settings), agentConsoleTokens: () => state.consoleTokens(),
   revokeAgentInstallPackage: (id: string) => state.revokeConsoleToken(id),
@@ -74,11 +75,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
-  state.owner = true; state.capabilities = []; state.accessRevision = "first";
+  state.owner = true; state.capabilities = []; state.accessRevision = "first"; state.timeZone = "UTC";
   setLocale("ru"); window.history.replaceState(null, "", "/app/agents");
   state.list.mockResolvedValue({ items: [agent] }); state.action.mockResolvedValue({});
   state.setupStatus.mockResolvedValue({});
   state.agentEventAge.mockResolvedValue({ state: "ok", items: [] });
+  state.agentDcGapHistory.mockResolvedValue({
+    days: 7, from_utc: "2026-12-07T10:00:00Z", to_utc: "2026-12-14T10:00:00Z",
+    supported: true, has_more: false, next_cursor: null, items: [],
+  });
   state.workstationAuditPlan.mockResolvedValue({ blocking_reason: "agent_check_pending", groups: [], active_groups: [] });
   state.firewallAuditPlan.mockImplementation(async ({ agent_id, expected_revision }) => ({
     agent_id, expected_revision, blocking_reason: "agent_upgrade", current_groups: [], active_settings: [], checks: [],
@@ -101,120 +106,313 @@ async function openCard(name = agent.host_name!) {
 }
 
 
-const dcGapWindow = {
-  from_utc: "2026-12-14T10:00:00Z", to_utc: "2026-12-14T10:20:00Z", supported: true, capped: false,
-  last_gap_observed_utc: "2026-12-13T09:20:00Z", suggested_end_utc: "2026-12-13T09:30:00Z",
-  checked_packets: 391, can_read_earlier: true, items: [],
+const emptyGapPage = (days: 7 | 30 = 7) => ({
+  days,
+  from_utc: days === 7 ? "2026-12-07T10:00:00Z" : "2026-11-14T10:00:00Z",
+  to_utc: "2026-12-14T10:00:00Z",
+  supported: true,
+  has_more: false,
+  next_cursor: null,
+  items: [],
+});
+const gapAgent: AgentItem = {
+  ...agent,
+  host_name: "dc1.example.test",
+  machine_role: "domain_controller",
+  windows_product_type: "LanmanNT",
+  agent_version: "26.0.859",
+  last_seen: "2026-12-26T05:46:00Z",
+  checked_at_utc: "2026-12-26T05:46:30Z",
+  last_packet_at: "2026-12-26T05:45:00Z",
+  applied_policy_revision: agent.policy_revision,
+  assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
 };
-const gapAgent = { ...agent, machine_role: "domain_controller", applied_policy_revision: agent.policy_revision,
-  assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
 
-it.each(["ru", "en"] as const)("loads committed DC gap history only on request and locates an older unknown reason (%s)", async (locale) => {
+it.each(["ru", "en"] as const)("renders DC status facts in order and loads 7d and 30d collection gaps without details (%s)", async (locale) => {
   setLocale(locale);
   state.owner = false;
   state.capabilities = ["access.manage"];
-  state.list.mockResolvedValue({ items: [gapAgent] });
-  state.agentDcGaps.mockReset().mockResolvedValueOnce(dcGapWindow)
-    .mockResolvedValueOnce({ ...dcGapWindow, supported: false, items: [{
-      channel: "Microsoft-Windows-PowerShell/Operational", packets: 5, last_received_utc: dcGapWindow.last_gap_observed_utc,
-      unknown: 5, read_errors: 0, channel_resets: 0, bookmark_recoveries: 0, transport_gaps: 0,
-      oversized_packets: 0, oversized_records: 0,
-    }] }).mockResolvedValueOnce({ ...dcGapWindow, checked_packets: 0 })
-    .mockResolvedValueOnce({ ...dcGapWindow, capped: true, checked_packets: 0 });
+  const dcWithDetails: AgentItem = {
+    ...gapAgent,
+    update: { status: "updating", version: "26.0.900", reason: null },
+    rights_probe: { pending: { request_id: "00000000-0000-4000-8000-000000000301", requested_at: "2026-12-26T05:40:00Z" } },
+    assigned_modules: [
+      { module_id: "sli.windows.ad-dc", enabled: true, config: {} },
+      { module_id: "sli.ad-snapshot", enabled: true, config: {}, error_code: "agent_module_unsupported" },
+    ],
+  };
+  state.list.mockResolvedValue({ items: [dcWithDetails] });
+  const native = "2026-12-14T02:34:40Z";
+  state.agentEventAge.mockResolvedValue({
+    state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+      agent_id: dcWithDetails.id, policy_revision: dcWithDetails.policy_revision,
+      state: "delayed", pending_limit_reached: false, newer_pending_packets: 1,
+      last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: native,
+    }],
+  });
+  state.agentDcGapHistory.mockImplementation(async (_id: string, days: 7 | 30) => days === 7 ? emptyGapPage(7) : {
+    ...emptyGapPage(30),
+    items: [
+      {
+        packet_id: "00000000-0000-4000-8000-000000000101",
+        observed_at_utc: "2026-12-06T03:15:20Z",
+        received_at_utc: "2026-12-06T03:20:00Z",
+        channel: "Microsoft-Windows-PowerShell/Operational",
+        read_error: false, channel_reset: false, bookmark_recovered: true, transport_gap: false, oversized_records: 0,
+      },
+      {
+        packet_id: "00000000-0000-4000-8000-000000000102",
+        observed_at_utc: null,
+        received_at_utc: "2026-12-05T11:05:10Z",
+        channel: "Microsoft-Windows-PowerShell/Operational",
+        read_error: true, channel_reset: false, bookmark_recovered: false, transport_gap: true, oversized_records: 2,
+      },
+      {
+        packet_id: "00000000-0000-4000-8000-000000000103",
+        observed_at_utc: null,
+        received_at_utc: "2026-12-04T09:00:00Z",
+        channel: null,
+        read_error: false, channel_reset: false, bookmark_recovered: false, transport_gap: false, oversized_records: 0,
+      },
+    ],
+  });
   mount();
-  const drawer = within(await openCard());
-  expect(state.agentDcGaps).not.toHaveBeenCalled();
-  fireEvent.click(drawer.getByText(t("agents.dcGaps.title")));
-  expect(await drawer.findByText(t("agents.dcGaps.clear"))).toBeTruthy();
-  expect(state.agentDcGaps).toHaveBeenCalledWith(agent.id, 20, null, expect.any(AbortSignal));
-  fireEvent.click(drawer.getByText(t("agents.dcGaps.jump", {
-    date: formatDateTime(dcGapWindow.last_gap_observed_utc, "UTC", { seconds: true }),
-  })));
-  expect(await drawer.findByText(t("agents.dcGaps.unknown", { count: 5 }))).toBeTruthy();
-  expect(state.agentDcGaps).toHaveBeenLastCalledWith(agent.id, 20, dcGapWindow.suggested_end_utc, expect.any(AbortSignal));
-  expect(drawer.getByText(t("agents.dcGaps.unsupported"))).toBeTruthy();
-  expect(drawer.queryByText(t("agents.dcGaps.clear"))).toBeNull();
-  fireEvent.click(drawer.getByText(t("agents.dcGaps.previous")));
+  const dialog = await openCard("dc1.example.test");
+  const drawer = within(dialog);
+
+  // DC card facts in exact order, without separate lastData/lastPacket/old eventAge diagnostics.
+  const terms = [...dialog.querySelectorAll("dt")].map((node) => node.textContent);
+  expect(terms.slice(0, 6)).toEqual([
+    t("agents.connection"),
+    t("agents.version"),
+    t("agents.lastSecurityEvent"),
+    t("agents.updateState"),
+    t("agents.moduleAdSnapshot"),
+    t("agents.computerRole"),
+  ]);
+  expect(drawer.queryByText(t("agents.lastData"))).toBeNull();
+  expect(drawer.queryByText(t("systemStatus.lastData"))).toBeNull();
+  expect(drawer.queryByText(t("systemStatus.eventAge.delayedDetail"))).toBeNull();
+  expect(drawer.queryByText(t("systemStatus.eventAge.native"))).toBeNull();
+
+  // Combined connection + time and minute-precision last Security event.
+  const connectionValue = drawer.getByText(t("agents.connection")).nextElementSibling?.textContent;
+  expect(connectionValue).toBe(`${t("agents.online")} · ${formatDateTime(dcWithDetails.last_seen, "UTC", { withYear: false })}`);
+  expect(drawer.getByText(t("agents.version")).nextElementSibling?.textContent).toBe("26.0.859");
+  await waitFor(() => expect(drawer.getByText(t("agents.lastSecurityEvent")).nextElementSibling?.textContent)
+    .toBe(formatDateTime(native, "UTC", { withYear: false })));
+  expect(drawer.getByText(t("agents.probe")).nextElementSibling?.textContent).toBe(t("agents.probePending"));
+  expect(drawer.getByRole("button", { name: t("agents.technicalDetails") })).toBeTruthy();
+
+  // Gap history loads immediately without <details>, 7d selected first, empty row shown.
+  expect(dialog.querySelectorAll("details")).toHaveLength(0);
+  const btn7 = drawer.getByRole("button", { name: t("agents.dcGaps.period.7d") });
+  const btn30 = drawer.getByRole("button", { name: t("agents.dcGaps.period.30d") });
+  expect(btn7.getAttribute("aria-pressed")).toBe("true");
+  expect(btn30.getAttribute("aria-pressed")).toBe("false");
   expect(await drawer.findByText(t("agents.dcGaps.empty"))).toBeTruthy();
-  expect(state.agentDcGaps).toHaveBeenLastCalledWith(agent.id, 20, dcGapWindow.from_utc, expect.any(AbortSignal));
-  fireEvent.click(drawer.getByText(t("agents.dcGaps.now")));
-  expect(await drawer.findByText(t("agents.dcGaps.partial"))).toBeTruthy();
-  expect(drawer.queryByText(t("agents.dcGaps.clear"))).toBeNull();
-  expect(drawer.queryByText(t("agents.dcGaps.empty"))).toBeNull();
+  expect(state.agentDcGapHistory).toHaveBeenCalledWith(dcWithDetails.id, 7, { to: null, cursor: null }, expect.any(AbortSignal));
+
+  // Switch to 30 days: shows 8-day-old gaps, two separate rows for same channel, combined flags on one row, Events always "—".
+  fireEvent.click(btn30);
+  expect(btn30.getAttribute("aria-pressed")).toBe("true");
+  const gapsTable = await drawer.findByRole("table", { name: t("agents.dcGaps.title") });
+  expect(within(gapsTable).getAllByRole("columnheader").map((header) => header.textContent)).toEqual([
+    t("agents.dcGaps.col.time"),
+    t("agents.dcGaps.col.channel"),
+    t("agents.dcGaps.col.events"),
+    t("agents.dcGaps.col.reason"),
+  ]);
+  await waitFor(() => expect(within(gapsTable).getAllByRole("row")).toHaveLength(4));
+  const bodyRows = within(gapsTable).getAllByRole("row").slice(1);
+  // Row 1 uses observed_at_utc over received_at_utc.
+  expect(within(bodyRows[0]).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+    formatDateTime("2026-12-06T03:15:20Z", "UTC", { withYear: false }),
+    "Microsoft-Windows-PowerShell/Operational",
+    "—",
+    t("agents.dcGaps.reason.recovered"),
+  ]);
+  // Row 2 falls back to received_at_utc and keeps multiple flags in one row with Events "—".
+  expect(within(bodyRows[1]).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+    formatDateTime("2026-12-05T11:05:10Z", "UTC", { withYear: false }),
+    "Microsoft-Windows-PowerShell/Operational",
+    "—",
+    [t("agents.dcGaps.reason.oversized"), t("agents.dcGaps.reason.readError"), t("agents.dcGaps.reason.transport")].join(", "),
+  ]);
+  // Row 3 has no validated flags and unknown channel → "—".
+  expect(within(bodyRows[2]).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+    formatDateTime("2026-12-04T09:00:00Z", "UTC", { withYear: false }),
+    "—",
+    "—",
+    "—",
+  ]);
 });
 
-it("keeps reasons separate and aborts the pending request when access changes", async () => {
+it("formats last Security event in the selected timezone across midnight and shows dash for invalid or unassessed samples", async () => {
+  state.timeZone = "Asia/Tokyo";
   state.list.mockResolvedValue({ items: [gapAgent] });
-  state.agentDcGaps.mockReset().mockResolvedValueOnce({ ...dcGapWindow, items: [{
-    channel: null, packets: 2, last_received_utc: dcGapWindow.to_utc, unknown: 0,
-    read_errors: 1, channel_resets: 0, bookmark_recoveries: 1, transport_gaps: 1,
-    oversized_packets: 1, oversized_records: 2,
-  }] }).mockImplementationOnce(() => new Promise(() => {}));
+  const crossing = "2026-12-14T20:34:40Z";
+  state.agentEventAge.mockResolvedValueOnce({
+    state: "ok", checked_at_utc: "2026-12-14T20:40:00Z", items: [{
+      agent_id: gapAgent.id, policy_revision: gapAgent.policy_revision,
+      state: "observed", pending_limit_reached: false, newer_pending_packets: 0,
+      last_received_at_utc: "2026-12-14T20:36:00Z", last_event_at_utc: crossing,
+    }],
+  });
+  mount();
+  const drawer = within(await openCard("dc1.example.test"));
+  await waitFor(() => expect(drawer.getByText(t("agents.lastSecurityEvent")).nextElementSibling?.textContent)
+    .toBe(formatDateTime(crossing, "Asia/Tokyo", { withYear: false })));
+  expect(drawer.getByText(t("agents.lastSecurityEvent")).nextElementSibling?.textContent).toContain("15.12");
+
+  // Pending overflow, old policy revision, foreign agent, invalid timestamp, and unavailable state all produce "—".
+  const invalidCases = [
+    { state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+      agent_id: gapAgent.id, policy_revision: gapAgent.policy_revision,
+      state: "not_assessed", pending_limit_reached: true, newer_pending_packets: 9,
+      last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: "2026-12-14T02:34:40Z",
+    }] },
+    { state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+      agent_id: gapAgent.id, policy_revision: 1,
+      state: "delayed", pending_limit_reached: false, newer_pending_packets: 0,
+      last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: "2026-12-14T02:34:40Z",
+    }] },
+    { state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+      agent_id: "00000000-0000-4000-8000-000000000099", policy_revision: gapAgent.policy_revision,
+      state: "observed", pending_limit_reached: false, newer_pending_packets: 0,
+      last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: "2026-12-14T02:34:40Z",
+    }] },
+    { state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
+      agent_id: gapAgent.id, policy_revision: gapAgent.policy_revision,
+      state: "observed", pending_limit_reached: false, newer_pending_packets: 0,
+      last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: "not-a-timestamp",
+    }] },
+    { state: "unavailable", items: [] },
+  ];
+  for (const response of invalidCases) {
+    cleanup();
+    state.timeZone = "UTC";
+    state.agentEventAge.mockResolvedValueOnce(response);
+    mount();
+    const card = within(await openCard("dc1.example.test"));
+    await waitFor(() => expect(state.agentEventAge).toHaveBeenCalled());
+    expect(card.getByText(t("agents.lastSecurityEvent")).nextElementSibling?.textContent).toBe("—");
+  }
+});
+
+it("retries gap history, appends older gaps, and cancels on period, agent, and access changes", async () => {
+  const dc2: AgentItem = {
+    ...gapAgent,
+    id: "00000000-0000-4000-8000-000000000009",
+    host_id: "00000000-0000-4000-8000-000000000010",
+    host_name: "dc2.example.test",
+  };
+  state.list.mockResolvedValue({ items: [gapAgent, dc2] });
+  // Retry returns the first gaps. Loading more keeps the existing rows.
+  state.agentDcGapHistory.mockReset()
+    .mockRejectedValueOnce(new Error("network"))
+    .mockResolvedValueOnce({
+      ...emptyGapPage(7),
+      has_more: true,
+      next_cursor: "2026-12-14T09:00:00Z|00000000-0000-4000-8000-000000000201",
+      items: [{
+        packet_id: "00000000-0000-4000-8000-000000000201",
+        observed_at_utc: "2026-12-14T08:59:00Z",
+        received_at_utc: "2026-12-14T09:00:00Z",
+        channel: "System",
+        read_error: true, channel_reset: false, bookmark_recovered: false, transport_gap: false, oversized_records: 0,
+      }],
+    })
+    .mockResolvedValueOnce({
+      ...emptyGapPage(7),
+      has_more: false,
+      next_cursor: null,
+      items: [{
+        packet_id: "00000000-0000-4000-8000-000000000202",
+        observed_at_utc: "2026-12-13T08:00:00Z",
+        received_at_utc: "2026-12-13T08:01:00Z",
+        channel: "Security",
+        read_error: false, channel_reset: true, bookmark_recovered: false, transport_gap: false, oversized_records: 0,
+      }],
+    })
+    // 2) Switching to 30d starts pending request; switching back to 7d aborts it.
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockResolvedValueOnce(emptyGapPage(7));
+
   const view = mount();
-  const drawer = within(await openCard());
-  fireEvent.click(drawer.getByText(t("agents.dcGaps.title")));
-  expect(await drawer.findByText(t("agents.dcGaps.unknownChannel"))).toBeTruthy();
-  expect(drawer.getByText(t("agents.dcGaps.oversized", { count: 1, markers: 2 }))).toBeTruthy();
-  expect(drawer.getByText(t("agents.dcGaps.read", { count: 1 }))).toBeTruthy();
-  expect(drawer.getByText(t("agents.dcGaps.recovered", { count: 1 }))).toBeTruthy();
-  expect(drawer.getByText(t("agents.dcGaps.transport", { count: 1 }))).toBeTruthy();
-  fireEvent.click(drawer.getByText(t("agents.dcGaps.previous")));
-  await waitFor(() => expect(state.agentDcGaps).toHaveBeenCalledTimes(2));
-  const signal = state.agentDcGaps.mock.calls[1][3] as AbortSignal;
+  const drawer = within(await openCard("dc1.example.test"));
+  expect(await drawer.findByText(t("agents.dcGaps.loadError"))).toBeTruthy();
+  fireEvent.click(drawer.getByRole("button", { name: t("state.retry") }));
+  expect(await drawer.findByText(t("agents.dcGaps.reason.readError"))).toBeTruthy();
+  expect(drawer.queryByText(t("agents.dcGaps.empty"))).toBeNull();
+  fireEvent.click(drawer.getByRole("button", { name: t("table.loadMore") }));
+  expect(await drawer.findByText(t("agents.dcGaps.reason.reset"))).toBeTruthy();
+  expect(drawer.getByText(t("agents.dcGaps.reason.readError"))).toBeTruthy();
+  expect(drawer.queryByRole("button", { name: t("table.loadMore") })).toBeNull();
+  expect(state.agentDcGapHistory).toHaveBeenNthCalledWith(
+    3,
+    gapAgent.id,
+    7,
+    { to: "2026-12-14T10:00:00Z", cursor: "2026-12-14T09:00:00Z|00000000-0000-4000-8000-000000000201" },
+    expect.any(AbortSignal),
+  );
+
+  // Period switch aborts pending 30d request.
+  fireEvent.click(drawer.getByRole("button", { name: t("agents.dcGaps.period.30d") }));
+  await waitFor(() => expect(state.agentDcGapHistory).toHaveBeenCalledTimes(4));
+  const periodSignal = state.agentDcGapHistory.mock.calls[3][3] as AbortSignal;
+  fireEvent.click(drawer.getByRole("button", { name: t("agents.dcGaps.period.7d") }));
+  await waitFor(() => expect(periodSignal.aborted).toBe(true));
+
+  // Agent switch: slow response from dc1 must never appear on dc2, and access revocation aborts dc2 request.
+  let resolveDc1!: (value: unknown) => void;
+  state.agentDcGapHistory
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveDc1 = resolve; }))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  fireEvent.click(drawer.getByRole("button", { name: t("agents.dcGaps.period.30d") }));
+  await waitFor(() => expect(state.agentDcGapHistory).toHaveBeenCalledTimes(6));
+  const dc1Signal = state.agentDcGapHistory.mock.calls[5][3] as AbortSignal;
+  // Switch to dc2.
+  fireEvent.click((await screen.findByText("dc2.example.test")).closest("tr")!);
+  const drawer2 = within(await screen.findByRole("dialog", { name: "dc2.example.test" }));
+  await waitFor(() => expect(dc1Signal.aborted).toBe(true));
+  await waitFor(() => expect(state.agentDcGapHistory).toHaveBeenCalledTimes(7));
+  // Even if dc1's promise settles late, its item is never shown in dc2's card.
+  await act(async () => {
+    resolveDc1({
+      ...emptyGapPage(30),
+      items: [{
+        packet_id: "00000000-0000-4000-8000-000000000299",
+        observed_at_utc: "2026-12-10T01:00:00Z",
+        received_at_utc: "2026-12-10T01:01:00Z",
+        channel: "DNS Server",
+        read_error: true, channel_reset: false, bookmark_recovered: false, transport_gap: false, oversized_records: 0,
+      }],
+    });
+  });
+  expect(drawer2.queryByText("DNS Server")).toBeNull();
+  const dc2Signal = state.agentDcGapHistory.mock.calls[6][3] as AbortSignal;
   state.owner = false;
   state.accessRevision = "revoked";
   view.refresh();
-  await waitFor(() => expect(signal.aborted).toBe(true));
+  await waitFor(() => expect(dc2Signal.aborted).toBe(true));
   expect(screen.queryByText(t("agents.dcGaps.title"))).toBeNull();
-  expect(state.agentDcGaps).toHaveBeenCalledTimes(2);
 });
 
 it("omits DC history for a workstation", async () => {
   mount();
   const drawer = within(await openCard());
   expect(drawer.queryByText(t("agents.dcGaps.title"))).toBeNull();
-  expect(state.agentDcGaps).not.toHaveBeenCalled();
-});
-
-it("shows unavailable event time in the agent card when the observation belongs to an older policy", async () => {
-  const dc = { ...agent, machine_role: "domain_controller", applied_policy_revision: agent.policy_revision,
-    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
-  state.list.mockResolvedValue({ items: [dc] });
-  state.agentEventAge.mockResolvedValue({ state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
-    agent_id: agent.id, policy_revision: 1, state: "delayed", pending_limit_reached: false, newer_pending_packets: 0, last_received_at_utc: "2026-12-14T05:16:00Z",
-    last_event_at_utc: "2026-12-14T02:34:40Z",
-  }] });
-  mount();
-  const drawer = within(await openCard());
-  expect(await drawer.findByText(t("systemStatus.eventAge.notAssessed"))).toBeTruthy();
-  expect(drawer.queryByText(t("systemStatus.eventAge.native"))).toBeNull();
-  expect(state.agentEventAge).toHaveBeenCalledWith(agent.id);
-});
-
-it.each(["ru", "en"] as const)("shows actual Security times for the selected DC only (%s)", async (locale) => {
-  setLocale(locale);
-  const dc = { ...agent, machine_role: "domain_controller", applied_policy_revision: agent.policy_revision,
-    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
-  state.list.mockResolvedValue({ items: [dc] });
-  const native = "2026-12-14T02:34:40Z";
-  state.agentEventAge.mockResolvedValue({ state: "ok", checked_at_utc: "2026-12-14T05:17:00Z", items: [{
-    agent_id: agent.id, policy_revision: agent.policy_revision, state: "delayed", pending_limit_reached: false, newer_pending_packets: 1,
-    last_received_at_utc: "2026-12-14T05:16:00Z", last_event_at_utc: native,
-  }] });
-  mount();
-  const drawer = within(await openCard());
-  expect(await drawer.findByText(t("systemStatus.eventAge.delayedDetail"))).toBeTruthy();
-  expect(drawer.getByText(t("systemStatus.eventAge.pending"))).toBeTruthy();
-  expect(drawer.getByText(formatDateTime(native, "UTC", { seconds: true }))).toBeTruthy();
-  expect(state.agentEventAge).toHaveBeenCalledWith(agent.id);
+  expect(state.agentDcGapHistory).not.toHaveBeenCalled();
 });
 
 it("skips an explicitly disabled Security channel", async () => {
   state.list.mockResolvedValue({ items: [{ ...agent, applied_policy_revision: agent.policy_revision,
     assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: { channels: { Security: false } } }] }] });
   mount();
-  await openCard();
+  const drawer = within(await openCard());
   expect(state.agentEventAge).not.toHaveBeenCalled();
+  expect(drawer.getByText(t("agents.lastSecurityEvent")).nextElementSibling?.textContent).toBe("—");
 });
 
 it.each([
@@ -1500,7 +1698,8 @@ it("keeps list, card, top counter and silent filter consistent when agent recove
   fireEvent.click(screen.getByRole("button", { name: new RegExp(t("agents.quick.all")) }));
   fireEvent.click((await screen.findByText("RECOVERED-PC")).closest("tr")!);
   const drawer = within(await screen.findByRole("dialog", { name: "RECOVERED-PC" }));
-  expect(drawer.getByText(t("agents.online"))).toBeTruthy();
+  expect(drawer.getByText(t("agents.connection")).nextElementSibling?.textContent)
+    .toBe(`${t("agents.online")} · ${formatDateTime(recoveredAgent.last_seen, "UTC", { withYear: false })}`);
   expect(drawer.queryByText(/не выходит на связь|not responding|offline/i)).toBeNull();
 });
 

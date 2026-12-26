@@ -93,6 +93,28 @@ export type AgentDcGapSummary = {
   }>;
 };
 
+export type AgentDcGapItem = {
+  packet_id: string;
+  observed_at_utc: string | null;
+  received_at_utc: string;
+  channel: string | null;
+  read_error: boolean;
+  channel_reset: boolean;
+  bookmark_recovered: boolean;
+  transport_gap: boolean;
+  oversized_records: number;
+};
+
+export type AgentDcGapHistoryPage = {
+  days: 7 | 30;
+  from_utc: string;
+  to_utc: string;
+  supported: boolean;
+  has_more: boolean;
+  next_cursor: string | null;
+  items: AgentDcGapItem[];
+};
+
 export type AgentItem = {
   certificate_rejection_reason?: "untrusted_root" | "unexpected_chain_length" | "wrong_eku" | "expired" | "not_yet_valid" | "revoked" | "invalid_chain";
   delivery_diagnostics?: AgentDeliveryDiagnostics | null;
@@ -2414,6 +2436,17 @@ export const api = {
     const query = new URLSearchParams({ agent_id: agentId, minutes: String(minutes) });
     if (before) query.set("before", before);
     return request<AgentDcGapSummary>(`/api/v1/admin/agents/dc-gaps?${query}`, signal);
+  },
+  agentDcGapHistory: (
+    agentId: string,
+    days: 7 | 30,
+    options: { to?: string | null; cursor?: string | null },
+    signal: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({ agent_id: agentId, days: String(days) });
+    if (options.to) query.set("to", options.to);
+    if (options.cursor) query.set("cursor", options.cursor);
+    return request<AgentDcGapHistoryPage>(`/api/v1/admin/agents/dc-gaps?${query}`, signal);
   },
   previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
   previewFirewallAuditPlan: (body: FirewallAuditInput) =>
