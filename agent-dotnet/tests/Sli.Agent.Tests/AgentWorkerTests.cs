@@ -270,4 +270,102 @@ public sealed class AgentWorkerTests
         }
         finally { Directory.Delete(directory, true); }
     }
+
+    private sealed class CapturingLogger : ILogger<AgentWorker>
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (Entries) Entries.Add((logLevel, formatter(state, exception), exception));
+        }
+    }
+
+    private sealed class DelegateHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request, cancellationToken);
+    }
+
+    [Fact]
+    public async Task ReplacementWarningIsLoggedOnceWithDirectoryNameAndPacketCount()
+    {
+        var directory = Helpers.TempDirectory();
+        using var ca = new TestAuthority();
+        try
+        {
+            var token = new string('t', 43);
+            var options = new AgentOptions { ServerUrl = "https://synthetic.example.test/", StateDir = Path.Combine(directory, "state"), TokenFile = Path.Combine(directory, "token") };
+            File.WriteAllText(options.TokenFile, token);
+            File.SetLastWriteTimeUtc(options.TokenFile, Helpers.Now.UtcDateTime);
+            var store = AgentRuntime.CreateIdentityStore(options);
+            store.Prepare();
+            using var previous = store.Accept(ca.Issue(store), Helpers.Now);
+            using (var queue = new FilePacketQueue(Path.Combine(options.StateDir, "queue"), new PhysicalDurableFiles(),
+                       options.SpoolMaxBytes, options.SpoolMaxAgeSeconds))
+            {
+                queue.Capture(previous.Signer, previous.AgentId, Helpers.Sample("", "42"), Helpers.Now);
+                queue.Capture(previous.Signer, previous.AgentId, Helpers.Sample("42", "43"), Helpers.Now);
+            }
+            var assignment = PolicyCycleTests.Assignment("paused");
+            using var runtime = new AgentRuntime(Options.Create(options), new TestClock(), identity =>
+                new AgentHttpClient(new HttpClient(new DelegateHandler((request, _) =>
+                {
+                    var path = request.RequestUri!.AbsolutePath;
+                    if (path.EndsWith("/enroll", StringComparison.Ordinal))
+                    {
+                        var issued = ca.Issue(AgentRuntime.CreateReenrollmentStore(options));
+                        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                        { Content = new StringContent(issued.ToJsonString(), System.Text.Encoding.UTF8, "application/json") });
+                    }
+                    if (path.EndsWith("/identity", StringComparison.Ordinal))
+                    {
+                        if (identity is null)
+                            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized)
+                            { Content = new StringContent("""{"error":"agent_mtls_required"}""") });
+                        if (identity.Certificate.Thumbprint == previous.Certificate.Thumbprint)
+                            throw new HttpRequestException("synthetic closed connection");
+                        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                        { Content = new StringContent(assignment.ToJsonString(), System.Text.Encoding.UTF8, "application/json") });
+                    }
+                    return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    { Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json") });
+                })) { BaseAddress = new Uri(options.ServerUrl) }));
+            var logger = new CapturingLogger();
+            var twoCycles = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delays = 0;
+            using var worker = new AgentWorker(runtime, logger)
+            {
+                DelayAsync = (_, ct) =>
+                {
+                    if (++delays == 1) return Task.CompletedTask;
+                    twoCycles.TrySetResult();
+                    return Task.Delay(Timeout.Infinite, ct);
+                }
+            };
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await twoCycles.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await worker.StopAsync(stop.Token);
+                await worker.ExecuteTask!;
+            }
+
+            var archive = Assert.Single(Directory.EnumerateDirectories(directory, "previous-*"));
+            var archiveName = Path.GetFileName(archive);
+            var warnings = logger.Entries.Where(e => e.Level == LogLevel.Warning).ToArray();
+            var warning = Assert.Single(warnings);
+            Assert.Equal($"agent registered with a new server; the previous registration and 2 unsent packets are kept in {archiveName}", warning.Message);
+            Assert.Null(warning.Exception);
+            Assert.DoesNotContain(directory, warning.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(token, warning.Message, StringComparison.Ordinal);
+            Assert.Null(runtime.ReplacedRegistration);
+            Assert.Equal(2, logger.Entries.Count(e => e.Level == LogLevel.Information));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
 }

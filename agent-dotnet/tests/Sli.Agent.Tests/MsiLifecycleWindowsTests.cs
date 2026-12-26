@@ -195,20 +195,20 @@ public sealed class MsiLifecycleWindowsTests(ITestOutputHelper output)
             Assert.Equal(pin, settings["Agent:CaFingerprint"]);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
             var protectedBootstrap = Path.Combine(options.StateDir, "bootstrap.json");
-            while (!Directory.EnumerateDirectories(dataRoot, "previous-*").Any() ||
-                   !File.Exists(protectedBootstrap) || !File.Exists(brokenKey))
+            var reenrollKey = Path.Combine(dataRoot, "reenroll-state", "identity-key.json");
+            while (!File.Exists(protectedBootstrap) || !File.Exists(reenrollKey))
                 await Task.Delay(100, deadline.Token);
-            var archive = Assert.Single(Directory.EnumerateDirectories(dataRoot, "previous-*"));
-            Assert.Equal("broken", File.ReadAllText(Path.Combine(archive, "identity-key.json")));
-            Assert.NotEqual("broken", File.ReadAllText(brokenKey));
+            Assert.Empty(Directory.EnumerateDirectories(dataRoot, "previous-*"));
+            Assert.Equal("broken", File.ReadAllText(brokenKey));
             Assert.Equal(Encoding.ASCII.GetBytes(packet.ToCanonical()),
-                File.ReadAllBytes(Path.Combine(archive, "queue", Path.GetFileName(packetPath))));
+                File.ReadAllBytes(Path.Combine(recoveryQueue, Path.GetFileName(packetPath))));
 
             await Msi("remove-reinstalled", "/x", personalized, "/qn", "/norestart", "PURGE_QUEUE=1");
             AssertServiceAbsent();
             if (Directory.Exists(program)) Assert.Empty(Directory.EnumerateFiles(program, "*", SearchOption.AllDirectories));
             Assert.False(Directory.Exists(options.StateDir));
             Assert.Empty(Directory.EnumerateDirectories(dataRoot, "previous-*"));
+            Assert.Empty(Directory.EnumerateDirectories(dataRoot, "reenroll-*"));
             Assert.Empty(Directory.EnumerateDirectories(dataRoot, "retained-queue-*"));
         }
         finally
