@@ -3,13 +3,14 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { events } from "../../../../config/event_storage_meanings.json";
+import { entries as radius } from "../../../../config/radius_event_catalog.json";
 import type { AgentItem } from "../../api/client";
 import { getLocale, localeRuntime, setLocale, t } from "../../i18n";
 import { en } from "../../i18n/en";
 import { ru } from "../../i18n/ru";
 import { authenticationPolicyChannel, managedDcChannels, smbAuditChannel } from "./agent-actions";
 import { AgentCollectionControls } from "./agent-collection-controls";
-import { collectionTitleKey } from "./agent-collection-logs";
+import { collectionTitleKey, indexCollectionTitles } from "./agent-collection-logs";
 
 const scheduler = "Microsoft-Windows-TaskScheduler/Operational";
 const channels = { Security: true, System: true, "Directory Service": false, [scheduler]: true };
@@ -56,6 +57,45 @@ it("only maps titles whose complete channel, provider and number identify DC fac
     if (mapped) expect(eligible.has(mapped), mapped).toBe(true);
     if (eligible.has(key) && Object.hasOwn(ru, key)) expect(mapped).toBe(key);
   }
+  const catalog = events.filter(item => available.has(item.channel) && ["fact", "summary"].includes(item.layer));
+  expect(catalog).toHaveLength(224);
+  expect(new Set(catalog.map(item => JSON.stringify([item.channel, item.event_id]))).size).toBe(224);
+  for (const item of catalog) {
+    const key = collectionTitleKey(item.channel, item.event_id);
+    const nps = item.channel === "Security" && item.provider === "Microsoft-Windows-Security-Auditing" && item.event_id === 6272;
+    expect(key).toBe(nps ? "agents.collectionLogs.security.npsGranted"
+      : `events.semantic.${item.channel}:${item.provider}:${item.event_id}.title`);
+    expect(Object.hasOwn(ru, key!)).toBe(true);
+    expect(Object.hasOwn(en, key!)).toBe(true);
+  }
+  const [nps] = catalog.filter(item => item.channel === "Security" && item.event_id === 6272);
+  expect(nps).toMatchObject({ layer: "fact", kind: "NPS granted access", provider: "Microsoft-Windows-Security-Auditing" });
+  const descriptor = radius.filter(item => item.channel === nps.channel && item.event_id === nps.event_id);
+  expect(descriptor).toHaveLength(1);
+  expect(descriptor[0]).toMatchObject({ provider_name: nps.provider, title: "NPS разрешил запрос доступа" });
+});
+
+it("withholds the local NPS title when the same channel and number identify a second provider", () => {
+  const index = indexCollectionTitles([...Object.keys(en), "events.semantic.Security:Other-Provider:6272.title"]);
+  expect(index.get("Security")?.get(6272)).toBeNull();
+  expect(collectionTitleKey("System", 6272)).toBeUndefined();
+  expect(collectionTitleKey("Security", 65535)).toBeUndefined();
+});
+
+it.each(["ru", "en"] as const)("finds the named Security 6272 by number and translated text in %s", locale => {
+  setLocale(locale);
+  view([6272, 4624]);
+  const title = locale === "ru" ? "NPS разрешил запрос доступа" : "NPS granted access";
+  open("Security");
+  search("6272");
+  expect.soft(screen.getByText("6272").closest("tr")?.textContent).toContain(title);
+  search(locale === "ru" ? "ЗАПРОС ДОСТУПА" : "GRANTED ACC");
+  expect(screen.queryByText("6272")?.closest("tr")?.textContent).toContain(title);
+  expect(screen.queryByText("4624")).toBeNull();
+  open("System");
+  search("6272");
+  expect(screen.getByRole("status").textContent).toBe(t("agents.collectionLogs.noMatches"));
+  expect(screen.queryByText(title)).toBeNull();
 });
 
 it.each(["ru", "en"] as const)("opens one log by keyboard and searches by translated title and ID in %s", async locale => {
@@ -163,7 +203,7 @@ it.each(["ru", "en"] as const)("searches the reference when no shared IDs were s
   search(name.toUpperCase());
   expect(screen.getByText(name)).toBeTruthy();
   search("6272");
-  expect(screen.getByText("6272").closest("tr")?.textContent).toContain(t("agents.collectionLogs.noTitle"));
+  expect(screen.getByText("6272").closest("tr")?.textContent).toContain(t("agents.collectionLogs.security.npsGranted"));
   search("4656");
   expect(screen.getByRole("status").textContent).toBe(t("agents.collectionLogs.noMatches"));
   expect(screen.getByText(t("agents.collectionLogs.defaultIds"))).toBeTruthy();
@@ -254,13 +294,14 @@ it("keeps all unmatched, excluded and unavailable IDs searchable past the first 
   search("6272");
   expect(events.some(item => item.channel === "Security" && item.provider === "Microsoft-Windows-Security-Auditing"
     && item.event_id === 6272 && item.layer === "fact")).toBe(true);
-  expect(screen.getByText("6272").closest("tr")?.textContent).toContain(t("agents.collectionLogs.noTitle"));
+  expect(screen.getByText("6272").closest("tr")?.textContent).toContain(t("agents.collectionLogs.security.npsGranted"));
   shared();
   for (const id of ["141", "4656", "4778", "6272", "4757", "65535", "4625"]) {
     search(id);
     const row = screen.getByText(id).closest("tr")!;
     const expected = id === "4757" ? "events.semantic.Security:Microsoft-Windows-Security-Auditing:4757.title"
-      : id === "4625" ? "agents.collectionLogs.unsupported" : "agents.collectionLogs.noTitle";
+      : id === "6272" ? "agents.collectionLogs.security.npsGranted"
+        : id === "4625" ? "agents.collectionLogs.unsupported" : "agents.collectionLogs.noTitle";
     expect(row.textContent).toContain(t(expected));
   }
 });

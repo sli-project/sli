@@ -10,12 +10,19 @@ public sealed class FolderRights
     public sealed record LocalGroup(string Sid, string Name, IReadOnlyList<string> Members);
     public sealed record Folder(string Path, Parsed Share, Parsed Acl, bool ShareComplete, bool AclComplete);
     public sealed record Way(string Layer, Ace Entry, ImmutableArray<string> Chain, uint Mask);
-    public sealed record Right(uint Mask, string Word, ImmutableArray<string> Parts, ImmutableArray<Way> Ways);
+    // Position is one-based in the original ACL, including entries skipped by this token.
+    public sealed record Denial(string Layer, int Position, Ace Entry, uint Mask);
+    public sealed record Right(uint Mask, string Word, ImmutableArray<string> Parts, ImmutableArray<Way> Ways)
+    {
+        public ImmutableArray<Denial> Denials { get; init; } = [];
+    }
     public sealed record Result(Right? Value, string? Reason);
     public sealed record PersonAccess(Account Person, Right Access);
     public sealed record FolderAccess(Folder Folder, Right Access);
 
+    private const string Everyone = "S-1-1-0", Authenticated = "S-1-5-11";
     private readonly Dictionary<string, Account> accounts;
+    private readonly HashSet<string> groupSids;
     private readonly Dictionary<string, string> names;
     private readonly Dictionary<string, List<string>> parents = new();
     private readonly string? incomplete;
@@ -52,6 +59,12 @@ public sealed class FolderRights
             }
         }
 
+        // A member alone might be an unresolved account. Only actual group evidence qualifies.
+        groupSids = new(names.Keys, StringComparer.Ordinal);
+        foreach (var groups in parents.Values) groupSids.UnionWith(groups);
+        groupSids.Remove(Everyone);
+        groupSids.Remove(Authenticated);
+
         // Independently parsed descriptors have distinct list references.
         var cache = new Dictionary<(Parsed Share, Parsed Acl), Pair>(new PairComparer());
         foreach (var folder in this.folders)
@@ -85,7 +98,8 @@ public sealed class FolderRights
     public IReadOnlyDictionary<string, ImmutableArray<string>> Token(string sid)
     {
         if (tokens.TryGetValue(sid, out var cached)) return cached;
-        var paths = new Dictionary<string, ImmutableArray<string>> { [sid] = [] };
+        var person = accounts.ContainsKey(sid);
+        var paths = new Dictionary<string, ImmutableArray<string>> { [sid] = person ? [] : [sid] };
         var queue = new Queue<string>();
         queue.Enqueue(sid);
         while (queue.TryDequeue(out var member))
@@ -93,14 +107,15 @@ public sealed class FolderRights
             void Visit(string group)
             {
                 if (paths.ContainsKey(group)) return;
+                if (!person && (group is Everyone or Authenticated || accounts.ContainsKey(group))) return;
                 paths[group] = member == sid ? [sid, group] : paths[member].Add(group);
                 queue.Enqueue(group);
             }
 
-            if (member == sid && accounts.ContainsKey(sid))
+            if (member == sid && person)
             {
-                Visit("S-1-1-0");
-                Visit("S-1-5-11");
+                Visit(Everyone);
+                Visit(Authenticated);
             }
             if (parents.TryGetValue(member, out var groups))
                 foreach (var group in groups) Visit(group);
@@ -111,29 +126,65 @@ public sealed class FolderRights
     public Result Calculate(Folder folder, string sid)
     {
         if (Reason(folder) is string reason) return new(null, reason);
-        if (!accounts.ContainsKey(sid)) return new(null, "account_unknown");
+        bool group = !accounts.ContainsKey(sid);
+        if (group && !groupSids.Contains(sid)) return new(null, "account_unknown");
         var pair = pairs[folder];
         if (pair.Results.TryGetValue(sid, out var result)) return result;
 
         var paths = Token(sid);
         var token = paths.Keys.ToHashSet(StringComparer.Ordinal);
-        uint mask = AccessMask(folder.Acl.Aces, token) & AccessMask(folder.Share.Aces, token);
-        var word = Word(mask);
-        IEnumerable<Way> Ways(Parsed acl, string layer)
+        if (group)
         {
-            foreach (var ace in acl.Aces)
-                if (ace.Kind == "A" && !ace.InheritOnly && (ace.Mask & mask) != 0 &&
-                    paths.TryGetValue(ace.Sid, out var chain))
-                    yield return new(layer, ace, chain, ace.Mask & mask);
+            // Common principals and their parents can constrain or satisfy the other layer.
+            // They are not membership paths starting at the selected group.
+            token.UnionWith(Token(Everyone).Keys);
+            token.UnionWith(Token(Authenticated).Keys);
         }
 
-        ImmutableArray<Way> ways = mask == 0 ? [] : Ways(folder.Acl, "folder")
-            .Concat(Ways(folder.Share, "share"))
+        uint folderAllowed = AccessMask(folder.Acl.Aces, token);
+        uint shareAllowed = AccessMask(folder.Share.Aces, token);
+        uint ThroughGroup(Parsed acl) =>
+            AccessMask(acl.Aces.Where(a => a.Kind == "D" || paths.ContainsKey(a.Sid)), token);
+        uint folderGrant = group ? ThroughGroup(folder.Acl) : folderAllowed;
+        uint shareGrant = group ? ThroughGroup(folder.Share) : shareAllowed;
+        uint mask = folderAllowed & shareAllowed & (folderGrant | shareGrant);
+        var word = Word(mask);
+        IEnumerable<Way> Ways(Parsed acl, string layer, uint grant)
+        {
+            foreach (var ace in acl.Aces)
+                if (ace.Kind == "A" && !ace.InheritOnly && (ace.Mask & mask & grant) != 0 &&
+                    paths.TryGetValue(ace.Sid, out var chain))
+                    yield return new(layer, ace, chain, ace.Mask & mask & grant);
+        }
+
+        ImmutableArray<Way> ways = mask == 0 ? [] : Ways(folder.Acl, "folder", folderGrant)
+            .Concat(Ways(folder.Share, "share", shareGrant))
             .OrderBy(w => w.Chain.Length)
             .ThenBy(w => names.GetValueOrDefault(w.Entry.Sid, w.Entry.Sid), StringComparer.OrdinalIgnoreCase)
             .ThenBy(w => w.Entry.Sid, StringComparer.Ordinal)
             .Take(5).ToImmutableArray();
-        return pair.Results[sid] = new(new(mask, word, word == "special" ? Parts(mask) : [], ways), null);
+        List<Denial>? denials = null;
+        void RecordDenials(Parsed acl, string layer, uint allowed)
+        {
+            // AccessMask never grants a bit after its first applicable deny. Thus any
+            // allowed bits in this deny were granted earlier, on this layer alone.
+            uint decided = allowed;
+            for (int i = 0; i < acl.Aces.Count; i++)
+            {
+                var ace = acl.Aces[i];
+                if (ace.Kind != "D" || ace.InheritOnly || !token.Contains(ace.Sid)) continue;
+                uint blocked = ace.Mask & ~decided;
+                if (blocked == 0) continue;
+                (denials ??= []).Add(new(layer, i + 1, ace, blocked));
+                decided |= blocked;
+            }
+        }
+        RecordDenials(folder.Acl, "folder", folderAllowed);
+        RecordDenials(folder.Share, "share", shareAllowed);
+        return pair.Results[sid] = new(new(mask, word, word == "special" ? Parts(mask) : [], ways)
+        {
+            Denials = denials is null ? [] : [.. denials]
+        }, null);
     }
 
     private static string Word(uint mask) => mask switch
@@ -168,6 +219,18 @@ public sealed class FolderRights
             if (Calculate(folder, account.Sid).Value is { Mask: > 0 } access)
                 people.Add(new(account, access));
         return pair.People = people.AsReadOnly();
+    }
+
+    public IEnumerable<FolderAccess> Folders(string sid, out string? reason)
+    {
+        reason = incomplete;
+        if (!accounts.ContainsKey(sid) && !groupSids.Contains(sid))
+        {
+            reason ??= "account_unknown";
+            return [];
+        }
+        reason ??= folders.Select(Reason).FirstOrDefault(r => r != null);
+        return Folders(sid);
     }
 
     public IEnumerable<FolderAccess> Folders(string sid)
