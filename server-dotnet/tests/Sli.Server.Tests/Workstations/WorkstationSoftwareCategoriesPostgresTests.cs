@@ -14,6 +14,7 @@ using Sli.Server.Access;
 using Sli.Server.Agents.Control;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
+using Sli.Server.Hosting;
 using Sli.Server.Infrastructure;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Reporting;
@@ -54,6 +55,12 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         var result = await ReportFixture.Body(response);
         Assert.Equal(expected, response.StatusCode);
         if (error is not null) Assert.Equal(error, result.Text("error"));
+        if (error == "upgrade_in_progress")
+        {
+            Assert.Equal(TimeSpan.FromSeconds(30), response.Headers.RetryAfter?.Delta);
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            Assert.Single(result);
+        }
         if (!response.IsSuccessStatusCode)
         {
             Assert.False(result.ContainsKey("version"));
@@ -477,6 +484,129 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
             ValueTask.FromResult(AuthenticationResult.Success(new Principal("api_key", 1, "admin", ReportSubjectId: 7)));
     }
 
+    private static Task<IHost> LocalServer(SqlPostgresFixture fixture, IConfiguration config, ReportFixture.FactsRepo repo) =>
+        new HostBuilder().ConfigureWebHost(web => web.UseTestServer()
+            .ConfigureServices(services =>
+            {
+                services.AddRouting();
+                services.AddLogging();
+                services.AddSingleton<IConfiguration>(config);
+                services.AddSingleton(new AuthRequestPolicy(config));
+                services.AddSingleton(new TransportGate(config));
+                services.AddSingleton<IPrincipalAuthenticator>(new RestrictedAuth());
+                services.AddSingleton<IAccessFactsRepository>(repo);
+                services.AddSingleton<IPostgresConnectionFactory>(new Connections(fixture));
+            })
+            .Configure(app =>
+            {
+                app.UseRouting();
+                app.UseEndpoints(routes => WorkstationControlsEndpoints.Map(routes));
+            })).StartAsync(Ct);
+
+    [Fact]
+    public async Task Upgrade_testing_pauses_each_authorized_write_after_scope_checks_and_keeps_reads_available()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long a = await Domain(db);
+        long b = (long)(await Ws.Scalar(db, """
+            insert into domains(forest_id,fqdn) select forest_id,'other.example.test' from domains where id=@p0 returning id
+            """, Ct, a))!;
+        var visible = await Station(db, a, "first.example.test", "a");
+        var hidden = await Station(db, b, "second.other.example.test", "b");
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Sli:AuthRequired"] = "false", ["Sli:AllowUnauthenticated"] = "true",
+            ["Sli:OperatorToken"] = Guid.NewGuid().ToString("N")
+        }).Build();
+        var repo = new ReportFixture.FactsRepo(Admin());
+        using var server = await LocalServer(fixture, config, repo);
+        using var client = server.GetTestClient();
+        client.BaseAddress = new Uri("https://localhost");
+        const string header = "X-ADLog-Operator-Token";
+        client.DefaultRequestHeaders.Add(header, config["Sli:OperatorToken"]);
+        static object Add(Guid station, string pattern) => new { station_key = station, category_id = "ai", pattern };
+        var first = await Send(client, HttpMethod.Post, Exceptions, Created, Add(visible.Id, "First"));
+        var other = await Send(client, HttpMethod.Post, Exceptions, Created, Add(hidden.Id, "Other"));
+        string delete = Exceptions + "/" + first.Text("exception_id");
+        var prior = await Card(client);
+        long version = prior.Number("version");
+        var create = Create("Temporary category", "Example");
+        var save = new { expected_version = version, name = "New label" };
+        var legacy = new { enabled = false };
+        var add = Add(visible.Id, "Another");
+
+        async Task<string> Snapshot() => (string)(await Ws.Scalar(db, """
+            select jsonb_build_object(
+                'categories', (select jsonb_agg(to_jsonb(c) order by category_id)
+                               from workstation_unwanted_software_categories625 c),
+                'exceptions', (select jsonb_agg(to_jsonb(e) order by exception_id)
+                               from workstation_unwanted_software_exceptions625 e),
+                'journal', (select jsonb_agg(to_jsonb(j) order by to_jsonb(j)) from access_audit_v4 j
+                            where action like 'workstation_unwanted_%'))::text
+            """, Ct))!;
+        string original = await Snapshot();
+        async Task Paused(HttpMethod method, string route, object? body = null)
+        {
+            await Send(client, method, route, ServiceUnavailable, body, "upgrade_in_progress");
+            Assert.Equal(original, await Snapshot());
+        }
+
+        config[UpgradeTestingGate.Setting] = "1";
+        Assert.True(JsonNode.DeepEquals(prior, await Card(client)));
+        Assert.NotEmpty(await Report(client));
+        await Paused(HttpMethod.Post, Categories, create);
+        await Paused(HttpMethod.Put, Ai, save);
+        await Paused(HttpMethod.Put, Categories + "/ai", legacy);
+
+        client.DefaultRequestHeaders.Remove(header);
+        await Send(client, HttpMethod.Get, Categories, Unauthorized, error: "operator_token_required");
+        await Send(client, HttpMethod.Put, Ai, Unauthorized, save, "operator_token_required");
+        await Send(client, HttpMethod.Post, Exceptions, Unauthorized, add, "operator_token_required");
+        client.DefaultRequestHeaders.Add(header, config["Sli:OperatorToken"]);
+        client.DefaultRequestHeaders.Add("Origin", "https://other.invalid");
+        await Send(client, HttpMethod.Delete, delete, Forbidden, error: "cross_origin_request_rejected");
+        client.DefaultRequestHeaders.Remove("Origin");
+
+        repo.Value = Admin(a);
+        await Send(client, HttpMethod.Get, Categories, Forbidden, error: "insufficient_permissions");
+        await Send(client, HttpMethod.Post, Categories, Forbidden, create, "insufficient_permissions");
+        await Send(client, HttpMethod.Put, Ai, Forbidden, save, "insufficient_permissions");
+        await Send(client, HttpMethod.Put, Categories + "/ai", Forbidden, legacy, "insufficient_permissions");
+        await Send(client, HttpMethod.Post, Exceptions, NotFound, Add(hidden.Id, "Another"), "workstation_not_found");
+        await Send(client, HttpMethod.Post, Exceptions, NotFound, Add(Guid.NewGuid(), "Another"), "workstation_not_found");
+        await Send(client, HttpMethod.Delete, Exceptions + "/" + other.Text("exception_id"), NotFound,
+            error: "unwanted_exception_not_found");
+        await Send(client, HttpMethod.Delete, Exceptions + "/" + Guid.NewGuid(), NotFound,
+            error: "unwanted_exception_not_found");
+        Assert.Equal(original, await Snapshot());
+        await Paused(HttpMethod.Post, Exceptions, add);
+        await Paused(HttpMethod.Delete, delete);
+        repo.Value = Admin();
+        Assert.True(JsonNode.DeepEquals(prior, await Card(client)));
+
+        config[UpgradeTestingGate.Setting] = "0";
+        var created = await Send(client, HttpMethod.Post, Categories, Created, create);
+        Assert.Equal("Temporary category", (await Card(client, created.Text("category_id")!)).Text("name_en"));
+        await Send(client, HttpMethod.Put, Ai, OK, save);
+        await Send(client, HttpMethod.Put, Categories + "/ai", OK, legacy);
+        repo.Value = Admin(a);
+        var added = await Send(client, HttpMethod.Post, Exceptions, Created, add);
+        await Send(client, HttpMethod.Delete, delete, OK);
+        repo.Value = Admin();
+        var current = await Card(client);
+        Assert.Equal(version + 4, current.Number("version"));
+        Assert.Equal("New label", current.Text("name_en"));
+        Assert.False(current["enabled"]!.GetValue<bool>());
+        var remaining = current["exceptions"]!.AsArray().Select(item => item.Text("exception_id")).ToArray();
+        Assert.Equal(2, remaining.Length);
+        Assert.Contains(added.Text("exception_id"), remaining);
+        Assert.Contains(other.Text("exception_id"), remaining);
+        await server.StopAsync(Ct);
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
     [Fact]
     public async Task Editor_get_and_writes_require_mutation_rights_same_origin_and_a_configured_local_token()
     {
@@ -503,27 +633,15 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
                 ["Sli:OperatorToken"] = ""
             }).Build();
             var repo = new ReportFixture.FactsRepo(Admin());
-            using var server = await new HostBuilder().ConfigureWebHost(web => web.UseTestServer()
-                .ConfigureServices(services =>
-                {
-                    services.AddRouting();
-                    services.AddLogging();
-                    services.AddSingleton<IConfiguration>(config);
-                    services.AddSingleton(new AuthRequestPolicy(config));
-                    services.AddSingleton(new TransportGate(config));
-                    services.AddSingleton<IPrincipalAuthenticator>(new RestrictedAuth());
-                    services.AddSingleton<IAccessFactsRepository>(repo);
-                    services.AddSingleton<IPostgresConnectionFactory>(new Connections(fixture));
-                })
-                .Configure(app =>
-                {
-                    app.UseRouting();
-                    app.UseEndpoints(routes => WorkstationControlsEndpoints.Map(routes));
-                })).StartAsync(Ct);
+            using var server = await LocalServer(fixture, config, repo);
             using var client = server.GetTestClient();
             client.BaseAddress = new Uri("https://localhost");
             if (restricted)
+            {
                 await Rejected(client, Forbidden, "insufficient_permissions");
+                config[UpgradeTestingGate.Setting] = "1";
+                await Rejected(client, Forbidden, "insufficient_permissions");
+            }
             else
             {
                 const string header = "X-ADLog-Operator-Token";

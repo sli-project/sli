@@ -12,7 +12,7 @@ namespace Sli.Server.Workstations;
 // The caller owns the transaction, including all version and audit writes.
 internal sealed class WorkstationSoftwareCategories(
     HttpContext context, AccessFacts facts, AccessDecision access, NpgsqlConnection db, NpgsqlTransaction tx,
-    AssignmentActor actor, string actorText)
+    AssignmentActor actor, string actorText, bool writesPaused)
 {
     private const string InvalidCategory = "unwanted_category_update_invalid";
     private const string InvalidException = "unwanted_exception_invalid";
@@ -263,8 +263,15 @@ internal sealed class WorkstationSoftwareCategories(
                 current = Definition(result)
             });
 
+    private WorkstationException UpgradeInProgress()
+    {
+        context.Response.Headers.RetryAfter = "30";
+        return new WorkstationException("upgrade_in_progress", StatusCodes.Status503ServiceUnavailable);
+    }
+
     internal async Task<(int, JsonObject)> CreateAsync()
     {
+        if (writesPaused) throw UpgradeInProgress();
         using var body = await AuthJsonBody.ReadAsync(context, ct, MaxCategoryBody);
         var root = body.RootElement;
         CheckKeys(root, "body", InvalidCategory, "name", "enabled", "severity", "patterns");
@@ -287,6 +294,7 @@ internal sealed class WorkstationSoftwareCategories(
 
     internal async Task<(int, JsonObject)> SaveAsync(bool legacy)
     {
+        if (writesPaused) throw UpgradeInProgress();
         string id = (context.Request.RouteValues["categoryId"]?.ToString() ?? "").Trim();
         if (id.Length is 0 or > 64 || id.Any(char.IsControl))
             throw new WorkstationException("unwanted_category_not_found", 404);
@@ -372,6 +380,7 @@ internal sealed class WorkstationSoftwareCategories(
     private async Task<JsonObject> AddAsync(string categoryId, Addition addition, bool standalone = false)
     {
         var station = await WorkstationWorkspaceReader.ResolveStationAsync(db, tx, facts, addition.Station, ct);
+        if (writesPaused) throw UpgradeInProgress();
         string canonical = station.Text("station_id")!;
         if (standalone) await AdvanceVersionAsync(categoryId);
         string json;
@@ -399,14 +408,8 @@ internal sealed class WorkstationSoftwareCategories(
 
     private static WorkstationException MissingException() => new("unwanted_exception_not_found", 404);
 
-    private async Task RemoveAsync(string categoryId, Guid id)
+    private async Task CheckRemovalStationAsync(string station)
     {
-        // Both routes have locked the category first. Check ownership again under the exception lock.
-        var row = (await Ws.Rows(db, """
-            select station_key, pattern from public.workstation_unwanted_software_exceptions625
-            where category_id=@p0 and exception_id=@p1 for update
-            """, ct, categoryId, id)).SingleOrDefault() ?? throw MissingException();
-        string station = row.Text("station_key")!;
         try
         {
             await WorkstationWorkspaceReader.ResolveStationAsync(db, tx, facts, station, ct);
@@ -415,6 +418,17 @@ internal sealed class WorkstationSoftwareCategories(
         {
             throw MissingException();
         }
+    }
+
+    private async Task RemoveAsync(string categoryId, Guid id)
+    {
+        // Both routes have locked the category first. Check ownership again under the exception lock.
+        var row = (await Ws.Rows(db, """
+            select station_key, pattern from public.workstation_unwanted_software_exceptions625
+            where category_id=@p0 and exception_id=@p1 for update
+            """, ct, categoryId, id)).SingleOrDefault() ?? throw MissingException();
+        string station = row.Text("station_key")!;
+        await CheckRemovalStationAsync(station);
         if (await Ws.Exec(db, """
             delete from public.workstation_unwanted_software_exceptions625 where category_id=@p0 and exception_id=@p1
             """, ct, categoryId, id) != 1)
@@ -436,10 +450,15 @@ internal sealed class WorkstationSoftwareCategories(
         if (!Guid.TryParseExact(context.Request.RouteValues["exceptionId"]?.ToString(), "D", out var id))
             throw MissingException();
         // Discovery is not a lock: a card can remove this exception while we wait for its category.
-        if (await Ws.Scalar(db, """
-            select category_id from public.workstation_unwanted_software_exceptions625 where exception_id=@p0
-            """, ct, id) is not string categoryId)
-            throw MissingException();
+        var owner = (await Ws.Rows(db, """
+            select category_id, station_key from public.workstation_unwanted_software_exceptions625 where exception_id=@p0
+            """, ct, id)).SingleOrDefault() ?? throw MissingException();
+        if (writesPaused)
+        {
+            await CheckRemovalStationAsync(owner.Text("station_key")!);
+            throw UpgradeInProgress();
+        }
+        string categoryId = owner.Text("category_id")!;
         await AdvanceVersionAsync(categoryId);
         await RemoveAsync(categoryId, id);
         return (200, new JsonObject { ["deleted"] = true, ["exception_id"] = id.ToString("D") });

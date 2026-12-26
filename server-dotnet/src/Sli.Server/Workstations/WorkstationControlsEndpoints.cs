@@ -12,6 +12,7 @@ using Sli.Server.Agents.Control;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
+using Sli.Server.Hosting;
 using Sli.Server.Infrastructure;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Storage.EventReports;
@@ -108,7 +109,11 @@ internal static class WorkstationControlsEndpoints
         Func<WorkstationSoftwareCategories, Task<(int Status, JsonObject Body)>> work) =>
         context => ExecuteGuardedAsync(context, mutation: true, async (principal, facts, access, db, tx) =>
         {
-            var service = new WorkstationSoftwareCategories(context, facts, access, db, tx, AuditActor(principal), ActorText(principal));
+            // Editor GET needs mutation rights but remains available during upgrade testing.
+            bool writesPaused = !HttpMethods.IsGet(context.Request.Method)
+                && UpgradeTestingGate.Active(context.RequestServices.GetRequiredService<IConfiguration>());
+            var service = new WorkstationSoftwareCategories(context, facts, access, db, tx,
+                AuditActor(principal), ActorText(principal), writesPaused);
             try { return await work(service); }
             catch (WorkstationSoftwareCategories.InvalidField e) when (contract != CategoryContract.Editor)
             {
