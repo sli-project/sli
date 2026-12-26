@@ -531,6 +531,18 @@ PACKAGE_UNITS = {
     "sli-upgrade.timer": (
         "[Unit]\nDescription=Daily SLI repository check\nPartOf=sli-dotnet.target\n"
         "[Timer]\nOnActiveSec=1min\nOnCalendar=*-*-* 04:00:00\nPersistent=true\nUnit=sli-upgrade.service\n"),
+    "sli-upgrade-resume.service": (
+        "[Unit]\nDescription=Finish an interrupted SLI upgrade\n"
+        "Wants=network-online.target\n"
+        "After=network-online.target sli-postgresql.service\n"
+        "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n"
+        "[Service]\nType=oneshot\nUser=root\nTimeoutStartSec=infinity\n"
+        "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_resume.py\n"),
+    "sli-upgrade-resume.timer": (
+        "[Unit]\nDescription=Finish an interrupted SLI upgrade after boot\n"
+        "ConditionDirectoryNotEmpty=/var/lib/sli/transactions\n"
+        "[Timer]\nOnBootSec=30s\nAccuracySec=5s\nUnit=sli-upgrade-resume.service\n"
+        "[Install]\nWantedBy=timers.target\n"),
 }
 
 
