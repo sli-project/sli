@@ -169,7 +169,11 @@ def test_bound_restore_requires_matching_authorization_without_accessing_volume(
 
 def test_setup_cli_requires_explicit_new_selection_and_refuses_reuse(monkeypatch):
     calls = []
-    monkeypatch.setattr(native_setup, "configure", lambda args: calls.append(args.event_archive_volume))
+    def configure(args, *, expected):
+        assert expected is None
+        calls.append(args.event_archive_volume)
+
+    monkeypatch.setattr(native_setup, "configure", configure)
     monkeypatch.setattr(native_setup, "setup_lock", nullcontext)
     monkeypatch.setattr(native_setup.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(native_setup.os, "umask", lambda value: None)

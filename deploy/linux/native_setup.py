@@ -409,6 +409,208 @@ def saved_storage():
     return json.loads(install.trusted(path)) if path.exists() else None
 
 
+def read_backup_policy(root=None, manifest=None):
+    try:
+        from deploy.linux import native_backup_settings
+    except ModuleNotFoundError:
+        if root is None or manifest is None:
+            raise
+        code = (
+            'import json, sys\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'from deploy.linux.native_backup_settings import SettingsError, read_policy\n'
+            'try:\n'
+            '    print(json.dumps(read_policy()))\n'
+            'except SettingsError:\n'
+            '    raise SystemExit(1) from None\n'
+        )
+        output = command([manifest['python'], '-I', '-B', '-c', code, str(root)],
+                         code='native_backup_schedule_unconfirmed', cwd=root, env=install.environment()).strip()
+        return json.loads(output)
+    try:
+        return native_backup_settings.read_policy()
+    except native_backup_settings.SettingsError:
+        raise RuntimeError('native_backup_schedule_unconfirmed') from None
+
+
+def restore_backup_schedule(root=None, manifest=None, *, checked_policy=None):
+    mode = install.backup_schedule()
+    if mode in {'not-found', 'masked', 'masked-runtime'}:
+        return False
+    require(mode in install.ENABLED_BACKUP_SCHEDULES or mode == 'disabled', 'native_backup_schedule_unconfirmed')
+    policy = checked_policy() if checked_policy else read_backup_policy(root, manifest)
+    require(policy is None or (isinstance(policy, dict) and type(policy.get('enabled')) is bool),
+            'native_backup_schedule_unconfirmed')
+    if policy is None or policy['enabled']:
+        if mode == 'disabled':
+            command(['systemctl', 'enable', install.BACKUP_TIMER], code='native_backup_schedule_unconfirmed')
+        return True
+    return False
+
+
+def retained_marker():
+    install.require_no_reuse_claim(install.STATE)
+    marker = install.STATE / 'reuse-package.json'
+    refusal = 'native_install_interrupted_requires_recovery'
+    require(not marker.is_symlink() and marker.is_file(), refusal)
+    value = json.loads(install.trusted(marker))
+    require(isinstance(value, dict) and type(value.get('schema_version')) is int and value['schema_version'] == 1, refusal)
+    return value
+
+
+def publish_retained_marker(marker, observed, before, after):
+    """Publish only into a vacant name. Keep both files on a disputed transition."""
+    refusal = 'native_install_interrupted_requires_recovery'
+    owner = marker.parent / '.reuse-package-completing'
+    staged, previous = owner / 'next', owner / 'previous'
+
+    def sync(directory):
+        if os.name == 'posix':
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def matches(path, identity, raw):
+        info = path.stat(follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and os.path.samestat(identity, info) and install.trusted(path) == raw, refusal)
+
+    try:
+        raw = install.trusted(marker)
+        require(json.loads(raw) == before, refusal)
+        matches(marker, observed, raw)
+        # All entry points already refuse this reservation, including after a crash.
+        owner.mkdir(mode=0o700)
+        sync(marker.parent)
+        install.atomic(staged, after)
+        replacement = staged.stat(follow_symlinks=False)
+        data = install.trusted(staged)
+        require(json.loads(data) == after, refusal)
+        matches(staged, replacement, data)
+        matches(marker, observed, raw)
+        marker.rename(previous)
+        sync(owner)
+        sync(marker.parent)
+        matches(previous, observed, raw)
+        # link fails if another request has appeared. Never replace the public path.
+        marker.hardlink_to(staged)
+        sync(marker.parent)
+        staged.unlink()
+        sync(owner)
+        matches(marker, replacement, data)
+        matches(previous, observed, raw)
+        previous.unlink()
+        sync(owner)
+        owner.rmdir()
+        sync(marker.parent)
+        return replacement
+    except OSError:
+        raise RuntimeError(refusal) from None
+
+
+def restore_retained_units(machine, root, manifest, digest, saved, *, expected, observed,
+                           destination=None, check_only=False):
+    """Inspect before lock creation, then repeat under the host lock before recovery."""
+    marker = install.STATE / 'reuse-package.json'
+    base = {'schema_version': 1, 'release': root.name}
+    state = retained_marker()
+    refusal = 'native_install_interrupted_requires_recovery'
+    require(state == expected and os.path.samestat(observed, marker.stat(follow_symlinks=False)), refusal)
+    require(isinstance(state, dict) and type(state.get('schema_version')) is int
+            and state.get('schema_version') == 1 and state.get('release') == root.name
+            and set(state) in (set(base), set(base) | {'restore_schedule_sha256'}), refusal)
+    names = ['sli-postgresql.service']
+    if saved.get('storage_mode', 'uuid') == 'directory':
+        names.append(host.MOUNT_UNIT)
+    local = [machine.path(host.SYSTEMD_DIRECTORY + '/' + name) for name in names]
+
+    def checked_policy():
+        nonlocal destination
+        policy = read_backup_policy(root, manifest)
+        observed = install.destination_fingerprint(policy)
+        require(destination is None or destination == observed, refusal)
+        destination = observed
+        return policy
+
+    def check(current, archive=None):
+        staged = json.loads(install.trusted(install.STATE / 'pending-release.json'))
+        require(retained_marker() == current and os.path.samestat(observed, marker.stat(follow_symlinks=False))
+                and saved_storage() == saved
+                and staged == base and type(staged['schema_version']) is int, refusal)
+        installed = json.loads(install.trusted(install.STATE / 'installed.json'))
+        package = json.loads(install.trusted(install.STATE / 'package-install.json'))
+        require(installed.get('release') == str(root) and installed.get('manifest_sha256') == digest
+                and package.get('release') == root.name, refusal)
+        require(package.get('site_sha256') == install.site_digest(install.site_configuration()),
+                'native_site_reconfigure_requires_coordinator')
+        if package.get('status') == 'failed' and isinstance(package.get('accepted_reinstall'), dict):
+            prepared = hashlib.sha256(install.trusted(install.STATE / 'host-prepared.json')).hexdigest()
+            require(package['accepted_reinstall'].get('storage_sha256') == prepared, refusal)
+        try:
+            machine.validate_retained_storage(saved, checked_policy, archive=archive)
+        except host.HostError as error:
+            if str(error) == 'native_database_location_unconfirmed':
+                print('native_reinstall_failed stage=storage reason_code=native_database_location_unconfirmed',
+                      file=sys.stderr)
+                print('Прежнее расположение базы не подтверждено. Верните исходное подключение тома и сверьте путь к базе '
+                      'внутри тома с записями до прерывания.', file=sys.stderr)
+            raise
+
+    if state == base and all(path.exists() for path in local):
+        # Existing units alone do not authorize enabling a disabled timer.
+        check(base)
+        if not check_only:
+            require(not machine.restore_removed_units(verify_only=saved), refusal)
+            check(base)
+        return destination, observed
+
+    # Bind the private setup step to the same release, site, storage and saved
+    # units. The coordinator accepts only the original marker after this step.
+    archive = install.STATE / 'removed-units'
+    machine.backup_trusted(archive)
+    candidates = []
+    for entry in archive.iterdir():
+        machine.backup_trusted(entry)
+        if (entry / 'local/sli-postgresql.service').is_file():
+            candidates.append((entry.lstat().st_mtime_ns, entry.name, entry / 'local'))
+    require(candidates, refusal)
+    source = max(candidates)[2]
+    units = [install.trusted_path(source / name).read_text(encoding='utf-8').encode() for name in names]
+    identity = hashlib.sha256(digest.encode())
+    for data in [install.trusted(install.SITE), install.trusted(install.STATE / 'installed.json'),
+                 install.trusted(install.STATE / 'host-prepared.json'),
+                 install.trusted(install.STATE / 'package-install.json'), *units]:
+        identity.update(hashlib.sha256(data).digest())
+    pending = dict(base, restore_schedule_sha256=identity.hexdigest())
+    require(state in (base, pending) and saved_storage() == saved, refusal)
+    for path, body in zip(local, units, strict=True):
+        require(not path.exists() or install.trusted(path) == body, refusal)
+    archived = dict(zip(names, units, strict=True))
+    check(state, archived)
+    if check_only:
+        return destination, observed
+    if state == base:
+        observed = publish_retained_marker(marker, observed, base, pending)
+    # The one-shot file publication may have finished before reload or mount.
+    restored = machine.restore_removed_units(retained_units=archived, check_storage=lambda: check(pending, archived))
+    require(restored or state == pending, refusal)
+    for path, body in zip(local, units, strict=True):
+        require(install.trusted(path) == body, refusal)
+    check(pending)
+    try:
+        if restore_backup_schedule(root, manifest, checked_policy=checked_policy):
+            require(install.backup_schedule() in install.ENABLED_BACKUP_SCHEDULES, 'native_backup_schedule_unconfirmed')
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+        print('native_reinstall_failed stage=schedule reason_code=native_backup_schedule_unconfirmed', file=sys.stderr)
+        raise RuntimeError('native_backup_schedule_unconfirmed') from None
+    check(pending)
+    observed = publish_retained_marker(marker, observed, pending, base)
+    check(base)
+    return destination, observed
+
+
 def external_archive_device(machine, site):
     selection = site.get('event_archive_volume')
     if not selection or selection[0] != 'external':
@@ -446,7 +648,71 @@ def check_database_volume(machine, site, archive_device, uuid, directory):
     require(machine.backup_device(path) != archive_device, 'native_event_archive_database_conflict')
 
 
-def configure(args):
+def retained_request():
+    """Absence also fixes the kind of request before any later checks or locks."""
+    install.require_no_reuse_claim(install.STATE)
+    marker = install.STATE / 'reuse-package.json'
+    require(not marker.is_symlink(), 'native_install_interrupted_requires_recovery')
+    if not marker.exists():
+        return None
+    observed = marker.stat(follow_symlinks=False)
+    expected = retained_marker()
+    require(isinstance(expected, dict) and isinstance(expected.get('release'), str)
+            and os.path.samestat(observed, marker.stat(follow_symlinks=False)),
+            'native_install_interrupted_requires_recovery')
+    return expected, None, observed
+
+
+def inspect_retained_setup():
+    """Do not create the setup lock on a known but unverified retained attempt."""
+    request = retained_request()
+    if request is None:
+        return None
+    expected, _, observed = request
+    root, manifest, digest = install.inventory(expected['release'])
+    saved = saved_storage()
+    require(isinstance(saved, dict), 'native_reuse_installation_required')
+    destination, observed = restore_retained_units(host.Host(), root, manifest, digest, saved,
+                                                  expected=expected, observed=observed, check_only=True)
+    return expected, destination, observed
+
+
+def handoff_retained(marker, python, argv, environment, observed):
+    """Pin the verified plain marker across exactly one replacement of this process."""
+    refusal = 'native_install_interrupted_requires_recovery'
+    install.trusted_path(marker)
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(os.path.samestat(observed, info)
+                and fd > 2 and stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o022 and os.path.samestat(info, marker.stat(follow_symlinks=False)), refusal)
+        raw = os.pread(fd, info.st_size + 1, 0)
+        require(len(raw) == info.st_size and raw == install.trusted(marker)
+                and retained_marker() == {'schema_version': 1, 'release': environment['SLI_RETAINED_RELEASE']},
+                refusal)
+        environment['SLI_RETAINED_MARKER'] = f'{fd}:{info.st_dev}:{info.st_ino}:{hashlib.sha256(raw).hexdigest()}'
+        os.set_inheritable(fd, True)
+        os.execve(python, argv, environment)
+    finally:
+        # Only reached on a failed exec (or the isolated handoff double).
+        os.close(fd)
+
+
+_NOT_INSPECTED = object()
+
+
+def configure(args, *, expected=_NOT_INSPECTED):
+    install.require_no_reuse_claim(install.STATE)
+    marker = install.STATE / 'reuse-package.json'
+    refusal = 'native_install_interrupted_requires_recovery'
+    if expected is _NOT_INSPECTED:
+        expected = retained_request()
+    retained = expected is not None
+    require((marker.is_symlink() or marker.exists()) == retained, refusal)
+    if retained:
+        expected, destination, observed = expected
+        require(os.path.samestat(observed, marker.stat(follow_symlinks=False)), refusal)
     aliases = ch.extra_names(getattr(args, 'name', None) or [])
     operating_system = platform.freedesktop_os_release()
     require(operating_system.get('ID') == 'debian' and operating_system.get('VERSION_ID') == '13'
@@ -489,19 +755,41 @@ def configure(args):
         require(args.directory is None or args.directory == saved.get('directory'), 'native_setup_storage_conflict')
     installed_path = install.STATE / 'installed.json'
     installed = json.loads(install.trusted(installed_path)) if installed_path.exists() else None
-    if getattr(args, 'reuse_existing', False):
+    require((marker.is_symlink() or marker.exists()) == retained, refusal)
+    if retained:
+        require(isinstance(expected, dict) and expected == retained_marker()
+                and os.path.samestat(observed, marker.stat(follow_symlinks=False)), refusal)
+    if getattr(args, 'reuse_existing', False) or retained:
         require(installed and existing and saved, 'native_reuse_installation_required')
         pending = install.STATE / 'pending-release.json'
         require(pending.exists(), 'native_setup_not_staged')
         release = json.loads(install.trusted(pending))['release']
-        root, manifest, _ = install.inventory(release)
+        installed_release = Path(installed['release'])
+        if installed_release.name != release and not installed_release.exists():
+            print(installed_release.name, file=sys.stderr)
+            raise RuntimeError('native_reuse_previous_version_required')
+        root, manifest, digest = install.inventory(release)
         script = root / 'deploy/linux/native_upgrade.py'
         install.trusted(script)
+        environment = install.environment()
+        if retained:
+            destination, observed = restore_retained_units(
+                machine, root, manifest, digest, saved, expected=expected, observed=observed,
+                destination=destination, check_only=True)
+            with host.administrative_lock(wait=True):
+                _, observed = restore_retained_units(machine, root, manifest, digest, saved, expected=expected,
+                                                     observed=observed, destination=destination)
+            environment['SLI_RETAINED_RELEASE'] = release
+            environment['SLI_RETAINED_DESTINATION'] = destination
         # Explicit handoff to the newly unpacked, verified release. Do not use
         # launch/dispatch: those intentionally select the previous coordinator.
         os.chdir(root)
-        os.execve(manifest['python'], [manifest['python'], '-I', '-B', str(script),
-                                      'reuse-existing', release], install.environment())
+        argv = [manifest['python'], '-I', '-B', str(script), 'reuse-existing', release]
+        if retained:
+            handoff_retained(marker, manifest['python'], argv, environment, observed)
+        else:
+            require(not marker.is_symlink() and not marker.exists(), refusal)
+            os.execve(manifest['python'], argv, environment)
         return
     require(installed or saved or not (install.STATE / 'package-install.json').exists(),
             'native_install_interrupted_requires_recovery')
@@ -546,6 +834,8 @@ def configure(args):
                 code='native_setup_install_failed', cwd=root, env=env)
     else:
         with host.administrative_lock(wait=True):
+            if hasattr(machine, 'start_prepared_mount'):
+                machine.start_prepared_mount()
             machine.receipt()
         receipt = json.loads(install.trusted(install.STATE / 'package-install.json'))
         require(receipt.get('site_sha256') == install.site_digest(site), 'native_setup_configuration_conflict')
@@ -908,6 +1198,7 @@ def main(argv=None):
             with setup_lock():
                 disable_web_console()
         else:
+            install.require_no_reuse_claim(install.STATE)
             if args.menu or not argv:
                 terminal = sys.stdin.isatty() and sys.stdout.isatty()
                 require(terminal or not args.menu, 'native_setup_menu_terminal_required')
@@ -920,8 +1211,9 @@ def main(argv=None):
                     if source is not None:
                         return subprocess.run(['/usr/sbin/sli-restore', source], check=False).returncode
                     args = parser.parse_args(flags)
+            expected = inspect_retained_setup()
             with setup_lock():
-                configure(args)
+                configure(args, expected=expected)
     except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - never expose private subprocess diagnostics
         diagnostics.failure(error)
         return 1
