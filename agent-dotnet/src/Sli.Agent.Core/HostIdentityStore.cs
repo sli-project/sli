@@ -50,6 +50,15 @@ public sealed class HostIdentityStore(string directory, IDurableFiles files, IKe
         }
     }
 
+    public void PromoteIdentity(string target)
+    {
+        foreach (var path in new[] { KeyPath, HostPath, IdentityPath })
+        {
+            try { File.Move(path, Path.Combine(target, Path.GetFileName(path))); }
+            catch (FileNotFoundException) { } // Already moved.
+        }
+    }
+
     /// <summary>Creates the host id and the key once; returns only public values.</summary>
     public PreparedIdentity Prepare(string? hostId = null)
     {

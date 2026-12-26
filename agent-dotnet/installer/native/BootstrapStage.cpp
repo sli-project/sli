@@ -217,6 +217,7 @@ void CleanAt(const std::wstring& root, bool purgeQueue) {
     for (const auto& name : Children(root)) {
         if (name == L"state" || name.starts_with(L"previous-")) CleanState(root, name, purgeQueue);
         else if (name == L"registration" || name == L"install.lock" || name.starts_with(L"install-")
+            || name.starts_with(L"reenroll-")
             || (name.starts_with(L"ca-") && name.ends_with(L".crt"))
             || (purgeQueue && name.starts_with(L"retained-queue-"))) DeleteTree(root + L"\\" + name);
     }
