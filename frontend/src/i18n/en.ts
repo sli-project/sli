@@ -2340,6 +2340,8 @@ export const en: Record<MessageKey, string> = {
   "agents.dcGaps.col.events": "Events",
   "agents.dcGaps.col.reason": "Reason",
   "agents.dcGaps.empty": "No gaps",
+  "agents.dcGaps.unavailable": "Gap history unavailable",
+  "agents.dcGaps.partial": "Only part of the gap history is available",
   "agents.dcGaps.loadError": "Collection gaps did not load",
   "agents.dcGaps.reason.recovered": "Agent resumed reading from saved position",
   "agents.dcGaps.reason.oversized": "Oversized event skipped",

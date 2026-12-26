@@ -2336,6 +2336,8 @@ export const ru = {
   "agents.dcGaps.col.events": "События",
   "agents.dcGaps.col.reason": "Причина",
   "agents.dcGaps.empty": "Разрывов нет",
+  "agents.dcGaps.unavailable": "История разрывов недоступна",
+  "agents.dcGaps.partial": "Доступна только часть истории разрывов",
   "agents.dcGaps.loadError": "Разрывы сбора не загрузились",
   "agents.dcGaps.reason.recovered": "Агент продолжил чтение с сохранённого места",
   "agents.dcGaps.reason.oversized": "Слишком большое событие пропущено",
