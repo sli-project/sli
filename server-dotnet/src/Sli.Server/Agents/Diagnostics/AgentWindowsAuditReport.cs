@@ -34,7 +34,7 @@ public static class AgentWindowsAuditReport
     public static AgentWindowsAuditChange Prepare(JsonObject agent,JsonNode? body,DateTimeOffset now,ECDsa? key = null)
     {
         if(body is not JsonObject o || o["windows_audit"] is not JsonObject value) throw Invalid();
-        if (value.ContainsKey("dc_patch") || value.ContainsKey("dc_health"))
+        if (value.ContainsKey("dc_patch") || value.ContainsKey("dc_health") || value.ContainsKey(DcAuditPolicyCommand.Capability))
         {
             if (!AgentDiagnosticRules.Keys(o, "windows_audit", "signature") || key is null
                 || !JsonRead.TryString(o["signature"], out var signature) || signature.Length > 128) throw Invalid();
@@ -49,7 +49,7 @@ public static class AgentWindowsAuditReport
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
             or "windows_audit_v2" or WindowsAuditManager.GroupOffCapability or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
-            or "workstation_audit_gpos" or FirewallAuditPlan.Observation or WorkstationFolderAudit.ReportKey)).ToHashSet(StringComparer.Ordinal);
+            or DcAuditPolicyCommand.Capability or "workstation_audit_gpos" or FirewallAuditPlan.Observation or WorkstationFolderAudit.ReportKey)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
             ||management is not("disabled" or "applied" or "restored" or "blocked" or "unknown")||!BooleanOrNull(value["command_line_enabled"])
@@ -83,6 +83,11 @@ public static class AgentWindowsAuditReport
             if (!expectedFamilies.SetEquals(families.Select(p => p.Key))) throw Invalid();
         }
         bool dcAuditClientV1 = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        if (value.ContainsKey(DcAuditPolicyCommand.Capability)
+            && (!dcAuditClientV1 || agent["machine_role"]?.ToString() != "domain_controller"
+                || !families.ContainsKey("domain_controller") || !AgentDcAuditPlanService.HasSupport(value)
+                || value[DcAuditPolicyCommand.Capability] is not JsonObject dcPolicy
+                || !DcAuditPolicyCommand.ValidReport(dcPolicy, now))) throw Invalid();
         if (value.ContainsKey("dc_health") &&
             (!dcAuditClientV1 || agent["machine_role"]?.ToString() is not (null or "domain_controller")
              || !families.ContainsKey("domain_controller") || !AgentDcAuditPlanService.HasSupport(value)

@@ -26,6 +26,7 @@ public sealed class NativeWindowsAudit : IWindowsAudit
     }
     public string? ReadbackError => _api.BackupKeyError ?? _api.ReadbackError;
     public Guid[]? BackupKeyObjects() => _manager.BackupKeyObjects();
+    public void RefreshPolicyReadback() => _manager.RefreshPolicyReadback();
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         var previous = ReadbackError;
