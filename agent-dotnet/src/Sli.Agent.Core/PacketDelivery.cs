@@ -24,6 +24,47 @@ public sealed record DeliveryResult(bool Success, int Attempted, int Acknowledge
     public IReadOnlySet<string> DisabledModules { get; init; } = new HashSet<string>();
     public TransportException? TransportFailure { get; init; }
     public bool FileAuditGapOnly { get; init; }
+    public TimeSpan IdleHistoryTime { get; init; }
+}
+
+// A single optional transport operation, never a separate background send.
+public sealed class HistorySendWindow(TimeProvider clock, TimeSpan untilWake, TimeSpan untilObservation)
+{
+    private readonly long _opened = clock.GetTimestamp();
+    private long _started;
+    public DateTimeOffset? AttemptedAt { get; private set; }
+    internal TimeSpan Elapsed { get; private set; }
+
+    internal void BeginPreparation() => _started = clock.GetTimestamp();
+    internal void Finish() => Elapsed = clock.GetElapsedTime(_started);
+
+    internal TimeSpan Remaining()
+    {
+        var preparation = clock.GetElapsedTime(_opened);
+        var observation = untilObservation - preparation;
+        // Recheck the rolling reserve after inspecting the spool and preparing the packet.
+        if (observation < TimeSpan.FromMinutes(1)) return TimeSpan.Zero;
+        var wake = untilWake - preparation;
+        var budget = wake < observation ? wake : observation;
+        return budget < AgentHttp.Timeout ? budget : AgentHttp.Timeout;
+    }
+
+    internal async Task<JsonNode?> SendAsync(IPacketTransport transport, SignedPacket packet,
+        TimeSpan budget, CancellationToken cancellationToken)
+    {
+        using var deadline = new CancellationTokenSource(budget, clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        cancellationToken.ThrowIfCancellationRequested();
+        AttemptedAt = clock.GetUtcNow();
+        try
+        {
+            return await transport.PostPacketAsync(packet, null, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TransportException("agent_http_timeout");
+        }
+    }
 }
 
 /// <summary>
@@ -38,7 +79,8 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
 
     public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null,
         ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false,
-        bool fileAuditDisabledByPolicy = false, bool deferWorkstationSoftware = false, string? workstationRevision = null)
+        bool fileAuditDisabledByPolicy = false, bool deferWorkstationSoftware = false, string? workstationRevision = null,
+        HistorySendWindow? historyWindow = null)
     {
         var blocked = new HashSet<string>();
         var disabled = new HashSet<string>();
@@ -50,6 +92,10 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
         TransportException? transportFailure = null;
         // Historical backfill goes last so it never delays live evidence.
         var pending = queue.Pending().OrderBy(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId).ToList();
+        // Only a confirmed gap between observations may use the sole slot. Even a deferred
+        // non-history packet rules this out. The normal attempt limit still applies below.
+        bool idleHistorySlot = historyWindow is not null && limit == 1
+            && pending.All(packet => packet.Envelope.ModuleId == FilePacketQueue.HistoryModuleId);
         foreach (var packet in pending)
         {
             var module = packet.Envelope.ModuleId;
@@ -61,11 +107,19 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                 continue;
             }
             if (module == FilePacketQueue.HistoryModuleId
-                && (!success || fileAuditGap || deferFileAudit || limit is { } cap && attempts >= cap - 1)) continue;
+                && (!success || fileAuditGap || deferFileAudit
+                    || !idleHistorySlot && limit is { } cap && attempts >= cap - 1)) continue;
             counts[module] = counts.GetValueOrDefault(module) + 1;
             if (blocked.Contains(module) || batchedModules?.Contains(module) == true && counts[module] > batchSize) continue;
             if (limit is { } max && attempts >= max) break;
-            attempts++;
+            if (idleHistorySlot)
+            {
+                if (historyWindow!.Remaining() <= TimeSpan.Zero) break;
+                // The queue scan is shared with normal delivery. Only the work from preparation
+                // through receipt processing is additional, even if preparation exhausts the budget.
+                historyWindow.BeginPreparation();
+            }
+            else attempts++;
             var accepted = false;
             var sequenceGap = false;
             try
@@ -75,7 +129,15 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                 // must be resolved before we can answer a resend request for the current head.
                 Guid? unavailable = _fileAuditResend is { } request && request.PacketId == prepared.Envelope.PacketId
                     ? request.Token : null;
-                var receipt=await transport.PostPacketAsync(prepared, unavailable, cancellationToken).ConfigureAwait(false);
+                JsonNode? receipt;
+                if (idleHistorySlot)
+                {
+                    var budget = historyWindow!.Remaining();
+                    if (budget <= TimeSpan.Zero) break;
+                    attempts++;
+                    receipt = await historyWindow.SendAsync(transport, prepared, budget, cancellationToken).ConfigureAwait(false);
+                }
+                else receipt = await transport.PostPacketAsync(prepared, unavailable, cancellationToken).ConfigureAwait(false);
                 if (module == FileAuditPolicy.ModuleId && signer is not null
                     && queue.RestampFileAudit(prepared, receipt, signer) is { } updated)
                 {
@@ -110,6 +172,12 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                     continue;
                 }
             }
+            catch (TransportException exception) when (idleHistorySlot && exception.Code == "agent_http_timeout")
+            {
+                // Charge the attempt but keep the unacknowledged head and the diagnostic.
+                cancellationToken.ThrowIfCancellationRequested();
+                transportFailure = exception;
+            }
             catch (AgentException exception) when (!TransportErrors.IsDiagnostic(exception.Code))
             {
                 // A failure is not a receipt: keep the packet and retry in the next cycle.
@@ -120,6 +188,10 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
             }
             catch (IOException)
             {
+            }
+            finally
+            {
+                if (idleHistorySlot) historyWindow!.Finish();
             }
             if (accepted)
             {
@@ -132,7 +204,8 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
         }
         return new DeliveryResult(success && !fileAuditGap, attempts, acknowledged)
         {
-            DisabledModules = disabled, TransportFailure = transportFailure, FileAuditGapOnly = success && fileAuditGap
+            DisabledModules = disabled, TransportFailure = transportFailure, FileAuditGapOnly = success && fileAuditGap,
+            IdleHistoryTime = historyWindow?.Elapsed ?? TimeSpan.Zero
         };
     }
 }

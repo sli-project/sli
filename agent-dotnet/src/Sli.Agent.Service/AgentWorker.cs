@@ -63,8 +63,7 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
             if (runtime.ContinueImmediately) continue;
             try
             {
-                var delay = Backoff.Delay(runtime.IntervalSeconds, failures, errorCode: status.ErrorCode);
-                if (failures == 0 && status.ErrorCode is null) delay -= runtime.FileAuditCycleTime;
+                var delay = runtime.DelayAfterCycle(failures, status.ErrorCode);
                 if (delay > TimeSpan.Zero) await DelayAsync(delay, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -72,5 +71,33 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
                 break;
             }
         }
+    }
+}
+
+// Shared by the worker and the scheduler when budgeting an optional history send.
+internal static class WorkerDelay
+{
+    internal static TimeSpan Calculate(int intervalSeconds, int failures, string? errorCode, TimeSpan fileAuditTime,
+        TimeSpan idleHistoryTime) =>
+        Calculate(intervalSeconds, failures, errorCode, fileAuditTime, new(default, idleHistoryTime), out _);
+
+    internal static TimeSpan Calculate(int intervalSeconds, int failures, string? errorCode, TimeSpan fileAuditTime,
+        DcHistorySchedule.WakeBudget history, out DcHistorySchedule.WakeBudget missed)
+    {
+        missed = default;
+        var delay = Backoff.Delay(intervalSeconds, failures, errorCode: errorCode);
+        if (failures == 0)
+        {
+            if (errorCode is null) delay -= fileAuditTime;
+            // A missing history answer is reported even though delivery of live data did not fail.
+            if (errorCode != "agent_identity_missing_reenroll_required")
+            {
+                // Only a delay actually exhausted by history may shorten the next pause.
+                // In particular, a later cycle failure uses the full retry backoff.
+                if (delay > TimeSpan.Zero && history.Reduction > delay) missed = history;
+                delay -= history.Reduction;
+            }
+        }
+        return delay > TimeSpan.Zero ? delay : TimeSpan.Zero;
     }
 }
