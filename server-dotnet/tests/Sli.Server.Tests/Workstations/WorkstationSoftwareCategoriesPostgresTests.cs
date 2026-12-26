@@ -135,6 +135,77 @@ public sealed class WorkstationSoftwareCategoriesPostgresTests
         (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", Ct))!;
 
     [Fact]
+    public void Software_category_page_matches_the_counter_before_applying_the_display_limit()
+    {
+        static JsonObject Hit(string id, int n, bool excepted = false) =>
+            new() { ["category_id"] = id, ["entry_id"] = n, ["excepted"] = excepted };
+        var hits = Enumerable.Range(1, 501).Select(n => Hit("other", n)).ToList();
+        hits.Insert(0, Hit("other", 0, excepted: true));
+        hits.Add(Hit("target", 502, excepted: true));
+        var last = Hit("target", 503);
+        hits.Add(last);
+
+        var groups = WorkstationControlsReader.ActiveHitsByCategory(hits);
+        JsonObject[] Page(string? category) => WorkstationControlsReader.SoftwarePage(hits, groups, category).ToArray();
+        Assert.Equal(hits.Take(500), Page(null));
+        Assert.Same(last, Assert.Single(Page("target")));
+        Assert.Empty(Page("missing"));
+        Assert.Empty(Page("TARGET"));
+        Assert.Empty(Page(""));
+        Assert.Equal(hits.Skip(1).Take(500), Page("other"));
+        Assert.Equal(501, groups["other"].Count);
+        Assert.Single(groups["target"]);
+        Assert.Equal(504, hits.Count);
+    }
+
+    [Fact]
+    public async Task Controls_category_uses_only_visible_software_without_changing_fleet_totals()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        long a = await Domain(db);
+        long b = (long)(await Ws.Scalar(db, """
+            insert into domains(forest_id,fqdn) select forest_id,'other.example.test' from domains where id=@p0 returning id
+            """, Ct, a))!;
+        var first = await Station(db, a, "first.example.test", "a");
+        var second = await Station(db, b, "second.other.example.test", "b");
+        await Ws.Exec(db, """
+            insert into workstation_software_entries566(server_id,domain_id,source_id,scope,entry_id,entry) values
+                (@p0,@p1,@p2,'machine','target','{"name":"T52Needle"}'),
+                (@p0,@p1,@p2,'machine','another','{"name":"T52Different"}'),
+                (@p3,@p4,@p5,'machine','private','{"name":"T52Needle"}')
+            """, Ct, first.Server, a, first.Source, second.Server, b, second.Source);
+        await using var owner = await Host(fixture);
+        var created = await Send(owner.Client, HttpMethod.Post, Categories, Created, Create("Needle search", "T52Needle"));
+        await Send(owner.Client, HttpMethod.Post, Categories, Created, Create("Other search", "T52Different"));
+        await using var visible = await Host(fixture, Admin(a));
+        const string route = Root + "/controls";
+        string id = created.Text("category_id")!;
+        string selected = route + "?category=" + id;
+        var full = await Send(visible.Client, HttpMethod.Get, route, OK);
+        var filtered = await Send(visible.Client, HttpMethod.Get, selected, OK);
+        var unknown = await Send(visible.Client, HttpMethod.Get, route + "?category=missing", OK);
+
+        var hit = Assert.Single(filtered["fleet_software"]!.AsArray().OfType<JsonObject>());
+        Assert.Equal("target", hit.Text("entry_id"));
+        Assert.Equal(id, hit.Text("category_id"));
+        Assert.Empty(unknown["fleet_software"]!.AsArray());
+        Assert.Contains(full["fleet_software"]!.AsArray().OfType<JsonObject>(), item => item.Text("entry_id") == "another");
+        foreach (var report in new[] { filtered, unknown })
+        {
+            Assert.True(JsonNode.DeepEquals(full["unwanted_categories"], report["unwanted_categories"]));
+            Assert.Equal(full["posture_summary"]!.Number("unwanted_software_hits"),
+                report["posture_summary"]!.Number("unwanted_software_hits"));
+        }
+        var both = await Send(owner.Client, HttpMethod.Get, selected, OK);
+        Assert.Equal(2, both["fleet_software"]!.AsArray().Count);
+        await Send(visible.Client, HttpMethod.Get, selected + "&category=ai", BadRequest,
+            error: "report_parameter_invalid:category");
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Fact]
     public void Impact_program_identity_separates_sources_and_stations_and_collapses_repeated_programs()
     {
         static JsonObject Hit(string station, string source, string scope, string id, string path) =>

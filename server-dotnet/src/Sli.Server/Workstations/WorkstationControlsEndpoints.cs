@@ -172,11 +172,17 @@ internal static class WorkstationControlsEndpoints
             var (period, from, to) = WorkstationControlsReader.ParsePeriod(context.Request.Query, now);
             long? domainId = WorkstationControlsReader.ParseDomain(context.Request.Query);
             var boundary = EventReadService.ShortBoundary(services.GetService<IConfiguration>());
+            string? category = null;
+            if (context.Request.Query.TryGetValue("category", out var values))
+            {
+                if (values.Count != 1) throw new WorkstationException("report_parameter_invalid:category", 400);
+                category = values[0] ?? "";
+            }
             string collection = context.Request.Query["collection"].ToString();
             if (collection is not ("" or "all" or "enabled" or "disabled" or "unbound"))
                 throw new WorkstationException("report_parameter_invalid:collection", 400);
             var result = await WorkstationControlsReader.ReadAsync(db, tx, facts, access, domainId, period, from, to, boundary, now,
-                context.RequestAborted, collection: collection, principal: principal);
+                context.RequestAborted, collection: collection, principal: principal, category: category);
             return (200, result);
         });
 
