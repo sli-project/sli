@@ -1,7 +1,8 @@
 import { currentSmtpFailure } from "./channel-test";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { api, ApiResponseError } from "../../api/client";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "../../api/client";
+import { statusDecisions, statusGrant, statusResource } from "./status-setup";
 import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, useOverlays, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { resolveMessage } from "../../i18n/messages";
@@ -366,37 +367,6 @@ function AcceptFileAudit({ agentId, name, revision, status }: {
   </>;
 }
 
-// The shell keeps its client and access decision across navigation. Keep only the
-// current decision's denial flags per client. Payloads still leave with the page.
-type StatusDecision = { key: string; setup?: true; age?: true };
-const statusDecisions = new WeakMap<QueryClient, StatusDecision>();
-
-async function statusResource<T>(client: QueryClient, key: string, resource: "setup" | "age",
-  queryKey: readonly unknown[], read: () => Promise<T>):
-  Promise<{ denied: true; value?: never } | { denied: false; value: T }> {
-  let decision = statusDecisions.get(client);
-  if (decision?.key !== key) {
-    decision = { key };
-    statusDecisions.set(client, decision);
-  }
-  if (decision.setup || decision[resource]) return { denied: true };
-  try {
-    const value = await read();
-    // A superseded request can finish after the denial or a change of subject.
-    if (decision.setup || decision[resource] || statusDecisions.get(client) !== decision) return { denied: true };
-    return { denied: false, value };
-  } catch (error) {
-    if (!(error instanceof ApiResponseError && error.status === 403)) throw error;
-    decision[resource] = true;
-    // A superseded fetch no longer notifies the observer. Replace only this page's
-    // matching cached result, even if its replacement request is still in flight.
-    if (statusDecisions.get(client) === decision) {
-      client.setQueriesData({ queryKey, exact: true }, { denied: true });
-    }
-    return { denied: true };
-  }
-}
-
 /** Each area keeps its health result independent of the other requests. */
 export function SystemStatusPage() {
   const access = useEffectiveAccess();
@@ -406,7 +376,7 @@ export function SystemStatusPage() {
   const [exportError, setExportError] = useState(false);
   const [exporting, setExporting] = useState(false);
   const options = { retry: false, refetchInterval: 30_000 } as const;
-  const grant = ["system-status", access?.subject?.type, access?.subject?.id, access?.evaluated_at_utc] as const;
+  const grant = statusGrant(access);
   const client = useQueryClient();
   const decisionKey = JSON.stringify(grant);
   // Query observers batch view updates. A denial must revoke access synchronously,
